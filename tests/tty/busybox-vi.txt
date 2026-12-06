@@ -1,0 +1,29 @@
+# busybox の sh (ash) のジョブ制御 (busybox の sleep はシェルの中で動く組み込みなので、外部の sleep を使う)と、全画面のプログラム (vi) を端末で動かす
+# 実行: build\host\ptytest.exe tests\tty\busybox-vi.txt build\host\ydkd.exe build\rootfs.img /bin/sh
+expect # @20000
+send PS1='Q''> '\r
+expect Q>
+send /usr/bin/sleep 30\r
+sleep 700
+send \x1a
+expect Q>
+send jobs\r
+expect Stopped
+send fg\r
+sleep 700
+send \x03
+expect Q>
+# 前の回が途中で終わると vim の swap ファイルが残り、次から毎回「ATTENTION」で止まるので一緒に消す
+send rm -f /tmp/vi.txt /tmp/.vi.txt.sw?; vi /tmp/vi.txt\r
+sleep 1500
+send ihello from vi\e
+sleep 500
+send :wq\r
+# 端末の画面が戻ると古いプロンプトが描き直されて先に見つかることがある。vi が終わりきる前に打つと、
+# vi が終わるときに入力を捨てる (Ubuntu の vim.tiny は busybox の vi より遅い)
+sleep 1500
+expect Q>
+send cat /tmp/vi.txt\r
+expect hello from vi
+send exit\r
+exit 0

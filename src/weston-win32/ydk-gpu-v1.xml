@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="ydk_gpu_v1">
+  <copyright>
+    Copyright © 2026 yasirot and the yadokari contributors
+    SPDX-License-Identifier: MIT
+  </copyright>
+
+  <description summary="give D3D12 textures of yadokari's /dev/dxg to the compositor">
+    This protocol exists only on yadokari (Linux on Windows), with the win32-gpu-rail mode of Weston.
+
+    A client that renders with D3D12 through /dev/dxg (for example Mesa's d3d12 driver) creates a
+    texture in a shared heap (D3D12_HEAP_FLAG_SHARED) and turns it into a file descriptor with
+    ID3D12Device::CreateSharedHandle. It gives the descriptor to the compositor, which opens the same
+    texture on the same GPU and presents it without reading it back to the CPU.
+
+    The client keeps a descriptor open for as long as the buffer exists. Fences (ID3D12Fence created
+    with D3D12_FENCE_FLAG_SHARED) synchronize the GPU work of the client and the compositor.
+  </description>
+
+  <interface name="ydk_gpu_v1" version="1">
+    <description summary="factory of D3D12 texture buffers">
+      Bound once per client.
+    </description>
+
+    <enum name="error">
+      <entry name="surface_exists" value="0" summary="the surface already has a ydk_gpu_surface_v1"/>
+      <entry name="bad_fence" value="1" summary="a fence could not be opened"/>
+      <entry name="bad_size" value="2" summary="width or height is not positive"/>
+    </enum>
+
+    <event name="adapter">
+      <description summary="the GPU that the compositor presents with">
+        Sent once, right after binding. The LUID of the adapter (DXGI_ADAPTER_DESC::AdapterLuid).
+        A client should create buffers only if it renders on the adapter with this LUID.
+      </description>
+      <arg name="luid_high" type="uint" summary="LUID HighPart"/>
+      <arg name="luid_low" type="uint" summary="LUID LowPart"/>
+    </event>
+
+    <event name="failed">
+      <description summary="a buffer could not be opened">
+        The compositor could not open the texture of a buffer made with create_buffer. The buffer
+        shows nothing when attached. A client that sees this should stop using this protocol and
+        fall back to another way of giving its pixels (for example wl_shm).
+      </description>
+      <arg name="buffer" type="object" interface="wl_buffer"/>
+    </event>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the factory">
+        Buffers and surfaces made from it stay valid.
+      </description>
+    </request>
+
+    <request name="create_buffer">
+      <description summary="make a wl_buffer of a shared D3D12 texture">
+        texture is the descriptor from ID3D12Device::CreateSharedHandle of a 2D texture with one
+        mip level and one sample, of format DXGI_FORMAT_B8G8R8A8_UNORM, with width and height as
+        given. The first row of the texture is the top of the picture. format is
+        wl_shm.format.argb8888 (premultiplied alpha) or wl_shm.format.xrgb8888 (opaque).
+      </description>
+      <arg name="id" type="new_id" interface="wl_buffer"/>
+      <arg name="texture" type="fd"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="format" type="uint"/>
+    </request>
+
+    <request name="get_surface">
+      <description summary="fences for a wl_surface">
+        Only one ydk_gpu_surface_v1 can exist per wl_surface (error surface_exists).
+      </description>
+      <arg name="id" type="new_id" interface="ydk_gpu_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="ydk_gpu_surface_v1" version="1">
+    <description summary="synchronization of the buffers of a surface">
+      A surface without this object, or before set_fences, is read whenever the compositor wants:
+      the client must finish its GPU work on a buffer before it commits it.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop the synchronization">
+        The compositor signals the release fence for the point of the attached buffer.
+      </description>
+    </request>
+
+    <request name="set_fences">
+      <description summary="the two fences of the surface">
+        acquire and release are descriptors from ID3D12Device::CreateSharedHandle of fences made
+        with D3D12_FENCE_FLAG_SHARED. The client signals acquire, the compositor signals release.
+        Replaces the fences given before.
+      </description>
+      <arg name="acquire" type="fd"/>
+      <arg name="release" type="fd"/>
+    </request>
+
+    <request name="set_point">
+      <description summary="the fence value of the next commit">
+        Double-buffered state, applied on wl_surface.commit together with the attached buffer.
+        The compositor reads the buffer only after the acquire fence reaches value. When it will
+        not read the buffer any more for this commit (it has copied it, or another commit
+        replaced it, or the surface went away), it signals the release fence with value. Values
+        must increase from commit to commit. A client reuses a buffer committed with value v
+        after wl_buffer.release and after the release fence reaches v.
+      </description>
+      <arg name="value_high" type="uint"/>
+      <arg name="value_low" type="uint"/>
+    </request>
+  </interface>
+</protocol>

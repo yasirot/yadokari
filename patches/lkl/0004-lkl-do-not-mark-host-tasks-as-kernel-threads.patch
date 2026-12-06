@@ -1,0 +1,145 @@
+From eb2ff04d23c94a3f4911f2e3939d011578c04148 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 15:32:46 +0900
+Subject: [PATCH 04/27] lkl: do not mark host tasks as kernel threads
+
+Host tasks are created with kernel_thread() and so carry PF_KTHREAD,
+although they run on behalf of the application: threads_cleanup()
+already treats them separately from the real kernel threads.
+
+The flag has a visible effect on signals: __send_signal_locked() does
+not queue a siginfo for signals sent to kernel threads, so a host task
+dequeues every signal as SI_USER from pid 0, even for tgkill() from
+another host task, where SI_TKILL and the sender's pid are expected.
+glibc's handlers for its internal signals (SIGCANCEL for
+pthread_cancel(), SIGSETXID for setuid() & co.) check exactly that and
+ignore the signal otherwise, so applications running with LKL as their
+kernel cannot cancel threads.
+
+Clear PF_KTHREAD on new host tasks, as kernel_execve() does for init.
+Host tasks have no mm, which every PF_KTHREAD check in the signal and
+exit paths copes with (as it does for init before it execs). One
+visible difference is that fput() now defers the release of a file to
+task work instead of a workqueue; run_syscall() runs task work after
+every system call, and do_exit() runs it in exit_task_work(), where it
+may reschedule, which the previous patch made safe for exiting host
+tasks.
+
+Add a boot test that sends SIGUSR1 to the host task with tgkill() and
+checks the dequeued siginfo.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ arch/lkl/kernel/syscalls.c | 12 +++++++++++
+ arch/lkl/kernel/threads.c  |  9 ++++++++
+ tools/lkl/tests/boot.c     | 44 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 65 insertions(+)
+
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 16359394f..6be81773b 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -87,6 +87,18 @@ static int new_host_task(struct task_struct **task, struct task_struct *from,
+ 	*task = find_task_by_pid_ns(pid, &init_pid_ns);
+ 	rcu_read_unlock();
+ 
++	/*
++	 * Host tasks run on behalf of the application, so do not treat them
++	 * as kernel threads (threads_cleanup() does not expect them to be).
++	 * In particular, the kernel does not queue a siginfo for signals sent
++	 * to a kernel thread (see __send_signal_locked()), so a host task
++	 * would see SI_USER from pid 0 for every signal, e.g. for tgkill()
++	 * from another host task, where SI_TKILL and the sender's pid are
++	 * expected. free_task() then does not free the kthread struct that
++	 * kernel_thread() allocated: arch_free_thread_stack() does.
++	 */
++	(*task)->flags &= ~PF_KTHREAD;
++
+ 	host_task_id++;
+ 
+ 	snprintf((*task)->comm, sizeof((*task)->comm), "host%d", host_task_id);
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index dee07a2e0..358dd06eb 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -67,6 +67,15 @@ void arch_free_thread_stack(struct task_struct *tsk)
+ {
+ 	struct thread_info *ti = task_thread_info(tsk);
+ 
++	/*
++	 * Host tasks are created as kernel threads, with a kthread struct, and
++	 * stop being kernel threads right after (see new_host_task()), so
++	 * free_task() does not free their kthread struct: free it here.
++	 */
++	if (test_ti_thread_flag(ti, TIF_HOST_THREAD) && !(tsk->flags & PF_KTHREAD)) {
++		kfree(tsk->worker_private);
++		tsk->worker_private = NULL;
++	}
+ 	kill_thread(ti);
+ 	kfree(ti);
+ }
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index 8720fd07b..47a96b7b7 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -869,6 +869,49 @@ static int lkl_test_host_task_clone_orphan(void)
+ 	return ret;
+ }
+ 
++static int lkl_test_host_task_siginfo(void)
++{
++	lkl_sigset_t set, old;
++	lkl_siginfo_t info;
++	struct __lkl__kernel_timespec ts = { 0, 0 };
++	long pid = lkl_sys_getpid(), tid = lkl_sys_gettid(), ret;
++	int res = TEST_FAILURE;
++
++	memset(&set, 0, sizeof(set));
++	set.sig[0] = 1UL << (LKL_SIGUSR1 - 1);
++	ret = lkl_sys_rt_sigprocmask(LKL_SIG_BLOCK, &set, &old, sizeof(set));
++	if (ret) {
++		lkl_test_logf("rt_sigprocmask: %s\n", lkl_strerror(ret));
++		return TEST_FAILURE;
++	}
++	ret = lkl_sys_tgkill(pid, tid, LKL_SIGUSR1);
++	if (ret) {
++		lkl_test_logf("tgkill: %s\n", lkl_strerror(ret));
++		goto out;
++	}
++	memset(&info, 0, sizeof(info));
++	ret = lkl_sys_rt_sigtimedwait(&set, &info, &ts, sizeof(set));
++	if (ret != LKL_SIGUSR1) {
++		lkl_test_logf("rt_sigtimedwait: %ld\n", ret);
++		goto out;
++	}
++	/* a kernel thread would get SI_USER from pid 0 (no siginfo is queued) */
++	if (info.si_signo != LKL_SIGUSR1 || info.si_code != LKL_SI_TKILL ||
++	    info.lkl_si_pid != pid) {
++		lkl_test_logf("si_signo=%d si_code=%d si_pid=%d, expected %d %d %ld\n",
++			      info.si_signo, info.si_code, info.lkl_si_pid,
++			      LKL_SIGUSR1, LKL_SI_TKILL, pid);
++		goto out;
++	}
++
++	lkl_test_logf("si_code %d (SI_TKILL), si_pid %d\n", info.si_code,
++		      info.lkl_si_pid);
++	res = TEST_SUCCESS;
++out:
++	lkl_sys_rt_sigprocmask(LKL_SIG_SETMASK, &old, NULL, sizeof(set));
++	return res;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -1134,6 +1177,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(host_task_clone_thread),
+ 	LKL_TEST(host_task_clone_errors),
+ 	LKL_TEST(host_task_clone_orphan),
++	LKL_TEST(host_task_siginfo),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

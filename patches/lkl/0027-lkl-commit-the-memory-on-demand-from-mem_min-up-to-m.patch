@@ -1,0 +1,262 @@
+From 3a52db73e9a920f40c22c408ec9d1dddaed2add4 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:27:21 +0900
+Subject: [PATCH 27/27] lkl: commit the memory on demand, from mem_min= up to
+ mem=
+
+LKL takes all of mem= from the host at boot, and the page cache soon
+fills it. A host that has to choose the size up front either keeps
+memory from its other programs, or runs out when what cannot be
+reclaimed (ramfs and memfd files, which hold the shared memory of the
+graphical applications, and slab) needs more: the allocations then spin
+in reclaim, and LKL hangs.
+
+Add an optional host operation, mem_commit. With it, page_alloc only
+reserves the address range of mem=, and the kernel commits the first
+mem_min= bytes at boot. The rest stays reserved in memblock. A
+deferrable worker commits it in 64 MB steps, and frees them to the page
+allocator as free_initmem() does, when the available memory
+(si_mem_available(): the free pages, and the page cache and slab that
+can be reclaimed) falls below an eighth of the memory. As the page
+cache counts as available, reading and writing files does not make the
+memory grow. An OOM notifier, called before the cache drop of oom.c,
+also adds a step at once, for allocations that come faster than the
+worker looks and for those that find no free block of their order
+(there is no compaction without an MMU).
+
+The memory map of the whole range, about 1.6% of mem=, is allocated at
+boot, so it is committed on top of mem_min=, which stays for the kernel
+to use. The memory is not given back to the host. Without mem_commit,
+or with an MMU, nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/uapi/asm/host_ops.h |  10 ++
+ arch/lkl/mm/bootmem.c                | 154 +++++++++++++++++++++++++++
+ 2 files changed, 164 insertions(+)
+
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 1c7e16ce8..9abc55ea4 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -239,6 +239,14 @@ struct lkl_hostfs_ops;
+  * tells it; the host can then make it fetch the signal (host_task_get_signal)
+  * without polling. Called with the signal lock of the task held, possibly
+  * from interrupt context: it must not block or call back into LKL
++ *
++ * @mem_commit - optional, used with page_alloc and without an MMU; make
++ * [@addr, @addr + @size) of the memory that page_alloc returned usable. With
++ * it, page_alloc only has to reserve the address range: the kernel commits
++ * mem_min= bytes and its memory map at boot, and more when it runs short of
++ * memory that it cannot reclaim, up to mem=. Returns 0, or a negative error
++ * when the host has no memory to give. Called with the CPU of LKL held: it
++ * must not block on LKL
+  */
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+@@ -311,6 +319,8 @@ struct lkl_host_operations {
+ 	int (*user_range)(unsigned long *start, unsigned long *end);
+ 
+ 	void (*signal_wake_up)(int pid);
++
++	int (*mem_commit)(void *addr, unsigned long size);
+ };
+ 
+ /*
+diff --git a/arch/lkl/mm/bootmem.c b/arch/lkl/mm/bootmem.c
+index 799581379..6a38c1657 100644
+--- a/arch/lkl/mm/bootmem.c
++++ b/arch/lkl/mm/bootmem.c
+@@ -1,7 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0
++#include <linux/jiffies.h>
+ #include <linux/memblock.h>
+ #include <linux/mm.h>
++#include <linux/notifier.h>
++#include <linux/oom.h>
++#include <linux/printk.h>
++#include <linux/spinlock.h>
+ #include <linux/swap.h>
++#include <linux/workqueue.h>
+ #include <asm/host_ops.h>
+ 
+ unsigned long memory_start, memory_end;
+@@ -10,6 +16,39 @@ static unsigned long mem_size;
+ 
+ void *empty_zero_page;
+ 
++/*
++ * Memory that grows on demand. With the optional host operation mem_commit,
++ * page_alloc only reserves the address range of mem=, and the kernel asks the
++ * host to commit the parts it uses: the first mem_min= bytes at boot, the rest
++ * in LKL_GROW_CHUNK steps when the memory that cannot be reclaimed (ramfs and
++ * memfd files, slab, kernel stacks) leaves too little available. The page
++ * cache counts as available, so reading and writing files does not make the
++ * memory grow. Until it is committed, the rest of the range stays reserved in
++ * memblock; growing hands it to the page allocator as free_initmem() does.
++ * The memory map of the whole range (about 1.6% of mem=) is allocated at
++ * boot, so it is committed on top of mem_min=.
++ */
++#define LKL_GROW_CHUNK		(64UL << 20)
++#define LKL_GROW_ALIGN		(PAGE_SIZE << MAX_PAGE_ORDER)
++/* look again after this long, or sooner when the memory is getting short */
++#define LKL_GROW_PERIOD		HZ
++#define LKL_GROW_PERIOD_SHORT	(HZ / 10)
++/* after the host has failed to commit, do not ask again for this long */
++#define LKL_GROW_BACKOFF	(10 * HZ)
++
++static unsigned long mem_min;
++static unsigned long online_end;	/* the memory below is committed */
++static unsigned long grow_failed;	/* jiffies of the last failed commit */
++static bool grow_has_failed;
++static DEFINE_SPINLOCK(grow_lock);
++
++static int __init setup_mem_min(char *str)
++{
++	mem_min = memparse(str, NULL);
++	return 0;
++}
++early_param("mem_min", setup_mem_min);
++
+ void __init bootmem_init(unsigned long mem_sz)
+ {
+ 	unsigned long zones_max_pfn[MAX_NR_ZONES] = {0, };
+@@ -40,6 +79,21 @@ void __init bootmem_init(unsigned long mem_sz)
+ 		memory_start = PAGE_ALIGN(memory_start);
+ 		mem_size = (mem_size / PAGE_SIZE) * PAGE_SIZE;
+ 	}
++
++	online_end = memory_end;
++	if (!IS_ENABLED(CONFIG_MMU) && lkl_ops->page_alloc &&
++	    lkl_ops->mem_commit) {
++		/* mem_min= is for the kernel to use: add the memory map */
++		unsigned long first = mem_min +
++			(mem_size >> PAGE_SHIFT) * sizeof(struct page);
++
++		if (mem_min && first < mem_size)
++			online_end = min(memory_end,
++					 ALIGN(memory_start + first,
++					       LKL_GROW_ALIGN));
++		BUG_ON(lkl_ops->mem_commit((void *)memory_start,
++					   online_end - memory_start));
++	}
+ 	pr_info("memblock address range: 0x%lx - 0x%lx\n", memory_start,
+ 		memory_start+mem_size);
+ 	/*
+@@ -47,6 +101,12 @@ void __init bootmem_init(unsigned long mem_sz)
+ 	 * boot mem_map at the start of memory.
+ 	 */
+ 	memblock_add(__pa(memory_start), mem_size);
++	/* keep out the part that is not committed yet, before any allocation */
++	if (online_end < memory_end) {
++		memblock_reserve(__pa(online_end), memory_end - online_end);
++		pr_info("memory: %lu MB of %lu MB committed, the rest on demand\n",
++			(online_end - memory_start) >> 20, mem_size >> 20);
++	}
+ 
+ 	max_pfn = max_low_pfn = virt_to_pfn((void *)memory_end);
+ 	min_low_pfn = virt_to_pfn((void *)memory_start);
+@@ -64,6 +124,100 @@ void __init mem_init(void)
+ 	memblock_free_all();
+ }
+ 
++/*
++ * Commit up to @size more bytes of the reserved range and give them to the
++ * page allocator. Returns the number of pages added (0 when the whole range is
++ * committed, or when the host has no memory to give).
++ */
++static unsigned long lkl_mem_grow(unsigned long size)
++{
++	unsigned long start, end;
++
++	spin_lock(&grow_lock);
++	start = online_end;
++	end = min(memory_end, start + size);
++	if (start >= end ||
++	    (grow_has_failed &&
++	     time_before(jiffies, grow_failed + LKL_GROW_BACKOFF))) {
++		spin_unlock(&grow_lock);
++		return 0;
++	}
++	if (lkl_ops->mem_commit((void *)start, end - start)) {
++		/* try the smallest step before giving up */
++		end = min(end, start + LKL_GROW_ALIGN);
++		if (lkl_ops->mem_commit((void *)start, end - start)) {
++			grow_failed = jiffies;
++			grow_has_failed = true;
++			spin_unlock(&grow_lock);
++			pr_warn_ratelimited("lkl: the host has no memory to give (%lu MB committed)\n",
++					    (start - memory_start) >> 20);
++			return 0;
++		}
++	}
++	WRITE_ONCE(online_end, end);
++	grow_has_failed = false;
++	spin_unlock(&grow_lock);
++
++	pr_info_ratelimited("lkl: memory %lu MB -> %lu MB committed\n",
++			    (start - memory_start) >> 20,
++			    (end - memory_start) >> 20);
++	return free_reserved_area((void *)start, (void *)end, -1, NULL);
++}
++
++/* keep this much available: 1/8 of the memory, and at least one step */
++static unsigned long lkl_mem_floor(void)
++{
++	return max(LKL_GROW_CHUNK >> PAGE_SHIFT, totalram_pages() / 8);
++}
++
++static void lkl_mem_grow_fn(struct work_struct *work);
++static DECLARE_DEFERRABLE_WORK(lkl_mem_grow_work, lkl_mem_grow_fn);
++
++static void lkl_mem_grow_fn(struct work_struct *work)
++{
++	long avail;
++
++	while ((avail = si_mem_available()) < (long)lkl_mem_floor() &&
++	       lkl_mem_grow(LKL_GROW_CHUNK))
++		;
++	if (READ_ONCE(online_end) < memory_end)
++		queue_delayed_work(system_wq, &lkl_mem_grow_work,
++				   avail < 2 * (long)lkl_mem_floor() ?
++				   LKL_GROW_PERIOD_SHORT : LKL_GROW_PERIOD);
++}
++
++/*
++ * An allocation that reclaim could not satisfy (memory that cannot be
++ * reclaimed came faster than the worker looks, or no free block of its order
++ * is left: there is no compaction without an MMU) gets a new step right away.
++ * This runs before the cache drop of oom.c, which it makes unnecessary.
++ */
++static int lkl_mem_oom_notify(struct notifier_block *nb, unsigned long unused,
++			      void *parm)
++{
++	unsigned long *freed = parm;
++	unsigned long pages = lkl_mem_grow(LKL_GROW_CHUNK);
++
++	if (!pages)
++		return NOTIFY_OK;
++	*freed += pages;
++	return NOTIFY_STOP;
++}
++
++static struct notifier_block lkl_mem_oom_nb = {
++	.notifier_call = lkl_mem_oom_notify,
++	.priority = 1,
++};
++
++static int __init lkl_mem_grow_init(void)
++{
++	if (online_end >= memory_end)
++		return 0;
++	queue_delayed_work(system_wq, &lkl_mem_grow_work, LKL_GROW_PERIOD);
++	return register_oom_notifier(&lkl_mem_oom_nb);
++}
++late_initcall(lkl_mem_grow_init);
++
+ /*
+  * In our case __init memory is not part of the page allocator so there is
+  * nothing to free.
+-- 
+2.53.0
+

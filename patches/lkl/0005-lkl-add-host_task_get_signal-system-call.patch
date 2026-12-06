@@ -1,0 +1,357 @@
+From 2ebe65b3fec4344d650ebb57ec478239b6f6122c Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 16:23:13 +0900
+Subject: [PATCH 05/27] lkl: add host_task_get_signal system call
+
+Host tasks never return to user space, so the kernel never runs
+get_signal() for them. Pending signals interrupt their system calls and
+stay pending; signals with a fatal default action end the thread group
+through complete_signal(), but signals that dump core do not, and stop
+signals neither stop the task nor notify the parent. An application
+that runs programs on behalf of its host tasks and delivers their
+signals itself (e.g. a Linux-compatible process runtime with LKL as its
+kernel) can dequeue signals with rt_sigtimedwait(), but has no way to
+implement job control (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU with wait4()
+WUNTRACED/WCONTINUED and SIGCONT) or core-dump signals with the right
+exit status.
+
+Add host_task_get_signal(info), which runs get_signal() for the calling
+host task, as the kernel does for user tasks before the return to user
+space:
+
+- ignored signals are discarded;
+- a stop signal with the default action stops the thread group and
+  notifies the parent; the call blocks until the task is continued,
+  and the parent is notified again;
+- a fatal signal ends the thread group with the signal as the exit
+  status; the call returns -ESRCH, and the host thread no longer has a
+  host task;
+- a signal with a handler is dequeued, its siginfo is copied to @info
+  and its number returned, for the application to run the handler.
+
+Since get_signal() may end the task, the system call is run from
+jmp_buf_set() with TIF_SCHED_JB and jb_on_dead set, as exit() is, so
+that the dying task jumps back to the host thread. A stopped task is
+switched out without jumping back and resumes once continued. The state
+of the call is kept on the stack of the host thread, as the dead task
+may be freed as soon as its parent reaps it.
+
+Add a boot test that dequeues a handled signal, stops and continues a
+host task (seen by wait4() with WUNTRACED and WCONTINUED) and ends it
+with SIGQUIT.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/asm/thread_info.h |   1 +
+ arch/lkl/include/asm/unistd.h      |   1 +
+ arch/lkl/include/uapi/asm/unistd.h |   1 +
+ arch/lkl/kernel/syscalls.c         |  94 +++++++++++++++++++++++++
+ arch/lkl/kernel/threads.c          |   1 +
+ tools/lkl/tests/boot.c             | 109 +++++++++++++++++++++++++++++
+ 6 files changed, 207 insertions(+)
+
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index 1b9c79256..e774530d9 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -32,6 +32,7 @@ struct thread_info {
+ 	struct lkl_sem *sched_sem;
+ 	struct lkl_jmp_buf sched_jb;
+ 	bool jb_on_dead;	/* take sched_jb only once the task is dead */
++	void *jb_arg;		/* argument of the function run from sched_jb */
+ 	bool dead;
+ 	lkl_thread_t tid;
+ 	struct task_struct *prev_sched;
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index 0318fcc5e..675e51ac3 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -3,6 +3,7 @@
+ __SYSCALL(__NR_virtio_mmio_device_add, sys_virtio_mmio_device_add)
+ __SYSCALL(__NR_new_thread_group_leader, sys_new_thread_group_leader)
+ __SYSCALL(__NR_host_task_clone, sys_host_task_clone)
++__SYSCALL(__NR_host_task_get_signal, sys_host_task_get_signal)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index 98bee1dc3..b098eadb7 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -17,3 +17,4 @@
+ #define __NR_virtio_mmio_device_add		(__NR_arch_specific_syscall + 0)
+ #define __NR_new_thread_group_leader	(__NR_arch_specific_syscall + 1)
+ #define __NR_host_task_clone		(__NR_arch_specific_syscall + 2)
++#define __NR_host_task_get_signal	(__NR_arch_specific_syscall + 3)
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 6be81773b..c5529490f 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -2,6 +2,7 @@
+ #include <linux/irq.h>
+ #include <linux/sched.h>
+ #include <linux/sched/task.h>
++#include <linux/sched/signal.h>
+ #include <linux/interrupt.h>
+ #include <linux/jhash.h>
+ #include <linux/slab.h>
+@@ -24,6 +25,8 @@ static asmlinkage long sys_new_thread_group_leader(void);
+ 
+ static asmlinkage long sys_host_task_clone(pid_t pid, unsigned long flags);
+ 
++static asmlinkage long sys_host_task_get_signal(siginfo_t __user *info);
++
+ typedef long (*syscall_handler_t)(long arg1, ...);
+ 
+ #undef __SYSCALL
+@@ -189,6 +192,53 @@ static void exit_host_task(struct task_struct *task, long no, long *params)
+ 	lkl_ops->jmp_buf_set(&ti->sched_jb, exit_task_with_status);
+ }
+ 
++/* A host_task_get_signal() call, kept on the stack of the host thread */
++struct get_signal_call {
++	long *params;
++	long ret;
++	bool done;
++};
++
++static void get_signal_task(void)
++{
++	struct get_signal_call *call = current_thread_info()->jb_arg;
++
++	call->ret = run_syscall(__NR_host_task_get_signal, call->params);
++	call->done = true;
++}
++
++/*
++ * Run host_task_get_signal() for a host task. A fatal signal ends the
++ * thread group of the task inside get_signal(), so, as for exit(), run the
++ * system call from jmp_buf_set() with TIF_SCHED_JB set: if the task dies,
++ * it jumps back to the host thread, which then no longer has a host task.
++ * A stopped task is switched out before that and resumes when it is
++ * continued; jb_on_dead keeps it from jumping back then. The state of the
++ * call is kept on the stack of the host thread since a dead task may be
++ * freed as soon as its parent reaps it.
++ */
++static long get_signal_host_task(struct task_struct *task, long *params)
++{
++	struct thread_info *ti = task_thread_info(task);
++	struct get_signal_call call = { .params = params };
++
++	ti->jb_arg = &call;
++	ti->jb_on_dead = true;
++	set_ti_thread_flag(ti, TIF_SCHED_JB);
++	lkl_ops->jmp_buf_set(&ti->sched_jb, get_signal_task);
++	if (!call.done) {
++		/* the CPU now belongs to another task, so no lkl_cpu_put() */
++		lkl_ops->tls_set(task_key, NULL);
++		host_task_id--;
++		return -ESRCH;
++	}
++	clear_ti_thread_flag(ti, TIF_SCHED_JB);
++	ti->jb_on_dead = false;
++	ti->jb_arg = NULL;
++	lkl_cpu_put();
++	return call.ret;
++}
++
+ long lkl_syscall(long no, long *params)
+ {
+ 	struct task_struct *task = host0;
+@@ -227,6 +277,10 @@ long lkl_syscall(long no, long *params)
+ 		return 0;
+ 	}
+ 
++	if (no == __NR_host_task_get_signal && lkl_ops->tls_set &&
++	    task != host0)
++		return get_signal_host_task(task, params);
++
+ 	ret = run_syscall(no, params);
+ 
+ 	if (no == __NR_reboot) {
+@@ -409,3 +463,43 @@ SYSCALL_DEFINE2(host_task_clone, pid_t, pid, unsigned long, flags)
+ 	// The new task has been created in lkl_syscall routine.
+ 	return task_pid_vnr(current);
+ }
++
++/*
++ * host_task_get_signal(info) - handle the pending signals of the host task
++ *
++ * Host tasks never return to user space, so the kernel does not handle
++ * their pending signals as it does for user tasks before the return to user
++ * space. An application that delivers signals to the code it runs on behalf
++ * of its host tasks can have them handled by calling this system call, e.g.
++ * after a system call was interrupted. It runs get_signal() for the calling
++ * host task:
++ *
++ * - ignored signals are discarded;
++ * - a stop signal with the default action stops the thread group and
++ *   notifies the parent (job control); the call blocks until the task is
++ *   continued with SIGCONT, then the parent is notified again;
++ * - a fatal signal ends the thread group with the signal as its exit
++ *   status, as the kernel does for user tasks. The call returns -ESRCH and
++ *   the calling host thread no longer has a host task;
++ * - a signal with a handler is dequeued: its siginfo is copied to @info
++ *   (if not NULL) and its number is returned. Running the handler is up to
++ *   the application.
++ *
++ * Returns 0 once no signal is left to be handled. It may not be used by
++ * host0.
++ */
++SYSCALL_DEFINE1(host_task_get_signal, siginfo_t __user *, info)
++{
++	struct ksignal ksig;
++
++	if (current == host0)
++		return -EINVAL;
++
++	if (!get_signal(&ksig))
++		return 0;
++
++	if (info && copy_siginfo_to_user(info, &ksig.info))
++		return -EFAULT;
++
++	return ksig.sig;
++}
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 358dd06eb..c219bbe2e 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -15,6 +15,7 @@ static int init_ti(struct thread_info *ti)
+ 
+ 	ti->dead = false;
+ 	ti->jb_on_dead = false;
++	ti->jb_arg = NULL;
+ 	ti->prev_sched = NULL;
+ 	ti->tid = 0;
+ 
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index 47a96b7b7..f8a362078 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -912,6 +912,114 @@ static int lkl_test_host_task_siginfo(void)
+ 	return res;
+ }
+ 
++struct lkl_test_get_signal {
++	long from;		/* parent of the new task */
++	long pid;		/* the new task */
++	long usr1;		/* host_task_get_signal for SIGUSR1 (handled) */
++	int usr1_code;		/* its si_code */
++	long stop;		/* host_task_get_signal after SIGSTOP */
++	long quit;		/* host_task_get_signal for SIGQUIT (fatal) */
++	struct lkl_sem *cloned;	/* up once the new task is created */
++};
++
++static void get_signal_handler(int sig)
++{
++}
++
++static void thread_get_signal(void *arg)
++{
++	struct lkl_test_get_signal *t = (struct lkl_test_get_signal *)arg;
++	struct lkl_sigaction sa;
++	lkl_siginfo_t info;
++
++	t->pid = lkl_sys_host_task_clone(t->from, LKL_SIGCHLD);
++	lkl_host_ops.sem_up(t->cloned);
++	if (t->pid < 0)
++		return;
++
++	/* a signal with a handler is returned to the caller */
++	memset(&sa, 0, sizeof(sa));
++	sa.lkl_sa_handler = get_signal_handler;
++	lkl_sys_rt_sigaction(LKL_SIGUSR1, &sa, NULL, sizeof(lkl_sigset_t));
++	lkl_sys_tgkill(t->pid, t->pid, LKL_SIGUSR1);
++	memset(&info, 0, sizeof(info));
++	t->usr1 = lkl_sys_host_task_get_signal(&info);
++	t->usr1_code = info.si_code;
++
++	/* blocks until the parent sends SIGCONT */
++	lkl_sys_tgkill(t->pid, t->pid, LKL_SIGSTOP);
++	t->stop = lkl_sys_host_task_get_signal(NULL);
++
++	/* ends the task; the host thread returns here without one */
++	lkl_sys_tgkill(t->pid, t->pid, LKL_SIGQUIT);
++	t->quit = lkl_sys_host_task_get_signal(NULL);
++}
++
++static int lkl_test_host_task_get_signal(void)
++{
++	struct lkl_test_get_signal t;
++	lkl_thread_t thread;
++	int status = 0, ret = TEST_FAILURE;
++	long wpid;
++
++	if (set_sigchld(LKL_SIG_DFL) < 0) {
++		lkl_test_logf("failed to set SIGCHLD to SIG_DFL\n");
++		return TEST_FAILURE;
++	}
++
++	memset(&t, 0, sizeof(t));
++	t.from = lkl_sys_getpid();
++	t.cloned = lkl_host_ops.sem_alloc(0);
++	thread = lkl_host_ops.thread_create(thread_get_signal, &t);
++	if (!thread) {
++		lkl_test_logf("failed to create thread\n");
++		goto out;
++	}
++	/*
++	 * The new thread runs as this task while it clones it, so do not
++	 * enter a system call before that is done.
++	 */
++	lkl_host_ops.sem_down(t.cloned);
++
++	wpid = lkl_sys_wait4(-1, &status, 2 /* WUNTRACED */, NULL);
++	if (wpid <= 0 || (status & 0xff) != 0x7f ||
++	    ((status >> 8) & 0xff) != LKL_SIGSTOP) {
++		lkl_test_logf("wait4(WUNTRACED)=%ld status=%x\n", wpid, status);
++		goto join;
++	}
++	lkl_sys_kill(wpid, LKL_SIGCONT);
++	wpid = lkl_sys_wait4(wpid, &status, 8 /* WCONTINUED */, NULL);
++	/*
++	 * The continued task goes on to SIGQUIT at once; if it is already
++	 * dead, wait4() reports its death instead of the continuation.
++	 */
++	if (wpid == t.pid && status == 0xffff)
++		wpid = lkl_sys_wait4(wpid, &status, 0, NULL);
++	if (wpid != t.pid || (status & 0x7f) != LKL_SIGQUIT) {
++		lkl_test_logf("wait4=%ld status=%x\n", wpid, status);
++		goto join;
++	}
++	ret = TEST_SUCCESS;
++join:
++	if (lkl_host_ops.thread_join(thread)) {
++		lkl_test_logf("failed to join thread\n");
++		ret = TEST_FAILURE;
++	}
++	if (t.usr1 != LKL_SIGUSR1 || t.usr1_code != LKL_SI_TKILL ||
++	    t.stop != 0 || t.quit != -LKL_ESRCH) {
++		lkl_test_logf("SIGUSR1 %ld (si_code %d), SIGSTOP %ld, SIGQUIT %ld\n",
++			      t.usr1, t.usr1_code, t.stop, t.quit);
++		ret = TEST_FAILURE;
++	}
++	if (ret == TEST_SUCCESS)
++		lkl_test_logf("pid %ld stopped, continued, killed by SIGQUIT\n",
++			      t.pid);
++out:
++	lkl_host_ops.sem_free(t.cloned);
++	set_sigchld(LKL_SIG_IGN);
++	return ret;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -1178,6 +1286,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(host_task_clone_errors),
+ 	LKL_TEST(host_task_clone_orphan),
+ 	LKL_TEST(host_task_siginfo),
++	LKL_TEST(host_task_get_signal),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

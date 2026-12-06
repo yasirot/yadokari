@@ -1,0 +1,26 @@
+From f0dbb6a341cc611b76772c6ea910fd6b7cbc626a Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Sat, 14 Nov 2026 13:06:49 +0000
+Subject: [PATCH] xwm: flush after closing a window for the shell
+
+close_window() is called by the shell (rdprail-shell, when the RDP client closes a RAIL window), not from the X event loop, and did not flush the X connection. WM_DELETE_WINDOW stayed in the XCB buffer until some other X request was flushed, so an X application closed from Windows kept running for up to 30 seconds or more.
+---
+ xwayland/window-manager.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/xwayland/window-manager.c b/xwayland/window-manager.c
+index a7549df..f449365 100644
+--- a/xwayland/window-manager.c
++++ b/xwayland/window-manager.c
+@@ -3296,6 +3296,8 @@ close_window(struct weston_surface *surface)
+ {
+ 	struct weston_wm_window *window = get_wm_window(surface);
+ 	weston_wm_window_close(window, XCB_TIME_CURRENT_TIME);
++	/* called from the shell, not from the X event loop, which flushes */
++	xcb_flush(window->wm->conn);
+ }
+ 
+ static const struct weston_xwayland_client_interface shell_client = {
+-- 
+2.43.0
+

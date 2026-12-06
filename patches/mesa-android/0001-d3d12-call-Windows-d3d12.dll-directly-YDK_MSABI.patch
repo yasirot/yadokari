@@ -1,0 +1,419 @@
+d3d12: call Windows' d3d12.dll directly (YDK_MSABI)
+
+yadokari runs Linux programs in a Windows process (ydkproc). With the
+native_gpu setting, /dev/dxg gives the program the addresses of Windows'
+D3D12, DXCore and a few kernel32 functions, so Android (bionic) can use
+the Windows D3D12 runtime and driver without WSL's glibc libd3d12.so.
+
+Build with -DYDK_MSABI and DirectX-Headers whose calling convention
+macros are __attribute__((ms_abi)) (tools/build/mesa-android.sh):
+
+- Methods that return a struct use the MinGW form (hidden return
+  pointer), as MSVC's x64 ABI does for member functions.
+- Fences wait on Windows events (CreateEventW, WaitForSingleObject,
+  CloseHandle through d3d12_ydk_native.h), not eventfds.
+- A dma-buf fd and a shared NT handle are exchanged through /dev/dxg
+  (YDK_DXG_IOC_SHARE, YDK_DXG_IOC_NTHANDLE): export converts the handle
+  from CreateSharedHandle into an fd; import opens the fd's handle and
+  closes it after OpenSharedHandle.
+- DXIL is signed here: Windows' D3D12 refuses a container whose hash does
+  not match unless experimental features are enabled (developer mode),
+  and there is no dxil.dll. The hash is DXC's ComputeHashRetail (MD5's
+  compression with its own final padding) over the container from the
+  Version field; d3d12_ydk_native.h computes it after nir_to_dxil.
+- Experimental shader models are enabled only with
+  D3D12_DEBUG=experimental, as on Windows.
+- The adapter name (MESA_D3D12_DEFAULT_ADAPTER_NAME) is read with
+  os_get_option, so the Android property mesa.d3d12.default.adapter.name
+  selects it too. An Android process does not inherit the environment,
+  and without a name Mesa picks the integrated GPU, which may not be the
+  one the compositor opens the shared textures on.
+diff --git a/src/gallium/drivers/d3d12/d3d12_common.h b/src/gallium/drivers/d3d12/d3d12_common.h
+--- a/src/gallium/drivers/d3d12/d3d12_common.h
++++ b/src/gallium/drivers/d3d12/d3d12_common.h
+@@ -52,7 +52,9 @@
+ #endif /* D3D12_TEXTURE_DATA_PITCH_ALIGNMENT */
+ 
+ #if defined(__cplusplus)
+-#if !defined(_WIN32) || defined(_MSC_VER)
++/* yadokari (YDK_MSABI): Windows の d3d12.dll を直接呼ぶ (呼び出し規約は ms_abi)。構造体を返すメソッドは MinGW と同じく
++ * 隠れた引数で返す形 (DirectX-Headers もそちらの宣言にしてある) */
++#if (!defined(_WIN32) && !defined(YDK_MSABI)) || defined(_MSC_VER)
+ inline D3D12_CPU_DESCRIPTOR_HANDLE
+ GetCPUDescriptorHandleForHeapStart(ID3D12DescriptorHeap *heap)
+ {
+diff --git a/src/gallium/drivers/d3d12/d3d12_compiler.cpp b/src/gallium/drivers/d3d12/d3d12_compiler.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_compiler.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_compiler.cpp
+@@ -26,6 +26,7 @@
+ #include "d3d12_debug.h"
+ #include "d3d12_screen.h"
+ #include "d3d12_nir_passes.h"
++#include "d3d12_ydk_native.h"
+ #include "nir_to_dxil.h"
+ #include "dxil_nir.h"
+ #include "dxil_nir_lower_int_cubemaps.h"
+@@ -149,6 +150,11 @@
+       debug_printf("D3D12: nir_to_dxil failed\n");
+       return NULL;
+    }
++#ifdef YDK_MSABI
++   /* yadokari: Windows の D3D12 は署名の無い DXIL を断る。dxil.dll の代わりにコンテナのハッシュを入れる */
++   if (!(d3d12_debug & D3D12_DEBUG_EXPERIMENTAL))
++      ydk_dxil_sign((uint8_t *)tmp.data, tmp.size);
++#endif
+ 
+    // Non-ubo variables
+    shader->begin_srv_binding = (UINT_MAX);
+diff --git a/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp b/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp
+@@ -25,6 +25,7 @@
+ #include "d3d12_public.h"
+ 
+ #include "util/u_debug.h"
++#include "util/os_misc.h"
+ #include "util/u_memory.h"
+ #include "util/u_dl.h"
+ 
+@@ -73,8 +74,9 @@
+    if (SUCCEEDED(factory->CreateAdapterList(1, &DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS, &list))) {
+ 
+ #ifndef _WIN32
+-      // Pick the user selected adapter if any
+-      char *adapter_name = getenv("MESA_D3D12_DEFAULT_ADAPTER_NAME");
++      // Pick the user selected adapter if any. os_get_option also reads the Android property
++      // mesa.d3d12.default.adapter.name (an Android process does not inherit the environment)
++      const char *adapter_name = os_get_option("MESA_D3D12_DEFAULT_ADAPTER_NAME");
+       if (adapter_name) {
+          for (unsigned i=0; i<list->GetAdapterCount(); i++) {
+             if (SUCCEEDED(list->GetAdapter(i, &adapter))) {
+diff --git a/src/gallium/drivers/d3d12/d3d12_fence.h b/src/gallium/drivers/d3d12/d3d12_fence.h
+--- a/src/gallium/drivers/d3d12/d3d12_fence.h
++++ b/src/gallium/drivers/d3d12/d3d12_fence.h
+@@ -53,6 +53,30 @@
+    DWORD timeout_ms = (timeout_ns == OS_TIMEOUT_INFINITE || timeout_ns > MaxTimeoutInNs) ? INFINITE : (DWORD)(timeout_ns / NsPerMs);
+    return WaitForSingleObject(event, timeout_ms) == WAIT_OBJECT_0;
+ }
++#elif defined(YDK_MSABI)
++/* yadokari: Windows の d3d12.dll には Windows のイベントを渡す (kernel32 を d3d12_ydk_native.h で引く) */
++#include "d3d12_ydk_native.h"
++
++inline void
++d3d12_fence_close_event(HANDLE event, int fd)
++{
++   ydk_CloseHandle(event);
++}
++
++inline HANDLE
++d3d12_fence_create_event(int *fd)
++{
++   *fd = -1;
++   return ydk_CreateEventW();
++}
++
++inline bool
++d3d12_fence_wait_event(HANDLE event, int event_fd, uint64_t timeout_ns)
++{
++   uint32_t timeout_ms = (timeout_ns == OS_TIMEOUT_INFINITE || timeout_ns > MaxTimeoutInNs) ? 0xffffffffu /* INFINITE */ :
++                                                                                            (uint32_t)(timeout_ns / NsPerMs);
++   return ydk_WaitForSingleObject(event, timeout_ms) == 0 /* WAIT_OBJECT_0 */;
++}
+ #else
+ #include <sys/eventfd.h>
+ #include <poll.h>
+diff --git a/src/gallium/drivers/d3d12/d3d12_resource.cpp b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_resource.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+@@ -28,6 +28,7 @@
+ #include "d3d12_format.h"
+ #include "d3d12_screen.h"
+ #include "d3d12_debug.h"
++#include "d3d12_ydk_native.h"
+ 
+ #include "pipebuffer/pb_bufmgr.h"
+ #include "util/slab.h"
+@@ -576,6 +577,10 @@
+ 
+ #ifdef _WIN32
+    HANDLE d3d_handle = handle->handle;
++#elif defined(YDK_MSABI)
++   /* yadokari: dmabuf の fd → このプロセスの共有の NT ハンドル (OpenSharedHandle の後で閉じる) */
++   HANDLE d3d_handle = handle->type == WINSYS_HANDLE_TYPE_FD ? ydk_fd_to_handle(handle->handle) : nullptr;
++   HANDLE ydk_handle_to_close = d3d_handle;
+ #else
+    HANDLE d3d_handle = (HANDLE) (intptr_t) handle->handle;
+ #endif
+@@ -604,6 +609,9 @@
+                          "(%p) via shared NT handle.\n", hr, handle->com_obj);
+             return NULL;
+          }
++#ifdef YDK_MSABI
++         ydk_handle_to_close = d3d_handle;
++#endif
+       }
+    }
+ #endif
+@@ -634,6 +642,8 @@
+    if (d3d_handle_to_close) {
+       CloseHandle(d3d_handle_to_close);
+    }
++#elif defined(YDK_MSABI)
++   ydk_CloseHandle(ydk_handle_to_close);
+ #endif
+ 
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed_footprint = {};
+@@ -856,6 +866,20 @@
+       
+ #ifdef _WIN32
+       handle->handle = d3d_handle;
++#elif defined(YDK_MSABI)
++      {
++         /* yadokari: 共有の NT ハンドル → dmabuf として配る fd (ハンドルは ydkproc が引き取る)。大きさは最初の
++          * サブリソースの写しの大きさ (行の幅 × 高さ。stride として配るものと同じ)。fd の lseek が返す */
++         D3D12_RESOURCE_DESC desc = GetDesc(d3d12_resource_resource(res));
++         UINT64 total = 0;
++         if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
++            total = desc.Width;
++         else
++            screen->dev->GetCopyableFootprints(&desc, 0, 1, 0, nullptr, nullptr, nullptr, &total);
++         handle->handle = ydk_handle_to_fd(d3d_handle, total);
++         if ((int)handle->handle < 0)
++            return false;
++      }
+ #else
+       handle->handle = (int)(intptr_t)d3d_handle;
+ #endif
+diff --git a/src/gallium/drivers/d3d12/d3d12_screen.cpp b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+--- a/src/gallium/drivers/d3d12/d3d12_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+@@ -853,7 +853,9 @@
+ create_device(util_dl_library *d3d12_mod, IUnknown *adapter, ID3D12DeviceFactory *factory)
+ {
+ 
+-#ifdef _WIN32
++   /* yadokari (YDK_MSABI): Windows の D3D12 は開発者モードでないと実験的な機能を断る。DXIL は自分で署名する
++    * (d3d12_compiler.cpp) ので、Windows と同じく D3D12_DEBUG=experimental のときだけ */
++#if defined(_WIN32) || defined(YDK_MSABI)
+    if (d3d12_debug & D3D12_DEBUG_EXPERIMENTAL)
+ #endif
+    {
+diff --git a/src/gallium/drivers/d3d12/d3d12_video_types.h b/src/gallium/drivers/d3d12/d3d12_video_types.h
+--- a/src/gallium/drivers/d3d12/d3d12_video_types.h
++++ b/src/gallium/drivers/d3d12/d3d12_video_types.h
+@@ -44,7 +44,7 @@
+ 
+ #define D3D12_VIDEO_USE_NEW_ENCODECMDLIST4_INTERFACE (USE_D3D12_PREVIEW_HEADERS && (D3D12_PREVIEW_SDK_VERSION >= 717))
+ 
+-#if !defined(_WIN32) || defined(_MSC_VER)
++#if (!defined(_WIN32) && !defined(YDK_MSABI)) || defined(_MSC_VER)
+ inline D3D12_VIDEO_DECODER_HEAP_DESC
+ GetDesc(ID3D12VideoDecoderHeap *heap)
+ {
+diff --git a/src/gallium/drivers/d3d12/d3d12_ydk_native.h b/src/gallium/drivers/d3d12/d3d12_ydk_native.h
+--- a/src/gallium/drivers/d3d12/d3d12_ydk_native.h
++++ b/src/gallium/drivers/d3d12/d3d12_ydk_native.h
+@@ -0,0 +1,203 @@
++/*
++ * yadokari (YDK_MSABI): Windows の d3d12.dll を Linux のプロセス (Android の bionic) から直接呼ぶときの、Windows の
++ * 関数と共有のハンドルの手当て。
++ *
++ * yadokari の ydkproc は Windows のプロセスで、ydk.conf の native_gpu のディストリでは、/dev/dxg の ioctl
++ * (YDK_DXG_IOC_NATIVE) が Windows の関数 (決めたものだけ) の番地を渡す。D3D12 と DXCore の入口は libd3d12.so /
++ * libdxcore.so の代わり (yadokari の src/android の d3d12shim) が渡し、ここではフェンスを待つ kernel32 のイベントと、
++ * 共有の NT ハンドルと fd (dmabuf として配るもの) の取り替えを扱う。
++ *
++ *   - NT ハンドル → fd: YDK_DXG_IOC_SHARE (ydkd に預けて fd にする。NT ハンドルは ydkproc が持つ)
++ *   - fd → NT ハンドル: YDK_DXG_IOC_NTHANDLE (呼んだプロセスのハンドルの複製。閉じるのは呼んだ側)
++ */
++#ifndef D3D12_YDK_NATIVE_H
++#define D3D12_YDK_NATIVE_H
++
++#ifdef YDK_MSABI
++#include <fcntl.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#define YDK_MS __attribute__((ms_abi))
++#define YDK_DXG_IOC_NATIVE 0xc0404771u   /* _IOWR('G', 0x71, 64 バイト) */
++#define YDK_DXG_IOC_SHARE 0xc0104772u    /* _IOWR('G', 0x72, 16 バイト: NT ハンドル、大きさ) */
++#define YDK_DXG_IOC_NTHANDLE 0x80084770u /* _IOR('G', 0x70, u64) */
++
++static inline int
++ydk_dxg_fd(void)
++{
++   static int fd = -1;
++   if (fd < 0)
++      fd = open("/dev/dxg", O_RDWR | O_CLOEXEC);
++   return fd;
++}
++
++static inline void *
++ydk_native_proc(const char *name)
++{
++   struct {
++      char name[56];
++      uint64_t fn;
++   } a;
++   memset(&a, 0, sizeof a);
++   strncpy(a.name, name, sizeof a.name - 1);
++   if (ydk_dxg_fd() < 0 || ioctl(ydk_dxg_fd(), YDK_DXG_IOC_NATIVE, &a) < 0)
++      return NULL;
++   return (void *)(uintptr_t)a.fn;
++}
++
++typedef void *(YDK_MS *ydk_create_event_fn)(void *, int, int, const void *);
++typedef uint32_t(YDK_MS *ydk_wait_fn)(void *, uint32_t);
++typedef int(YDK_MS *ydk_close_fn)(void *);
++
++static inline void *
++ydk_CreateEventW(void)
++{
++   static ydk_create_event_fn f;
++   if (!f)
++      f = (ydk_create_event_fn)ydk_native_proc("kernel32.dll!CreateEventW");
++   return f ? f(NULL, 0, 0, NULL) : NULL;
++}
++
++static inline uint32_t
++ydk_WaitForSingleObject(void *h, uint32_t ms)
++{
++   static ydk_wait_fn f;
++   if (!f)
++      f = (ydk_wait_fn)ydk_native_proc("kernel32.dll!WaitForSingleObject");
++   return f ? f(h, ms) : 0xffffffffu;
++}
++
++static inline void
++ydk_CloseHandle(void *h)
++{
++   static ydk_close_fn f;
++   if (!f)
++      f = (ydk_close_fn)ydk_native_proc("kernel32.dll!CloseHandle");
++   if (f && h)
++      f(h);
++}
++
++/* 共有の NT ハンドルを fd にする (ハンドルは ydkproc が引き取る)。size は資源の大きさ (バイト)。fd の lseek (SEEK_END) が
++ * それを返す (Linux の dmabuf と同じ。Android の minigbm は取り込むときに見る)。失敗なら -1 (ハンドルは閉じる) */
++static inline int
++ydk_handle_to_fd(void *h, uint64_t size)
++{
++   uint64_t v[2] = {(uint64_t)(uintptr_t)h, size};
++   if (ydk_dxg_fd() < 0 || ioctl(ydk_dxg_fd(), YDK_DXG_IOC_SHARE, v) < 0) {
++      ydk_CloseHandle(h);
++      return -1;
++   }
++   return (int)v[0];
++}
++
++/* fd (ほかのプロセスから受け取ったものでもよい) の共有の NT ハンドル。閉じるのは呼んだ側 (ydk_CloseHandle) */
++static inline void *
++ydk_fd_to_handle(int fd)
++{
++   uint64_t v = 0;
++   if (ioctl(fd, YDK_DXG_IOC_NTHANDLE, &v) < 0)
++      return NULL;
++   return (void *)(uintptr_t)v;
++}
++
++/*
++ * DXIL のコンテナのハッシュ (DXIL の「署名」)。Windows の D3D12 は、ハッシュの合わない DXIL を (開発者モードで実験的な
++ * 機能を有効にしないかぎり) 断る。Windows の Mesa は DXIL の検証器 (dxil.dll) に入れさせるが、ハッシュは鍵の無い
++ * MD5 の変種なので、ここで計算して入れる。DirectX Shader Compiler の ComputeHashRetail と同じ: MD5 の圧縮関数を
++ * そのまま使い、終わりの詰め方だけが違う (最後のブロックの先頭の 4 バイトに長さ×8、末尾の 4 バイトに 1 | 長さ×2)。
++ * 範囲はコンテナの Version (20 バイト目) から終わりまでで、結果は Digest (4 バイト目からの 16 バイト) に入れる
++ */
++static inline uint32_t
++ydk_rol32(uint32_t x, unsigned c)
++{
++   return (x << c) | (x >> (32 - c));
++}
++
++static inline void
++ydk_md5_block(uint32_t st[4], const uint32_t x[16])
++{
++   static const uint32_t k[64] = {
++      0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
++      0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
++      0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
++      0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
++      0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
++      0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
++      0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
++      0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
++   };
++   static const uint8_t s[16] = {7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
++   uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
++   for (unsigned i = 0; i < 64; i++) {
++      uint32_t f;
++      unsigned g;
++      if (i < 16) {
++         f = (b & c) | (~b & d);
++         g = i;
++      } else if (i < 32) {
++         f = (d & b) | (~d & c);
++         g = (5 * i + 1) & 15;
++      } else if (i < 48) {
++         f = b ^ c ^ d;
++         g = (3 * i + 5) & 15;
++      } else {
++         f = c ^ (b | ~d);
++         g = (7 * i) & 15;
++      }
++      uint32_t t = d;
++      d = c;
++      c = b;
++      b = b + ydk_rol32(a + f + k[i] + x[g], s[(i >> 4) * 4 + (i & 3)]);
++      a = t;
++   }
++   st[0] += a;
++   st[1] += b;
++   st[2] += c;
++   st[3] += d;
++}
++
++static inline void
++ydk_dxil_sign(uint8_t *container, size_t size)
++{
++   if (size < 32 || memcmp(container, "DXBC", 4))
++      return;
++   const uint8_t *p = container + 20;
++   uint32_t n = (uint32_t)(size - 20);
++   uint32_t st[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
++   uint32_t x[16];
++   uint32_t full = n / 64, rem = n % 64;
++   for (uint32_t i = 0; i < full; i++) {
++      memcpy(x, p + i * 64, 64);
++      ydk_md5_block(st, x);
++   }
++   /* 終わり: 残り (rem バイト) の後に 0x80 と 0 を詰め、最後のブロックを [長さ×8][...56 バイト...][1 | 長さ×2] にする。
++    * 残りが 56 バイト以上なら、残りと詰め物のブロックの後に、長さだけのブロックが続く */
++   uint8_t tail[128];
++   memset(tail, 0, sizeof tail);
++   uint32_t bits = n << 3, last = 1 | (n << 1);
++   if (rem < 56) {
++      memcpy(tail, &bits, 4);
++      memcpy(tail + 4, p + full * 64, rem);
++      tail[4 + rem] = 0x80;
++      memcpy(tail + 60, &last, 4);
++      memcpy(x, tail, 64);
++      ydk_md5_block(st, x);
++   } else {
++      memcpy(tail, p + full * 64, rem);
++      tail[rem] = 0x80;
++      memcpy(x, tail, 64);
++      ydk_md5_block(st, x);
++      memset(tail, 0, 64);
++      memcpy(tail, &bits, 4);
++      memcpy(tail + 60, &last, 4);
++      memcpy(x, tail, 64);
++      ydk_md5_block(st, x);
++   }
++   memcpy(container + 4, st, 16);
++}
++#endif /* YDK_MSABI */
++
++#endif /* D3D12_YDK_NATIVE_H */

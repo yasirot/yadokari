@@ -1,0 +1,198 @@
+From e5e273e9df5d70b55f062a644a9588f1f41a4cb7 Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Sat, 14 Nov 2026 12:38:44 +0000
+Subject: [PATCH] rdprail: send window contents with the planar codec
+
+Window contents were sent uncompressed (32 bits per pixel). GTK applications report almost the whole window as damaged on every frame, so a maximized terminal sent about 8 MB per frame and waited for the client acknowledgement for about 160 ms on yadokari, where the RDP connection goes through a relay. Compress with the planar codec (lossless RLE, with the alpha plane) and fall back to uncompressed when it fails. WESTON_RDP_RAIL_PLANAR=false turns it off. The alpha of windows that are not opaque (client-side shadows) was also sent uncompressed, one byte per pixel; run-length encode it as the alpha codec allows. The verbose log shows the sizes and codec of each update.
+---
+ libweston/backend-rdp/rdprail.c | 143 ++++++++++++++++++++++++++++++--
+ 1 file changed, 137 insertions(+), 6 deletions(-)
+
+diff --git a/libweston/backend-rdp/rdprail.c b/libweston/backend-rdp/rdprail.c
+index ce46823..fc4eaf9 100644
+--- a/libweston/backend-rdp/rdprail.c
++++ b/libweston/backend-rdp/rdprail.c
+@@ -37,6 +37,7 @@
+ #include <sys/utsname.h>
+ 
+ #include <winpr/rpc.h>
++#include <freerdp/codec/planar.h>
+ 
+ #include <stdio.h>
+ #include <wchar.h>
+@@ -55,6 +56,115 @@
+ 
+ extern PWtsApiFunctionTable FreeRDP_InitWtsApi(void);
+ 
++/* Compress a BGRA32 bitmap with the planar codec (lossless RLE, with the alpha plane).
++   UI content (text, flat colors) shrinks a lot, which matters when the RDP connection
++   is not a fast local path. Returns NULL to fall back to uncompressed (also when
++   WESTON_RDP_RAIL_PLANAR=false). The caller frees the result. */
++static BYTE *
++rdp_rail_compress_planar(const BYTE *data, int width, int height, int stride, UINT32 *size)
++{
++	static BITMAP_PLANAR_CONTEXT *planar;
++	static int max_width, max_height, disabled = -1;
++	static BYTE *flipped;
++	static size_t flipped_size;
++
++	if (disabled < 0) {
++		const char *s = getenv("WESTON_RDP_RAIL_PLANAR");
++
++		disabled = s && (!strcmp(s, "false") || !strcmp(s, "0"));
++	}
++	if (disabled || width <= 0 || height <= 0)
++		return NULL;
++	if (!planar || width > max_width || height > max_height) {
++		max_width = max(width, max_width);
++		max_height = max(height, max_height);
++		if (!planar)
++			planar = freerdp_bitmap_planar_context_new(PLANAR_FORMAT_HEADER_RLE,
++								   max_width, max_height);
++		else if (!freerdp_bitmap_planar_context_reset(planar, max_width, max_height)) {
++			freerdp_bitmap_planar_context_free(planar);
++			planar = NULL;
++		}
++		if (!planar) {
++			max_width = max_height = 0;
++			return NULL;
++		}
++	}
++	/* The planar encoder writes the planes bottom-up, as for bitmap updates, while
++	   RDPGFX planar is top-down: feed it the rows in reverse order. */
++	if ((size_t)stride * height > flipped_size) {
++		free(flipped);
++		flipped_size = (size_t)stride * height;
++		flipped = malloc(flipped_size);
++		if (!flipped) {
++			flipped_size = 0;
++			return NULL;
++		}
++	}
++	for (int y = 0; y < height; y++)
++		memcpy(flipped + (size_t)y * stride, data + (size_t)(height - 1 - y) * stride,
++		       (size_t)width * 4);
++	*size = 0;
++	return freerdp_bitmap_compress_planar(planar, flipped, PIXEL_FORMAT_BGRA32, width, height,
++					      stride, NULL, size);
++}
++
++static int
++rdp_rail_alpha_rle_put(BYTE *dst, int cap, int n, BYTE value, uint32_t run)
++{
++	int need = run < 0xFF ? 2 : run < 0xFFFF ? 4 : 8;
++
++	if (n < 0 || n + need > cap)
++		return -1;
++	dst[n++] = value;
++	if (run < 0xFF) {
++		dst[n++] = (BYTE)run;
++		return n;
++	}
++	dst[n++] = 0xFF;
++	if (run < 0xFFFF) {
++		dst[n++] = run & 0xFF;
++		dst[n++] = run >> 8;
++		return n;
++	}
++	dst[n++] = 0xFF;
++	dst[n++] = 0xFF;
++	dst[n++] = run & 0xFF;
++	dst[n++] = (run >> 8) & 0xFF;
++	dst[n++] = (run >> 16) & 0xFF;
++	dst[n++] = run >> 24;
++	return n;
++}
++
++/* Run-length encode the alpha bytes of a BGRA32 bitmap as alpha codec segments
++   (CLEARCODEC_ALPHA_RLE_SEGMENT). Returns the size, or -1 when it does not fit in
++   cap bytes (the caller then sends the alpha uncompressed). */
++static int
++rdp_rail_alpha_rle(BYTE *dst, int cap, const BYTE *data, int stride, int width, int height)
++{
++	int n = 0;
++	uint32_t run = 0;
++	BYTE value = 0;
++
++	for (int y = 0; y < height; y++) {
++		const BYTE *p = data + (size_t)y * stride + 3; /* 3 = xxxA. */
++
++		for (int x = 0; x < width; x++, p += 4) {
++			if (run && *p == value) {
++				run++;
++				continue;
++			}
++			if (run && (n = rdp_rail_alpha_rle_put(dst, cap, n, value, run)) < 0)
++				return -1;
++			value = *p;
++			run = 1;
++		}
++	}
++	if (run)
++		n = rdp_rail_alpha_rle_put(dst, cap, n, value, run);
++	return n;
++}
++
+ static void rdp_rail_destroy_window(struct wl_listener *listener, void *data);
+ static void rdp_rail_schedule_update_window(struct wl_listener *listener, void *data);
+ static void rdp_rail_dump_window_label(struct weston_surface *surface, char *label, uint32_t label_size);
+@@ -2816,6 +2926,9 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 				BYTE *data = NULL;
+ 				int alphaCodecHeaderSize = 4;
+ 				BYTE *alpha = NULL;
++				BYTE *planar = NULL;
++				UINT32 planarSize = 0;
++				int rleSize;
+ 				int alphaSize;
+ 				RdpgfxServerContext *gfx_ctx = peer_ctx->rail_grfx_server_context;
+ 				data = xmalloc(damageSize);
+@@ -2855,7 +2968,14 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 				alpha[2] = hasAlpha ? 0 : 1; /* compression: RDP spec indicate this is non-zero value for compressed, but it must be 1.*/
+ 				alpha[3] = 0; /* compression */
+ 
+-				if (hasAlpha) {
++				if (hasAlpha &&
++				    (rleSize = rdp_rail_alpha_rle(&alpha[alphaCodecHeaderSize],
++								  alphaSize - alphaCodecHeaderSize,
++								  data, damageStride,
++								  damage_width, damage_height)) > 0) {
++					alpha[2] = 1; /* RLE */
++					alphaSize = alphaCodecHeaderSize + rleSize;
++				} else if (hasAlpha) {
+ 					BYTE *alphaBits = &data[0];
+ 
+ 					for (int i = 0; i < damage_height; i++, alphaBits+=damageStride) {
+@@ -2923,14 +3043,25 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 							&surfaceCommand);
+ 
+ 				/* send bitmap data */
+-				surfaceCommand.codecId = RDPGFX_CODECID_UNCOMPRESSED;
+-				surfaceCommand.length = damageSize;
+-				surfaceCommand.data = &data[0];
+-				rdp_debug_verbose(b, "SurfaceCommand(frameId:0x%x, windowId:0x%x) for bitmap\n",
++				planar = rdp_rail_compress_planar(data, damage_width, damage_height,
++								  damageStride, &planarSize);
++				if (planar) {
++					surfaceCommand.codecId = RDPGFX_CODECID_PLANAR;
++					surfaceCommand.length = planarSize;
++					surfaceCommand.data = planar;
++				} else {
++					surfaceCommand.codecId = RDPGFX_CODECID_UNCOMPRESSED;
++					surfaceCommand.length = damageSize;
++					surfaceCommand.data = &data[0];
++				}
++				rdp_debug_verbose(b, "SurfaceCommand(frameId:0x%x, windowId:0x%x) for bitmap %dx%d %s %u bytes, alpha %d bytes\n",
+ 						  iter_data->startedFrameId,
+-						  window_id);
++						  window_id, damage_width, damage_height,
++						  planar ? "planar" : "uncompressed",
++						  surfaceCommand.length, alphaSize);
+ 				gfx_ctx->SurfaceCommand(gfx_ctx, &surfaceCommand);
+ 
++				free(planar);
+ 				free(data);
+ 				free(alpha);
+ 			}
+-- 
+2.43.0
+

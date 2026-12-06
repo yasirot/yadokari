@@ -1,0 +1,43 @@
+From d8a6900e60496396de5d42f919aed2600211d26b Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:30:00 +0900
+Subject: [PATCH 21/27] hostfs: Fix the NULL vs IS_ERR() bug for
+ __filemap_get_folio()
+
+__filemap_get_folio() returns an ERR_PTR, never NULL, when it cannot
+get a folio. hostfs_write_begin() checked for NULL, so on an allocation
+failure it returned 0 with an ERR_PTR in *foliop, and
+generic_perform_write() dereferenced it.
+
+On LKL this takes the host process down with an access violation
+whenever a write to a hostfs file needs a new page while the kernel is
+out of memory (for example after tmpfs, which is ramfs without an MMU,
+has filled the memory given with mem=).
+
+Mainline fixed this after the base of LKL with the same change, commit
+bed2cc482600 ("hostfs: Fix the NULL vs IS_ERR() bug for
+__filemap_get_folio()"). This is a backport of it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ fs/hostfs/hostfs_kern.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/fs/hostfs/hostfs_kern.c b/fs/hostfs/hostfs_kern.c
+index 209b6015a..314be7310 100644
+--- a/fs/hostfs/hostfs_kern.c
++++ b/fs/hostfs/hostfs_kern.c
+@@ -473,8 +473,8 @@ static int hostfs_write_begin(struct file *file, struct address_space *mapping,
+ 
+ 	*foliop = __filemap_get_folio(mapping, index, FGP_WRITEBEGIN,
+ 			mapping_gfp_mask(mapping));
+-	if (!*foliop)
+-		return -ENOMEM;
++	if (IS_ERR(*foliop))
++		return PTR_ERR(*foliop);
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+

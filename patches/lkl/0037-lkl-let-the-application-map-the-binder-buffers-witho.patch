@@ -1,0 +1,606 @@
+From 21e148953e84b37e67307db2e21fe483558fbdd9 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 16:24:56 +0900
+Subject: [PATCH] lkl: let the application map the binder buffers without an
+ MMU
+
+Without an MMU the binder allocator cannot insert its pages into the
+process (vm_insert_page() fails), and the host tasks of LKL have no mm at
+all. The application that runs the process owns its memory, so let it do
+the mapping: BINDER_HOST_MAP tells the driver where the application
+mapped the address space instead of mmap(), BINDER_HOST_UNMAP is the
+munmap(), and BINDER_HOST_READ_BUFFER copies a buffer the process was
+given (data.ptr.buffer of BR_TRANSACTION, BR_TRANSACTION_SEC_CTX and
+BR_REPLY) into the mapping before the process reads it. Only the process
+that opened the device can use them, as with mmap().
+
+The pages stay in the kernel: installing a page only allocates it, the
+shrinker frees it without zapping, and binder_alloc_init() takes no mm.
+The address space is closed when the file is released (no vma holds it).
+ANDROID_BINDER_IPC depends on MMU || LKL; with an MMU nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/android/Kconfig             |   7 +-
+ drivers/android/binder.c            |  73 ++++++++
+ drivers/android/binder_alloc.c      | 264 +++++++++++++++++++++++++---
+ drivers/android/binder_alloc.h      |  17 ++
+ include/uapi/linux/android/binder.h |  30 ++++
+ 5 files changed, 364 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/android/Kconfig b/drivers/android/Kconfig
+index 07aa8ae0a..a5950a9d1 100644
+--- a/drivers/android/Kconfig
++++ b/drivers/android/Kconfig
+@@ -3,7 +3,7 @@ menu "Android"
+ 
+ config ANDROID_BINDER_IPC
+ 	bool "Android Binder IPC Driver"
+-	depends on MMU
++	depends on MMU || LKL
+ 	default n
+ 	help
+ 	  Binder is used in Android for both communication between processes,
+@@ -13,6 +13,11 @@ config ANDROID_BINDER_IPC
+ 	  Android process, using Binder to identify, invoke and pass arguments
+ 	  between said processes.
+ 
++	  Without an MMU (LKL), the kernel cannot map the buffers into the
++	  process. The application that runs the process maps the buffer
++	  space itself and copies the buffers it is given out of the kernel
++	  (BINDER_HOST_MAP and BINDER_HOST_READ_BUFFER).
++
+ config ANDROID_BINDERFS
+ 	bool "Android Binderfs filesystem"
+ 	depends on ANDROID_BINDER_IPC
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index 978740537..de51082ad 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -5689,6 +5689,58 @@ static int binder_ioctl_get_extended_error(struct binder_thread *thread,
+ 	return 0;
+ }
+ 
++#ifndef CONFIG_MMU
++/*
++ * Without an MMU, the application that runs the process maps the address
++ * space itself instead of mmap() and copies the buffers the process is
++ * given into it (see BINDER_HOST_MAP in uapi/linux/android/binder.h). As
++ * with mmap(), only the process that opened the device can do it: a child
++ * that inherited the file must not read its parent's buffers.
++ */
++static int binder_ioctl_host(struct binder_proc *proc, unsigned int cmd,
++			     void __user *ubuf)
++{
++	if (proc->tsk != current->group_leader)
++		return -EINVAL;
++
++	switch (cmd) {
++	case BINDER_HOST_MAP: {
++		struct binder_host_map map;
++
++		if (copy_from_user(&map, ubuf, sizeof(map)))
++			return -EFAULT;
++		binder_debug(BINDER_DEBUG_OPEN_CLOSE, "%s: %d %llx (%lld K)\n",
++			     __func__, proc->pid, (u64)map.addr,
++			     (u64)map.size / SZ_1K);
++		return binder_alloc_host_map(&proc->alloc, map.addr, map.size);
++	}
++	case BINDER_HOST_UNMAP:
++		binder_alloc_vma_close(&proc->alloc);
++		return 0;
++	case BINDER_HOST_READ_BUFFER: {
++		struct binder_host_read_buffer rd;
++		size_t len, size;
++		int ret;
++
++		if (copy_from_user(&rd, ubuf, sizeof(rd)))
++			return -EFAULT;
++		len = rd.len;
++		ret = binder_alloc_host_read(&proc->alloc, rd.buffer, rd.offset,
++					     u64_to_user_ptr(rd.dst), &len,
++					     &size);
++		if (ret)
++			return ret;
++		rd.len = len;
++		rd.size = size;
++		if (copy_to_user(ubuf, &rd, sizeof(rd)))
++			return -EFAULT;
++		return 0;
++	}
++	}
++	return -EINVAL;
++}
++#endif
++
+ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+ 	int ret;
+@@ -5897,6 +5949,15 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		if (ret < 0)
+ 			goto err;
+ 		break;
++#ifndef CONFIG_MMU
++	case BINDER_HOST_MAP:
++	case BINDER_HOST_UNMAP:
++	case BINDER_HOST_READ_BUFFER:
++		ret = binder_ioctl_host(proc, cmd, ubuf);
++		if (ret)
++			goto err;
++		break;
++#endif
+ 	default:
+ 		ret = -EINVAL;
+ 		goto err;
+@@ -5913,6 +5974,7 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_MMU
+ static void binder_vma_open(struct vm_area_struct *vma)
+ {
+ 	struct binder_proc *proc = vma->vm_private_data;
+@@ -5972,6 +6034,7 @@ static int binder_mmap(struct file *filp, struct vm_area_struct *vma)
+ 
+ 	return binder_alloc_mmap_handler(&proc->alloc, vma);
+ }
++#endif /* CONFIG_MMU */
+ 
+ static int binder_open(struct inode *nodp, struct file *filp)
+ {
+@@ -6112,6 +6175,14 @@ static int binder_release(struct inode *nodp, struct file *filp)
+ 		proc->binderfs_entry = NULL;
+ 	}
+ 
++#ifndef CONFIG_MMU
++	/*
++	 * With an MMU, the vma holds the file, so the address space is closed
++	 * before this. The application's mapping does not hold it: close it
++	 * here, as binder_alloc_deferred_release() expects.
++	 */
++	binder_alloc_vma_close(&proc->alloc);
++#endif
+ 	binder_defer_work(proc, BINDER_DEFERRED_RELEASE);
+ 
+ 	return 0;
+@@ -6849,7 +6920,9 @@ const struct file_operations binder_fops = {
+ 	.poll = binder_poll,
+ 	.unlocked_ioctl = binder_ioctl,
+ 	.compat_ioctl = compat_ptr_ioctl,
++#ifdef CONFIG_MMU
+ 	.mmap = binder_mmap,
++#endif
+ 	.open = binder_open,
+ 	.flush = binder_flush,
+ 	.release = binder_release,
+diff --git a/drivers/android/binder_alloc.c b/drivers/android/binder_alloc.c
+index b3acbc417..943aad7bb 100644
+--- a/drivers/android/binder_alloc.c
++++ b/drivers/android/binder_alloc.c
+@@ -217,6 +217,7 @@ static void binder_lru_freelist_add(struct binder_alloc *alloc,
+ 	}
+ }
+ 
++#ifdef CONFIG_MMU
+ static int binder_install_single_page(struct binder_alloc *alloc,
+ 				      struct binder_lru_page *lru_page,
+ 				      unsigned long addr)
+@@ -264,6 +265,44 @@ static int binder_install_single_page(struct binder_alloc *alloc,
+ 	mmput_async(alloc->mm);
+ 	return ret;
+ }
++#else
++/*
++ * Without an MMU, the page only exists in the kernel. The application maps
++ * the address space as its own memory and copies the buffers it is given
++ * out of the pages (binder_alloc_host_read()).
++ */
++static int binder_install_single_page(struct binder_alloc *alloc,
++				      struct binder_lru_page *lru_page,
++				      unsigned long addr)
++{
++	struct page *page;
++	int ret = 0;
++
++	/* Multiple tasks might race to install the same page */
++	mutex_lock(&alloc->pages_lock);
++	if (binder_get_installed_page(lru_page))
++		goto out;
++
++	if (!alloc->vma) {
++		pr_err("%d: %s failed, not mapped\n", alloc->pid, __func__);
++		ret = -ESRCH;
++		goto out;
++	}
++
++	page = alloc_page(GFP_KERNEL | __GFP_HIGHMEM | __GFP_ZERO);
++	if (!page) {
++		pr_err("%d: failed to allocate page\n", alloc->pid);
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	/* Mark page installation complete and safe to use */
++	binder_set_installed_page(lru_page, page);
++out:
++	mutex_unlock(&alloc->pages_lock);
++	return ret;
++}
++#endif /* CONFIG_MMU */
+ 
+ static int binder_install_buffer_pages(struct binder_alloc *alloc,
+ 				       struct binder_buffer *buffer,
+@@ -798,43 +837,28 @@ void binder_alloc_free_buf(struct binder_alloc *alloc,
+ 	spin_unlock(&alloc->lock);
+ }
+ 
+-/**
+- * binder_alloc_mmap_handler() - map virtual address space for proc
+- * @alloc:	alloc structure for this proc
+- * @vma:	vma passed to mmap()
+- *
+- * Called by binder_mmap() to initialize the space specified in
+- * vma for allocating binder buffers
+- *
+- * Return:
+- *      0 = success
+- *      -EBUSY = address space already mapped
+- *      -ENOMEM = failed to map memory to given address space
++/*
++ * Initialize the address space [start, end) for allocating binder buffers,
++ * and mark it fully initialized with @vma (a marker without an MMU).
+  */
+-int binder_alloc_mmap_handler(struct binder_alloc *alloc,
+-			      struct vm_area_struct *vma)
++static int binder_alloc_map_space(struct binder_alloc *alloc,
++				  struct vm_area_struct *vma,
++				  unsigned long start, unsigned long end)
+ {
+ 	struct binder_buffer *buffer;
+ 	const char *failure_string;
+ 	int ret, i;
+ 
+-	if (unlikely(vma->vm_mm != alloc->mm)) {
+-		ret = -EINVAL;
+-		failure_string = "invalid vma->vm_mm";
+-		goto err_invalid_mm;
+-	}
+-
+ 	mutex_lock(&binder_alloc_mmap_lock);
+ 	if (alloc->buffer_size) {
+ 		ret = -EBUSY;
+ 		failure_string = "already mapped";
+ 		goto err_already_mapped;
+ 	}
+-	alloc->buffer_size = min_t(unsigned long, vma->vm_end - vma->vm_start,
+-				   SZ_4M);
++	alloc->buffer_size = min_t(unsigned long, end - start, SZ_4M);
+ 	mutex_unlock(&binder_alloc_mmap_lock);
+ 
+-	alloc->buffer = vma->vm_start;
++	alloc->buffer = start;
+ 
+ 	alloc->pages = kvcalloc(alloc->buffer_size / PAGE_SIZE,
+ 				sizeof(alloc->pages[0]),
+@@ -877,14 +901,161 @@ int binder_alloc_mmap_handler(struct binder_alloc *alloc,
+ 	alloc->buffer_size = 0;
+ err_already_mapped:
+ 	mutex_unlock(&binder_alloc_mmap_lock);
+-err_invalid_mm:
+ 	binder_alloc_debug(BINDER_DEBUG_USER_ERROR,
+ 			   "%s: %d %lx-%lx %s failed %d\n", __func__,
+-			   alloc->pid, vma->vm_start, vma->vm_end,
+-			   failure_string, ret);
++			   alloc->pid, start, end, failure_string, ret);
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_MMU
++/**
++ * binder_alloc_mmap_handler() - map virtual address space for proc
++ * @alloc:	alloc structure for this proc
++ * @vma:	vma passed to mmap()
++ *
++ * Called by binder_mmap() to initialize the space specified in
++ * vma for allocating binder buffers
++ *
++ * Return:
++ *      0 = success
++ *      -EBUSY = address space already mapped
++ *      -ENOMEM = failed to map memory to given address space
++ */
++int binder_alloc_mmap_handler(struct binder_alloc *alloc,
++			      struct vm_area_struct *vma)
++{
++	if (unlikely(vma->vm_mm != alloc->mm)) {
++		binder_alloc_debug(BINDER_DEBUG_USER_ERROR,
++				   "%s: %d %lx-%lx %s failed %d\n", __func__,
++				   alloc->pid, vma->vm_start, vma->vm_end,
++				   "invalid vma->vm_mm", -EINVAL);
++		return -EINVAL;
++	}
++	return binder_alloc_map_space(alloc, vma, vma->vm_start, vma->vm_end);
++}
++#else
++/* The marker in alloc->vma that the application has mapped the space */
++static struct vm_area_struct binder_host_vma;
++
++/**
++ * binder_alloc_host_map() - the application mapped the address space
++ * @alloc:	alloc structure for this proc
++ * @addr:	where the application mapped it (page aligned)
++ * @size:	size of the mapping
++ *
++ * Without an MMU, the application that runs the process maps the address
++ * space itself, as the process's own memory, and calls this instead of
++ * mmap() (BINDER_HOST_MAP). It copies each buffer the process is given into
++ * the mapping with binder_alloc_host_read().
++ *
++ * Return:
++ *      0 = success
++ *      -EINVAL = bad address or size
++ *      -EBUSY = address space already mapped
++ *      -ENOMEM = out of memory
++ */
++int binder_alloc_host_map(struct binder_alloc *alloc, unsigned long addr,
++			  size_t size)
++{
++	unsigned long end = addr + PAGE_ALIGN(size);
++
++	if (!size || !PAGE_ALIGNED(addr) || PAGE_ALIGN(size) < size ||
++	    end < addr)
++		return -EINVAL;
++	return binder_alloc_map_space(alloc, &binder_host_vma, addr, end);
++}
++
++/* The allocated buffer at @user_ptr, if it was given to the user */
++static struct binder_buffer *
++binder_alloc_lookup_delivered_locked(struct binder_alloc *alloc,
++				     unsigned long user_ptr)
++{
++	struct rb_node *n = alloc->allocated_buffers.rb_node;
++	struct binder_buffer *buffer;
++
++	while (n) {
++		buffer = rb_entry(n, struct binder_buffer, rb_node);
++		if (user_ptr < buffer->user_data)
++			n = n->rb_left;
++		else if (user_ptr > buffer->user_data)
++			n = n->rb_right;
++		else
++			return buffer->allow_user_free ? buffer : NULL;
++	}
++	return NULL;
++}
++
++/**
++ * binder_alloc_host_read() - copy a buffer the user was given
++ * @alloc:	binder_alloc for this proc
++ * @user_ptr:	user address of the buffer (data.ptr.buffer)
++ * @offset:	where in the buffer to start
++ * @dst:	where to copy to
++ * @len:	in: room at @dst, out: bytes copied
++ * @size:	out: size of the buffer (data, offsets and extra buffers)
++ *
++ * Without an MMU, the application copies each buffer the process is given
++ * into its mapping of the address space with this (BINDER_HOST_READ_BUFFER),
++ * before the process reads it. Only a buffer that was given to the user and
++ * that the user has not freed can be read, so its pages are installed. Each
++ * page is copied under alloc->lock (the shrinker frees pages under it) into
++ * a bounce page, and then to @dst.
++ *
++ * Return:
++ *      0 = success
++ *      -EINVAL = no such buffer
++ *      -EFAULT = bad @dst
++ *      -ENOMEM = out of memory
++ */
++int binder_alloc_host_read(struct binder_alloc *alloc, unsigned long user_ptr,
++			   size_t offset, void __user *dst, size_t *len,
++			   size_t *size)
++{
++	size_t room = *len, done = 0;
++	void *bounce;
++	int ret = 0;
++
++	*size = 0;
++	bounce = (void *)__get_free_page(GFP_KERNEL);
++	if (!bounce)
++		return -ENOMEM;
++	for (;;) {
++		struct binder_buffer *buffer;
++		struct page *page;
++		pgoff_t pgoff;
++		size_t n;
++
++		spin_lock(&alloc->lock);
++		buffer = binder_alloc_lookup_delivered_locked(alloc, user_ptr);
++		if (!buffer) {
++			spin_unlock(&alloc->lock);
++			ret = -EINVAL;
++			break;
++		}
++		*size = sanitized_size(buffer->data_size, buffer->offsets_size,
++				       buffer->extra_buffers_size);
++		if (offset >= *size || done == room) {
++			spin_unlock(&alloc->lock);
++			break;
++		}
++		page = binder_alloc_get_page(alloc, buffer, offset, &pgoff);
++		n = min_t(size_t, room - done, *size - offset);
++		n = min_t(size_t, n, PAGE_SIZE - pgoff);
++		memcpy_from_page(bounce, page, pgoff, n);
++		spin_unlock(&alloc->lock);
++		if (copy_to_user(dst + done, bounce, n)) {
++			ret = -EFAULT;
++			break;
++		}
++		done += n;
++		offset += n;
++	}
++	free_page((unsigned long)bounce);
++	*len = done;
++	return ret;
++}
++#endif /* CONFIG_MMU */
++
+ 
+ void binder_alloc_deferred_release(struct binder_alloc *alloc)
+ {
+@@ -1053,6 +1224,7 @@ void binder_alloc_vma_close(struct binder_alloc *alloc)
+  * Called from list_lru_walk() in binder_shrink_scan() to free
+  * up pages when the system is under memory pressure.
+  */
++#ifdef CONFIG_MMU
+ enum lru_status binder_alloc_free_page(struct list_head *item,
+ 				       struct list_lru_one *lru,
+ 				       spinlock_t *lock,
+@@ -1119,6 +1291,41 @@ enum lru_status binder_alloc_free_page(struct list_head *item,
+ err_mmget:
+ 	return LRU_SKIP;
+ }
++#else
++/*
++ * Without an MMU, the page only exists in the kernel (the application keeps
++ * its own copy of what it read), so freeing it needs no mm.
++ */
++enum lru_status binder_alloc_free_page(struct list_head *item,
++				       struct list_lru_one *lru,
++				       spinlock_t *lock,
++				       void *cb_arg)
++	__must_hold(lock)
++{
++	struct binder_lru_page *page = container_of(item, typeof(*page), lru);
++	struct binder_alloc *alloc = page->alloc;
++	struct page *page_to_free;
++
++	if (!spin_trylock(&alloc->lock))
++		return LRU_SKIP;
++	if (!page->page_ptr) {
++		spin_unlock(&alloc->lock);
++		return LRU_SKIP;
++	}
++
++	page_to_free = page->page_ptr;
++	page->page_ptr = NULL;
++
++	list_lru_isolate(lru, item);
++	spin_unlock(&alloc->lock);
++	spin_unlock(lock);
++
++	__free_page(page_to_free);
++
++	spin_lock(lock);
++	return LRU_REMOVED_RETRY;
++}
++#endif /* CONFIG_MMU */
+ 
+ static unsigned long
+ binder_shrink_count(struct shrinker *shrink, struct shrink_control *sc)
+@@ -1145,8 +1352,13 @@ static struct shrinker *binder_shrinker;
+ void binder_alloc_init(struct binder_alloc *alloc)
+ {
+ 	alloc->pid = current->group_leader->pid;
++#ifdef CONFIG_MMU
+ 	alloc->mm = current->mm;
+ 	mmgrab(alloc->mm);
++#else
++	/* No mm: the application maps the address space (BINDER_HOST_MAP) */
++	mutex_init(&alloc->pages_lock);
++#endif
+ 	spin_lock_init(&alloc->lock);
+ 	INIT_LIST_HEAD(&alloc->buffers);
+ }
+diff --git a/drivers/android/binder_alloc.h b/drivers/android/binder_alloc.h
+index 703872344..4f89ae011 100644
+--- a/drivers/android/binder_alloc.h
++++ b/drivers/android/binder_alloc.h
+@@ -89,11 +89,17 @@ struct binder_lru_page {
+  * @pages_high:         high watermark of offset in @pages
+  * @oneway_spam_detected: %true if oneway spam detection fired, clear that
+  * flag once the async buffer has returned to a healthy state
++ * @pages_lock:         without an MMU, serializes installing pages (the
++ *                      mmap lock does it with an MMU)
+  *
+  * Bookkeeping structure for per-proc address space management for binder
+  * buffers. It is normally initialized during binder_init() and binder_mmap()
+  * calls. The address space is used for both user-visible buffers and for
+  * struct binder_buffer objects used to track the user buffers
++ *
++ * Without an MMU there is no mm and no vma: the application maps the
++ * address space itself (BINDER_HOST_MAP), @vma is only a marker that it
++ * did, and the pages exist only in the kernel.
+  */
+ struct binder_alloc {
+ 	spinlock_t lock;
+@@ -109,6 +115,9 @@ struct binder_alloc {
+ 	int pid;
+ 	size_t pages_high;
+ 	bool oneway_spam_detected;
++#ifndef CONFIG_MMU
++	struct mutex pages_lock;
++#endif
+ };
+ 
+ #ifdef CONFIG_ANDROID_BINDER_IPC_SELFTEST
+@@ -133,8 +142,16 @@ binder_alloc_prepare_to_free(struct binder_alloc *alloc,
+ 			     unsigned long user_ptr);
+ void binder_alloc_free_buf(struct binder_alloc *alloc,
+ 			   struct binder_buffer *buffer);
++#ifdef CONFIG_MMU
+ int binder_alloc_mmap_handler(struct binder_alloc *alloc,
+ 			      struct vm_area_struct *vma);
++#else
++int binder_alloc_host_map(struct binder_alloc *alloc, unsigned long addr,
++			  size_t size);
++int binder_alloc_host_read(struct binder_alloc *alloc, unsigned long user_ptr,
++			   size_t offset, void __user *dst, size_t *len,
++			   size_t *size);
++#endif
+ void binder_alloc_deferred_release(struct binder_alloc *alloc);
+ int binder_alloc_get_allocated_count(struct binder_alloc *alloc);
+ void binder_alloc_print_allocated(struct seq_file *m,
+diff --git a/include/uapi/linux/android/binder.h b/include/uapi/linux/android/binder.h
+index 1fd92021a..6b97b1203 100644
+--- a/include/uapi/linux/android/binder.h
++++ b/include/uapi/linux/android/binder.h
+@@ -274,6 +274,36 @@ enum {
+ 	BINDER_GET_EXTENDED_ERROR	= _IOWR('b', 17, struct binder_extended_error),
+ };
+ 
++/*
++ * Kernels without an MMU whose processes run in an application that owns
++ * their memory (LKL): the kernel cannot map the buffer space into the
++ * process, so there is no mmap(). The application maps the space itself,
++ * as the process's own memory, and tells the driver where it is with
++ * BINDER_HOST_MAP; BINDER_HOST_UNMAP is the munmap(). Before the process
++ * reads a buffer it was given (data.ptr.buffer of BR_TRANSACTION,
++ * BR_TRANSACTION_SEC_CTX and BR_REPLY), the application copies it into
++ * the mapping with BINDER_HOST_READ_BUFFER. Only the process that opened
++ * the device can use them, as with mmap().
++ */
++struct binder_host_map {
++	binder_uintptr_t	addr;	/* page aligned */
++	binder_size_t		size;
++};
++
++struct binder_host_read_buffer {
++	binder_uintptr_t	buffer;	/* data.ptr.buffer */
++	binder_size_t		offset;	/* where in the buffer to start */
++	binder_uintptr_t	dst;
++	binder_size_t		len;	/* in: room at dst, out: bytes copied */
++	binder_size_t		size;	/* out: size of the buffer */
++};
++
++enum {
++	BINDER_HOST_MAP			= _IOW('b', 0xf0, struct binder_host_map),
++	BINDER_HOST_UNMAP		= _IO('b', 0xf1),
++	BINDER_HOST_READ_BUFFER		= _IOWR('b', 0xf2, struct binder_host_read_buffer),
++};
++
+ /*
+  * NOTE: Two special error codes you should check for when calling
+  * in to the driver are:
+-- 
+2.53.0
+

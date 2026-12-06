@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:45:00 +0900
+Subject: [PATCH] win32: let the backend choose the output scale
+
+The win32 backend now keeps Weston's global coordinates in logical pixels on a
+HiDPI desktop (the Windows display scale, e.g. 150%), so clients that only know
+wl_output.scale render at the next integer scale. The backend makes one output
+per Windows monitor, and monitors can have different scales. Ask the backend for
+each output's integer scale instead of always configuring scale 1.
+---
+ compositor/main.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/compositor/main.c b/compositor/main.c
+--- a/compositor/main.c
++++ b/compositor/main.c
+@@ -3208,8 +3208,10 @@
+ static int
+ win32_backend_output_configure(struct weston_output *output)
+ {
+-	/* 大きさと位置はバックエンドが決める (Windows の仮想スクリーン全体) */
+-	weston_output_set_scale(output, 1);
++	/* 大きさと位置はバックエンドが決める (Windows のモニターごと)。倍率も、バックエンドがモニターの表示倍率を
++	 * 切り上げた整数にする (HiDPI。Weston の大域の座標は論理の画素になる) */
++	const struct weston_win32_run_api *api = weston_win32_get_run_api(output->compositor);
++	weston_output_set_scale(output, api && api->output_scale ? api->output_scale(output) : 1);
+ 	weston_output_set_transform(output, WL_OUTPUT_TRANSFORM_NORMAL);
+ 	return 0;
+ }
+--
+2.53.0
+

@@ -1,0 +1,155 @@
+From aab3fb37fa4cc63c26d07da23f8a73eed1800a45 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 06:43:30 +0900
+Subject: [PATCH 12/27] lkl: let host tasks report their CPU time, and let the
+ host enforce RLIMIT_CPU
+
+The code of a host task runs in the application, outside of the kernel,
+so the kernel only accounts the time a host task spends in system calls.
+A parent then sees almost no CPU time for its children in wait4(),
+getrusage(RUSAGE_CHILDREN) and times(), and the time of a shell
+builtin or of make is wrong.
+
+Add the host_task_cputime() system call: the application measures the
+user and system time of the task and reports it before the task exits.
+The scheduler runtime is set to the same total, since the cputime
+adjustment scales utime and stime to it.
+
+The process CPU timers would still fire at the wrong time: a task
+spinning in the host reaches its RLIMIT_CPU soft limit much later than it
+should, or, once the host reports its CPU time, the kernel sends SIGXCPU
+or SIGKILL in addition to the signals the host sends. With CONFIG_LKL, do
+not arm the process CPU timer for RLIMIT_CPU and do not check the limit
+in check_process_timers(). The limit is still kept and inherited, and the
+host reads it to enforce it with the CPU time it measures itself (SIGXCPU
+at the soft limit and every second after it, SIGKILL at the hard limit).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/asm/unistd.h      |  1 +
+ arch/lkl/include/uapi/asm/unistd.h |  1 +
+ arch/lkl/kernel/syscalls.c         | 36 ++++++++++++++++++++++++++++++
+ kernel/time/posix-cpu-timers.c     | 13 +++++++++--
+ 4 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index 7e921d060..a2c1d0f38 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -6,6 +6,7 @@ __SYSCALL(__NR_host_task_clone, sys_host_task_clone)
+ __SYSCALL(__NR_host_task_get_signal, sys_host_task_get_signal)
+ __SYSCALL(__NR_host_task_ptrace, sys_host_task_ptrace)
+ __SYSCALL(__NR_host_task_pid, sys_host_task_pid)
++__SYSCALL(__NR_host_task_cputime, sys_host_task_cputime)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index e975a723c..ca110d09a 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -20,3 +20,4 @@
+ #define __NR_host_task_get_signal	(__NR_arch_specific_syscall + 3)
+ #define __NR_host_task_ptrace		(__NR_arch_specific_syscall + 4)
+ #define __NR_host_task_pid		(__NR_arch_specific_syscall + 5)
++#define __NR_host_task_cputime		(__NR_arch_specific_syscall + 7)
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 7483a67b1..040ec5e8d 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -12,6 +12,7 @@
+ #include <linux/task_work.h>
+ #include <linux/syscalls.h>
+ #include <linux/kthread.h>
++#include <linux/cgroup.h>
+ #include <linux/platform_device.h>
+ #include <asm/host_ops.h>
+ #include <asm/syscalls.h>
+@@ -32,6 +33,9 @@ static asmlinkage long sys_host_task_get_signal(siginfo_t __user *info);
+ 
+ static asmlinkage long sys_host_task_pid(pid_t tid, int kind);
+ 
++static asmlinkage long sys_host_task_cputime(u64 utime, u64 stime,
++					     unsigned long maxrss);
++
+ typedef long (*syscall_handler_t)(long arg1, ...);
+ 
+ #undef __SYSCALL
+@@ -554,3 +558,35 @@ SYSCALL_DEFINE1(host_task_get_signal, siginfo_t __user *, info)
+ 
+ 	return ksig.sig;
+ }
++
++/**
++ * host_task_cputime - set the CPU time of the calling host task
++ *
++ * @utime: user time in nanoseconds
++ * @stime: system time in nanoseconds
++ * @maxrss: peak resident set size of the task in kilobytes
++ *
++ * The code of a host task runs in the application, outside of the kernel,
++ * which only accounts the time spent in system calls. The application
++ * measures the CPU time of the task itself and reports it here before the
++ * task exits, so that the parent sees it like on Linux: in the rusage of
++ * wait4() and waitid(), getrusage(RUSAGE_CHILDREN) and times(). The scheduler
++ * runtime is set to the same total because the cputime adjustment scales
++ * utime and stime to it. The kernel does not see the memory of the task either,
++ * so @maxrss (if larger) becomes the maxrss of its thread group, for ru_maxrss.
++ * The application may also call it while the task runs, so that the growth
++ * shows in the CPU time of the task and in cpu.stat of its cgroup.
++ */
++SYSCALL_DEFINE3(host_task_cputime, u64, utime, u64, stime, unsigned long, maxrss)
++{
++	u64 total = utime + stime;
++
++	if (total > current->se.sum_exec_runtime)
++		cgroup_account_cputime(current, total - current->se.sum_exec_runtime);
++	current->utime = utime;
++	current->stime = stime;
++	current->se.sum_exec_runtime = total;
++	if (maxrss > current->signal->maxrss)
++		current->signal->maxrss = maxrss;
++	return 0;
++}
+\ No newline at end of file
+diff --git a/kernel/time/posix-cpu-timers.c b/kernel/time/posix-cpu-timers.c
+index 6bcee4704..b3784c70f 100644
+--- a/kernel/time/posix-cpu-timers.c
++++ b/kernel/time/posix-cpu-timers.c
+@@ -24,7 +24,8 @@ static void posix_cpu_timer_rearm(struct k_itimer *timer);
+ void posix_cputimers_group_init(struct posix_cputimers *pct, u64 cpu_limit)
+ {
+ 	posix_cputimers_init(pct);
+-	if (cpu_limit != RLIM_INFINITY) {
++	/* LKL: the host enforces RLIMIT_CPU (see check_process_timers()) */
++	if (cpu_limit != RLIM_INFINITY && !IS_ENABLED(CONFIG_LKL)) {
+ 		pct->bases[CPUCLOCK_PROF].nextevt = cpu_limit * NSEC_PER_SEC;
+ 		pct->timers_active = true;
+ 	}
+@@ -44,6 +45,8 @@ int update_rlimit_cpu(struct task_struct *task, unsigned long rlim_new)
+ 	u64 nsecs = rlim_new * NSEC_PER_SEC;
+ 	unsigned long irq_fl;
+ 
++	if (IS_ENABLED(CONFIG_LKL))
++		return 0; /* the host enforces RLIMIT_CPU (see check_process_timers()) */
+ 	if (!lock_task_sighand(task, &irq_fl))
+ 		return -ESRCH;
+ 	set_process_cpu_timer(task, CPUCLOCK_PROF, &nsecs, NULL);
+@@ -974,7 +977,13 @@ static void check_process_timers(struct task_struct *tsk,
+ 			 samples[CPUCLOCK_VIRT], SIGVTALRM);
+ 
+ 	soft = task_rlimit(tsk, RLIMIT_CPU);
+-	if (soft != RLIM_INFINITY) {
++	/*
++	 * LKL: the code of a host task runs in the host, and the kernel only
++	 * sees the time of its system calls (and what the host reports), so it
++	 * cannot tell when the limit is reached. The host enforces RLIMIT_CPU
++	 * with the CPU time it measures itself.
++	 */
++	if (soft != RLIM_INFINITY && !IS_ENABLED(CONFIG_LKL)) {
+ 		/* RLIMIT_CPU is in seconds. Samples are nanoseconds */
+ 		unsigned long hard = task_rlimit_max(tsk, RLIMIT_CPU);
+ 		u64 ptime = samples[CPUCLOCK_PROF];
+-- 
+2.53.0
+

@@ -1,0 +1,99 @@
+#!/bin/bash
+# LKL用のコンパイララッパー。
+#
+# Linuxカーネルは long == ポインタ幅 (LP64) を前提にしているが、mingw は LLP64。
+# そこで clang の x86_64-pc-cygwin ターゲット (LP64 + MS x64 ABI + PE/COFF) でコンパイルし、
+# リンクだけ mingw の gcc に任せる。mingw-w64 のヘッダは __LP64__ のとき LONG/ULONG/DWORD を
+# int ベースで定義するので、Win32 API の構造体レイアウトは崩れない。
+#
+# カーネル側の Makefile.clang が CROSS_COMPILE から --target=x86_64-w64-mingw32 を付けるので、
+# 自前の --target は必ず最後に置いて上書きする。
+
+MINGW=x86_64-w64-mingw32
+compile=0
+nostdinc=0
+link=0
+for a in "$@"; do
+	case "$a" in
+	-c|-S|-E|-M|-MM) compile=1 ;;
+	-nostdinc) nostdinc=1 ;;
+	*.c|*.S|*.s|*.o|*.a|-l*|-shared|-Wl,*) link=1 ;;
+	esac
+done
+# --version などの問い合わせは clang に答えさせる(カーネルが clang だと認識するように)
+[ $compile = 1 ] && link=0
+
+if [ $link = 1 ]; then
+	# 入力が .c / .S ならコンパイル込みの呼び出し(リンクまで一発)なので、
+	# いったんオブジェクトにしてから mingw でリンクする
+	srcs=()
+	rest=()
+	for a in "$@"; do
+		case "$a" in
+		*.c|*.S|*.s) srcs+=("$a") ;;
+		*) rest+=("$a") ;;
+		esac
+	done
+	if [ ${#srcs[@]} -eq 0 ]; then
+		exec $MINGW-gcc "$@"
+	fi
+	tmp=$(mktemp -d)
+	objs=()
+	i=0
+	for s in "${srcs[@]}"; do
+		o="$tmp/$i.o"
+		"$0" "${rest[@]}" -c "$s" -o "$o" || { rm -rf "$tmp"; exit 1; }
+		objs+=("$o")
+		i=$((i + 1))
+	done
+	$MINGW-gcc "${rest[@]}" "${objs[@]}"
+	rc=$?
+	rm -rf "$tmp"
+	exit $rc
+fi
+
+# -fno-auto-import: clang 19 以降は外部の変数を .refptr.X (comdat) 経由で読む。GNU as は comdat 付きの
+#   .section を読めないし、カーネルの中の参照に間接は要らない (clang 18 までと同じ直接参照にする)。
+#   本家の clang (Ubuntu など) のドライバはこれを MinGW のターゲットにしか許さないので、-Xclang で cc1 に直接渡す
+#   (MSYS2 の clang でも同じコードになる)
+extra=(-D__MINGW32__ -D__MINGW64__ -D_WIN32 -D_WIN64 -U__CYGWIN__ -U__CYGWIN32__
+       -Xclang -fno-auto-import
+       -Wno-unused-command-line-argument -Wno-unknown-warning-option)
+if [ $nostdinc = 0 ]; then
+	# mingw-w64 のヘッダ: gcc の隣の ../x86_64-w64-mingw32/include
+	# (Ubuntu は /usr/x86_64-w64-mingw32/include、MSYS2 の mingw-w64-cross は /opt/x86_64-w64-mingw32/include)
+	gcc=$(command -v $MINGW-gcc)
+	extra+=(-isystem "${gcc%/bin/*}/$MINGW/include")
+fi
+# MSYS2 の clang は Cygwin 向けの既定で、--prefix のディレクトリから x86_64-w64-mingw32-as ではなく as を探し、
+# 無ければ PATH の /usr/bin/as (MSYS 用) を使ってしまう。tools/build/lkl-build.sh が as の前段 (tools/build/mingw-as) を
+# as-only/as として置くので、それを探させる (PATH には入れない。ホストの道具を作る gcc が使うと困る)
+if [ -x "${0%/*}/as-only/as" ]; then
+	extra+=("--prefix=${0%/*}/as-only/")
+fi
+
+# gcc専用のオプションは clang に渡さない
+args=()
+module=0
+for a in "$@"; do
+	case "$a" in
+	-mno-ms-bitfields) args+=(-mno-ms-bitfields) ;;
+	-Wl,--enable-auto-image-base|-Wl,--image-base|-Wl,0x10000000) ;;
+	-DMODULE) module=1; args+=("$a") ;;
+	*) args+=("$a") ;;
+	esac
+done
+
+# カーネルモジュール (kbuild が -DMODULE を付ける): カーネルの ELF のローダーが読めるよう、同じ呼び出し規約 (MS x64) と
+# 構造体の並びのまま ELF の .o を出す。アセンブルは clang の統合アセンブラ (mingw の as は COFF しか出さない)。
+# __MINGW32__ などは付けない: カーネルのヘッダがこれで選ぶのは COFF の形 (gnu_printf の書式の属性、節の属性) で、
+# ELF の clang は gnu_printf を知らず、書式の属性ごと無視していた
+if [ $module = 1 ]; then
+	ex=()
+	for a in "${extra[@]}"; do
+		case "$a" in --prefix=*|-D__MINGW32__|-D__MINGW64__|-D_WIN32|-D_WIN64) ;; *) ex+=("$a") ;; esac
+	done
+	exec clang "${args[@]}" "${ex[@]}" -fintegrated-as --target=x86_64-pc-cygwin-elf
+fi
+
+exec clang "${args[@]}" "${extra[@]}" --target=x86_64-pc-cygwin

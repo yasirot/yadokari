@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 20:50:48 +0900
+Subject: [PATCH 28/29] lkl: emit the ksymtab entries from C with
+ CONFIG_MODULES on PE
+
+The PE build of LKL defines __DISABLE_EXPORTS and drops every
+EXPORT_SYMBOL, since the COFF GNU assembler cannot read the asm that
+emits the ksymtab entries (.previous and the "aMS",%progbits section
+flags), and modpost, which only reads ELF, is skipped, so no
+.vmlinux.export.c is written. Loadable modules need the ksymtab.
+
+With CONFIG_MODULES, define __KSYMTAB_IN_C instead. EXPORT_SYMBOL then
+places each entry with C attributes in ___ksymtab+<name> (or
+___ksymtab_gpl+<name>), with the name and the namespace in
+__ksymtab_strings. The SORT(___ksymtab+*) of vmlinux.lds orders them by
+name in the PE ld -r as well, and __start___ksymtab / __stop___ksymtab
+bound them. For a PE vmlinux, scripts/Makefile.modpost writes an empty
+.vmlinux.export.c, which scripts/Makefile.vmlinux links in.
+
+External modules are ELF objects even when vmlinux is not, so modpost
+runs for them as it does on ELF: it reads the module objects and the
+Module.symvers of the kernel.
+
+Build modpost with CONFIG_MODULES as well, with the empty.o of
+mk_elfconfig compiled as a module object, since modpost reads the
+modules.
+
+Without CONFIG_MODULES nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Makefile                 |  2 +-
+ arch/lkl/Makefile        |  2 +-
+ include/linux/export.h   | 38 ++++++++++++++++++++++++++++++++++++++
+ scripts/Makefile.modpost | 11 +++++++++++
+ scripts/mod/Makefile     |  3 +++
+ 5 files changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index b029f3b86..5d03239b4 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1201,7 +1201,7 @@ archprepare: outputmakefile archheaders archscripts scripts include/config/kerne
+ 	include/generated/compile.h include/generated/autoconf.h remove-stale-files
+ 
+ prepare0: archprepare
+-ifeq ($(findstring elf,$(if $(CONFIG_OUTPUT_FORMAT),$(CONFIG_OUTPUT_FORMAT),elf)),elf)
++ifneq ($(findstring elf,$(if $(CONFIG_OUTPUT_FORMAT),$(CONFIG_OUTPUT_FORMAT),elf))$(CONFIG_MODULES),)
+ 	$(Q)$(MAKE) $(build)=scripts/mod
+ endif
+ 	$(Q)$(MAKE) $(build)=. prepare
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 003ca5a75..b0f389954 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -14,7 +14,7 @@ endif
+ # workaround for #include_next<stdarg.h> errors
+ LINUXINCLUDE := -isystem arch/lkl/include/system $(LINUXINCLUDE)
+ # workaround for https://gcc.gnu.org/bugzilla/show_bug.cgi?id=52991
+-KBUILD_CFLAGS += -mno-ms-bitfields -D__DISABLE_EXPORTS
++KBUILD_CFLAGS += -mno-ms-bitfields $(if $(CONFIG_MODULES),-D__KSYMTAB_IN_C,-D__DISABLE_EXPORTS)
+ else ifneq (,$(CONFIG_OUTPUT_FORMAT))
+ $(error Unrecognized platform: $(CONFIG_OUTPUT_FORMAT))
+ endif
+diff --git a/include/linux/export.h b/include/linux/export.h
+index 0bbd02fd3..661ec5af7 100644
+--- a/include/linux/export.h
++++ b/include/linux/export.h
+@@ -70,4 +70,42 @@
+ #define EXPORT_SYMBOL_NS(sym, ns)	__EXPORT_SYMBOL(sym, "", __stringify(ns))
+ #define EXPORT_SYMBOL_NS_GPL(sym, ns)	__EXPORT_SYMBOL(sym, "GPL", __stringify(ns))
+ 
++#if defined(__KSYMTAB_IN_C) && !defined(__GENKSYMS__) && !defined(__ASSEMBLY__)
++/*
++ * PE/COFF (LKL on Windows): the assembler knows neither .previous nor the
++ * ELF section flags, and modpost cannot read the COFF vmlinux.o to write
++ * .vmlinux.export.c.  Emit the ksymtab entry of each export from C instead,
++ * in the same sections (the linker script sorts them by name).
++ */
++#undef EXPORT_SYMBOL
++#undef EXPORT_SYMBOL_GPL
++#undef EXPORT_SYMBOL_NS
++#undef EXPORT_SYMBOL_NS_GPL
++
++#define __KSYMTAB_C(sym, sec, ns)					\
++	extern typeof(sym) sym;						\
++	static const char __kstrtab_##sym[]				\
++		__used __section("__ksymtab_strings") __aligned(1) = #sym;	\
++	static const char __kstrtabns_##sym[]				\
++		__used __section("__ksymtab_strings") __aligned(1) = ns;	\
++	static const struct {						\
++		unsigned long value;					\
++		const char *name;					\
++		const char *namespace;					\
++	} __ksymtab_##sym __used __aligned(sizeof(long))		\
++		__section("___ksymtab" sec "+" #sym) =			\
++		{ (unsigned long)&sym, __kstrtab_##sym, __kstrtabns_##sym }
++
++#ifdef DEFAULT_SYMBOL_NAMESPACE
++#define __KSYMTAB_DEFAULT_NS	__stringify(DEFAULT_SYMBOL_NAMESPACE)
++#else
++#define __KSYMTAB_DEFAULT_NS	""
++#endif
++
++#define EXPORT_SYMBOL(sym)		__KSYMTAB_C(sym, "", __KSYMTAB_DEFAULT_NS)
++#define EXPORT_SYMBOL_GPL(sym)		__KSYMTAB_C(sym, "_gpl", __KSYMTAB_DEFAULT_NS)
++#define EXPORT_SYMBOL_NS(sym, ns)	__KSYMTAB_C(sym, "", __stringify(ns))
++#define EXPORT_SYMBOL_NS_GPL(sym, ns)	__KSYMTAB_C(sym, "_gpl", __stringify(ns))
++#endif
++
+ #endif /* _LINUX_EXPORT_H */
+diff --git a/scripts/Makefile.modpost b/scripts/Makefile.modpost
+index 763050b1e..8e4a3d64f 100644
+--- a/scripts/Makefile.modpost
++++ b/scripts/Makefile.modpost
+@@ -146,6 +146,17 @@ $(output-symdump): $(modpost-deps) FORCE
+ 
+ ifeq ($(findstring elf,$(if $(CONFIG_OUTPUT_FORMAT),$(CONFIG_OUTPUT_FORMAT),elf)),elf)
+ __modpost: $(output-symdump)
++else ifneq ($(KBUILD_EXTMOD),)
++# External modules are ELF even when vmlinux is not; modpost reads them and
++# the Module.symvers of the kernel.
++__modpost: $(output-symdump)
++else ifeq ($(CONFIG_MODULES),y)
++# modpost cannot read a vmlinux.o that is not ELF. EXPORT_SYMBOL places the
++# ksymtab entries itself there (__KSYMTAB_IN_C in include/linux/export.h), so
++# the export file that scripts/Makefile.vmlinux links in is empty.
++__modpost: .vmlinux.export.c
++.vmlinux.export.c: FORCE
++	$(Q)test -f $@ || echo '/* EXPORT_SYMBOL places the ksymtab entries (__KSYMTAB_IN_C) */' > $@
+ endif
+ PHONY += FORCE
+ FORCE:
+diff --git a/scripts/mod/Makefile b/scripts/mod/Makefile
+index c729bc936..d79bc9641 100644
+--- a/scripts/mod/Makefile
++++ b/scripts/mod/Makefile
+@@ -1,5 +1,8 @@
+ # SPDX-License-Identifier: GPL-2.0
+ CFLAGS_REMOVE_empty.o += $(CC_FLAGS_LTO)
++# mk_elfconfig describes the objects that modpost reads: build empty.o as a
++# module object, which is ELF even when vmlinux is not (LKL on PE)
++CFLAGS_empty.o += $(KBUILD_CFLAGS_MODULE)
+ 
+ hostprogs-always-y	+= modpost mk_elfconfig
+ always-y		+= empty.o
+-- 
+2.53.0
+

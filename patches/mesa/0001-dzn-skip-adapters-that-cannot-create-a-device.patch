@@ -1,0 +1,42 @@
+dzn: skip adapters that cannot create a D3D12 device
+
+dzn_enumerate_physical_devices_dxcore() stops at the first adapter whose
+D3D12 device cannot be created and fails the whole enumeration, so one
+unusable adapter (e.g. the Microsoft Basic Render Driver, which has no
+Linux UMD under yadokari) hides all the others. Log it and go on; fail
+only if no adapter works.
+
+--- a/src/microsoft/vulkan/dzn_dxcore.cpp
++++ b/src/microsoft/vulkan/dzn_dxcore.cpp
+@@ -57,10 +57,10 @@
+       return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+-   VkResult result = VK_SUCCESS;
++   VkResult result = VK_SUCCESS, any = VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t adapter_count = list->GetAdapterCount();
+    IDXCoreAdapter *adapter;
+-   for (uint32_t i = 0; i < adapter_count && result == VK_SUCCESS; ++i) {
++   for (uint32_t i = 0; i < adapter_count; ++i) {
+       result = VK_ERROR_INITIALIZATION_FAILED;
+       if (SUCCEEDED(list->GetAdapter(i, IID_PPV_ARGS(&adapter)))) {
+          dzn_physical_device_desc desc = { 0 };
+@@ -82,13 +82,17 @@
+             desc.revision = hardware_id.revision;
+             desc.is_warp = !is_hardware;
+             result = dzn_instance_add_physical_device(instance, adapter, &desc);
++            if (result == VK_SUCCESS)
++               any = VK_SUCCESS;
++            else
++               mesa_loge("dzn: skipping adapter %u (%s): %d\n", i, desc.description, result);
+          }
+
+          adapter->Release();
+       }
+    }
+
+    list->Release();
+    factory->Release();
+-   return result;
++   return any;
+ }

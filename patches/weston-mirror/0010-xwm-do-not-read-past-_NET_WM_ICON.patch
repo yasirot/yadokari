@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Tue, 24 Nov 2026 16:30:00 +0000
+Subject: [PATCH] xwm: do not read past _NET_WM_ICON
+
+weston_wm_window_set_icon() walked the _NET_WM_ICON property with the width and height the X client wrote, without checking them against the length of the property. A client could make selected_bits point past the reply, and the shell and the backend then read the icon from there. yadokari's win32 backend copies the icon into a Windows icon, so a broken property could crash Weston or show other heap memory as the icon.
+---
+ xwayland/window-manager.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/xwayland/window-manager.c b/xwayland/window-manager.c
+--- a/xwayland/window-manager.c
++++ b/xwayland/window-manager.c
+@@ -1652,7 +1652,7 @@
+ 	xcb_get_property_cookie_t cookie;
+ 	char *data;
+ 	int length;
+-	uint32_t *cur, *selected_bits;
++	uint32_t *cur, *end, *selected_bits;
+ 	uint32_t width, selected_width;
+ 	uint32_t height, selected_height;
+
+@@ -1682,9 +1682,14 @@
+ 	selected_width = 0;
+ 	selected_height = 0;
+ 	cur = (uint32_t*)data;
+-	while ((char *)cur < data+length) {
++	end = (uint32_t*)(data + (length & ~3));
++	while (end - cur >= 2) {
+ 		width = *cur++;
+ 		height = *cur++;
++		/* the sizes come from the client: do not read past the property */
++		if (!width || !height || width > 4096 || height > 4096 ||
++		    (uint64_t)width * height > (uint64_t)(end - cur))
++			break;
+ 		if (selected_width < width && selected_height < height) {
+ 			selected_width = width;
+ 			selected_height = height;
+--
+2.43.0

@@ -1,0 +1,58 @@
+From 2e9df323851aceb90db65471975e7c9510d87099 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 17:00:00 +0900
+Subject: [PATCH 22/27] lkl: do buffered I/O for O_DIRECT
+
+User buffers of LKL host tasks are host memory that the kernel does not
+manage, so direct I/O cannot pin their pages and read() and write() on a
+file opened with O_DIRECT fail with -EFAULT (e2fsck and resize2fs open
+the block device with O_DIRECT). An application could drop O_DIRECT
+before it reaches the kernel, but then F_GETFL does not report it and a
+directory opened with O_DIRECT does not fail with -EINVAL.
+
+Keep O_DIRECT in f_flags but do not set IOCB_DIRECT for LKL, so the I/O
+goes through the page cache. Since this works for any regular file, let
+regular files be opened (and F_SETFL) with O_DIRECT; other files still
+need direct_IO in their address space operations, as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ fs/open.c          | 3 +++
+ include/linux/fs.h | 7 ++++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/fs/open.c b/fs/open.c
+index 5da4df2f9..16a794085 100644
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -970,6 +970,9 @@ static int do_dentry_open(struct file *f,
+ 		f->f_mode &= ~FMODE_LSEEK;
+ 	if (f->f_mapping->a_ops && f->f_mapping->a_ops->direct_IO)
+ 		f->f_mode |= FMODE_CAN_ODIRECT;
++	/* LKL does buffered I/O for O_DIRECT (iocb_flags()): allow it on any regular file */
++	if (IS_ENABLED(CONFIG_LKL) && S_ISREG(inode->i_mode))
++		f->f_mode |= FMODE_CAN_ODIRECT;
+ 
+ 	f->f_flags &= ~(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC);
+ 	f->f_iocb_flags = iocb_flags(f);
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index 355944627..1677e7c47 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -3498,7 +3498,12 @@ static inline int iocb_flags(struct file *file)
+ 	int res = 0;
+ 	if (file->f_flags & O_APPEND)
+ 		res |= IOCB_APPEND;
+-	if (file->f_flags & O_DIRECT)
++	/*
++	 * LKL cannot pin the pages of a user buffer, which is host memory
++	 * that the kernel does not manage, so direct I/O fails with -EFAULT.
++	 * Keep O_DIRECT in f_flags but do buffered I/O.
++	 */
++	if ((file->f_flags & O_DIRECT) && !IS_ENABLED(CONFIG_LKL))
+ 		res |= IOCB_DIRECT;
+ 	if (file->f_flags & O_DSYNC)
+ 		res |= IOCB_DSYNC;
+-- 
+2.53.0
+

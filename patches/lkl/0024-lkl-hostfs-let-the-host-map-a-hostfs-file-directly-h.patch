@@ -1,0 +1,225 @@
+From 70d52829c946024f47beff1f2e34637650a3bb3c Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 12:00:00 +0900
+Subject: [PATCH 24/27] lkl: hostfs: let the host map a hostfs file directly
+ (host_file() HOST_FILE_MAP)
+
+A host that maps the files of the application itself (shared mappings and
+large read-only private ones go to sections of its own) could only copy a
+file into memory of its own: it read the whole file at mmap() time, through
+the page cache of LKL, page by page through the host operation read. For a
+hostfs file (a file of the host), the host can map the host file instead,
+which reads only the pages that the application touches and shares them
+with the host's own cache. A program that maps a model file of several GB
+to read its header (safetensors) read the whole file before.
+
+Add the optional hostfs host operation map(fd, section), which stores a host
+object mapping the open host file read-only (copy-on-write and execute
+allowed, never written back), and host_file(HOST_FILE_MAP, fd, buf), which
+calls it for the host file of a regular hostfs file that the calling task
+has open for reading. hostfs writes go to the host file at once
+(hostfs_write_end()), so such a mapping sees them; the page cache is
+flushed before mapping anyway. The inode's host file can be replaced when it
+is opened again with more access, so the open mutex of the inode is held
+across the call.
+
+The boot test host_file took operation 5 for an unknown one; check that
+HOST_FILE_MAP fails with -EBADF for a bad fd and use 6 for an unknown
+operation.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/uapi/asm/host_hostfs.h |  5 ++++
+ arch/lkl/kernel/hostfile.c              | 38 +++++++++++++++++++++++--
+ arch/lkl/kernel/hostfs_ops.c            |  5 ++++
+ fs/hostfs/hostfs.h                      |  1 +
+ fs/hostfs/hostfs_kern.c                 | 29 +++++++++++++++++++
+ tools/lkl/tests/boot.c                  |  5 +++-
+ 6 files changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/arch/lkl/include/uapi/asm/host_hostfs.h b/arch/lkl/include/uapi/asm/host_hostfs.h
+index 675d53ca7..ba79129f9 100644
+--- a/arch/lkl/include/uapi/asm/host_hostfs.h
++++ b/arch/lkl/include/uapi/asm/host_hostfs.h
+@@ -108,6 +108,10 @@ struct lkl_hostfs_statfs {
+  * @rename - rename @from to @to; @flags are RENAME_NOREPLACE /
+  * RENAME_EXCHANGE
+  * @statfs - file system statistics of the host directory @path
++ * @map - optional; store at *@section a host object that maps the file open
++ * as @fd read-only (copy-on-write and execute allowed, never written back),
++ * for a host that maps the files of the application itself (host_file());
++ * the caller owns the object
+  */
+ struct lkl_hostfs_ops {
+ 	int (*stat)(const char *path, struct lkl_hostfs_stat *st, int fd);
+@@ -136,6 +140,7 @@ struct lkl_hostfs_ops {
+ 	int (*link)(const char *existing, const char *path);
+ 	int (*rename)(const char *from, const char *to, unsigned int flags);
+ 	int (*statfs)(const char *path, struct lkl_hostfs_statfs *st);
++	int (*map)(int fd, unsigned long long *section);
+ };
+ 
+ #endif
+diff --git a/arch/lkl/kernel/hostfile.c b/arch/lkl/kernel/hostfile.c
+index e286daa07..d2a52c823 100644
+--- a/arch/lkl/kernel/hostfile.c
++++ b/arch/lkl/kernel/hostfile.c
+@@ -21,6 +21,11 @@
+ #define HOST_FILE_PREAD		2
+ #define HOST_FILE_PWRITE	3
+ #define HOST_FILE_SIZE		4
++#define HOST_FILE_MAP		5
++
++#ifdef CONFIG_HOSTFS
++int hostfs_map_file(struct file *file, unsigned long long *section);
++#endif
+ 
+ static DEFINE_IDR(host_files);
+ static DEFINE_MUTEX(host_files_lock);
+@@ -91,12 +96,30 @@ static long host_file_write(struct file *file, const char __user *buf,
+ 	return vfs_write(file, buf, len, &pos);
+ }
+ 
++static long host_file_map(unsigned int fd, void __user *buf)
++{
++	unsigned long long section = 0;
++	struct file *file = fget(fd);
++	long ret = -ENODEV;
++
++	if (!file)
++		return -EBADF;
++#ifdef CONFIG_HOSTFS
++	ret = hostfs_map_file(file, &section);
++#endif
++	fput(file);
++	if (!ret && copy_to_user(buf, &section, sizeof(section)))
++		ret = -EFAULT;
++	return ret;
++}
++
+ /**
+  * host_file - keep a file open for the host and write back through it
+  * @op: HOST_FILE_HOLD (0), HOST_FILE_RELEASE (1), HOST_FILE_PREAD (2),
+- *      HOST_FILE_PWRITE (3) or HOST_FILE_SIZE (4)
+- * @arg: the calling task's fd (HOST_FILE_HOLD) or a reference
+- * @buf: the buffer of HOST_FILE_PREAD and HOST_FILE_PWRITE
++ *      HOST_FILE_PWRITE (3), HOST_FILE_SIZE (4) or HOST_FILE_MAP (5)
++ * @arg: the calling task's fd (HOST_FILE_HOLD, HOST_FILE_MAP) or a reference
++ * @buf: the buffer of HOST_FILE_PREAD and HOST_FILE_PWRITE, or where
++ *       HOST_FILE_MAP stores the host object
+  * @len: its length
+  * @pos: the file position to read or write at
+  *
+@@ -107,6 +130,13 @@ static long host_file_write(struct file *file, const char __user *buf,
+  * F_SEAL_FUTURE_WRITE (what was written through mappings made before the
+  * seal); F_SEAL_WRITE and the other seals still apply. HOST_FILE_SIZE
+  * returns the size of the file.
++ *
++ * HOST_FILE_MAP (5) stores at @buf (a u64) a host object that maps the file
++ * of the calling task's fd @arg read-only, when it is a regular hostfs file
++ * open for reading and the host provides the hostfs operation map
++ * (-ENODEV for other files, -ENOSYS without the operation). The caller
++ * owns the
++ * object; the host's mapping shares the host file, so it sees writes to it.
+  */
+ SYSCALL_DEFINE5(host_file, int, op, unsigned long, arg, void __user *, buf,
+ 		size_t, len, loff_t, pos)
+@@ -119,6 +149,8 @@ SYSCALL_DEFINE5(host_file, int, op, unsigned long, arg, void __user *, buf,
+ 		return host_file_hold(arg);
+ 	case HOST_FILE_RELEASE:
+ 		return host_file_release(arg);
++	case HOST_FILE_MAP:
++		return host_file_map(arg, buf);
+ 	case HOST_FILE_PREAD:
+ 	case HOST_FILE_PWRITE:
+ 	case HOST_FILE_SIZE:
+diff --git a/arch/lkl/kernel/hostfs_ops.c b/arch/lkl/kernel/hostfs_ops.c
+index 612b1ad30..e4ead4e74 100644
+--- a/arch/lkl/kernel/hostfs_ops.c
++++ b/arch/lkl/kernel/hostfs_ops.c
+@@ -217,3 +217,8 @@ int do_statfs(char *root, long *bsize_out, long long *blocks_out,
+ 	*namelen_out = st.namelen;
+ 	return 0;
+ }
++
++int map_file(int fd, unsigned long long *section)
++{
++	return HOPS && HOPS->map ? HOPS->map(fd, section) : -ENOSYS;
++}
+diff --git a/fs/hostfs/hostfs.h b/fs/hostfs/hostfs.h
+index c51b94d2b..00653ad3a 100644
+--- a/fs/hostfs/hostfs.h
++++ b/fs/hostfs/hostfs.h
+@@ -103,5 +103,6 @@ extern int do_statfs(char *root, long *bsize_out, long long *blocks_out,
+ 		     long long *bfree_out, long long *bavail_out,
+ 		     long long *files_out, long long *ffree_out,
+ 		     void *fsid_out, int fsid_size, long *namelen_out);
++extern int map_file(int fd, unsigned long long *section);
+ 
+ #endif
+diff --git a/fs/hostfs/hostfs_kern.c b/fs/hostfs/hostfs_kern.c
+index 314be7310..5bbf9deb4 100644
+--- a/fs/hostfs/hostfs_kern.c
++++ b/fs/hostfs/hostfs_kern.c
+@@ -403,6 +403,35 @@ static const struct file_operations hostfs_file_fops = {
+ 	.fsync		= hostfs_fsync,
+ };
+ 
++#ifdef CONFIG_LKL
++/*
++ * For an LKL host that maps the files of the application itself
++ * (host_file()): a host object mapping the host file of @file read-only.
++ * Writes go to the host file at once (hostfs_write_end), so the host's
++ * mapping sees them; flush anything still dirty in the page cache first.
++ */
++int hostfs_map_file(struct file *file, unsigned long long *section)
++{
++	struct inode *ino = file_inode(file);
++	int err;
++
++	if (file->f_op != &hostfs_file_fops || !S_ISREG(ino->i_mode))
++		return -ENODEV;
++	if (!(file->f_mode & FMODE_READ))
++		return -EACCES;
++	err = filemap_write_and_wait(file->f_mapping);
++	if (err)
++		return err;
++	mutex_lock(&HOSTFS_I(ino)->open_mutex);
++	if (HOSTFS_I(ino)->fd >= 0 && (HOSTFS_I(ino)->mode & FMODE_READ))
++		err = map_file(HOSTFS_I(ino)->fd, section);
++	else
++		err = -EBADF;
++	mutex_unlock(&HOSTFS_I(ino)->open_mutex);
++	return err;
++}
++#endif
++
+ static const struct file_operations hostfs_dir_fops = {
+ 	.llseek		= generic_file_llseek,
+ 	.iterate_shared	= hostfs_readdir,
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index 79b06e34b..d3285d41c 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -1125,6 +1125,7 @@ static int lkl_test_host_shm(void)
+ #define HOST_FILE_PREAD		2
+ #define HOST_FILE_PWRITE	3
+ #define HOST_FILE_SIZE		4
++#define HOST_FILE_MAP		5
+ 
+ static long sc5(long nr, long a, long b, long c, long d, long e)
+ {
+@@ -1203,7 +1204,9 @@ static int lkl_test_host_file(void)
+ 
+ 	SHM_CHECK(lkl_sys_host_file(HOST_FILE_HOLD, -1, NULL, 0, 0),
+ 		  -LKL_EBADF);
+-	SHM_CHECK(lkl_sys_host_file(5, 0, NULL, 0, 0), -LKL_EINVAL);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_MAP, -1, NULL, 0, 0),
++		  -LKL_EBADF);
++	SHM_CHECK(lkl_sys_host_file(6, 0, NULL, 0, 0), -LKL_EINVAL);
+ 	return TEST_SUCCESS;
+ }
+ 
+-- 
+2.53.0
+

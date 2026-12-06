@@ -1,0 +1,491 @@
+/*
+ * win32-rail の Weston のクリップボード。Windows のクリップボードの文字 (CF_UNICODETEXT) と、Wayland の選択
+ * (XWM を通して X の CLIPBOARD も) をつなぐ。internal/gui.md
+ *
+ * - Windows → Linux: WM_CLIPBOARDUPDATE を受けたら、Windows のクリップボードを表すデータソースを Wayland の選択に
+ *   する。中身は読まず、Linux のアプリが貼り付けるとき (send) に初めて読む。weston の clipboard.c は新しい選択の最初の
+ *   形をすぐ読んで取っておくので、最初の形は中身の無い印にする (Windows でコピーしたものを、貼り付けないうちに Weston
+ *   に読ませない)
+ * - Linux → Windows: 選択が Linux のアプリのものに変わったら、文字の形を読んで Windows のクリップボードに書く
+ *   (Windows のアプリが貼り付けるときに Linux のアプリに頼む形は、X のアプリが相手だと XWM の処理を待つことに
+ *   なり、Windows の側を止めるので取らない)
+ * - 改行は Windows では CRLF、Linux では LF にする
+ * - Weston の ydkproc は、クリップボードの UI の制限の無い別のジョブに入っている (src/ydkd/server.c の gui_job)
+ *
+ * データソースの寿命は clipboard.c と同じ形にする: cancel では何もせず、選択が変わったのを selection_signal で
+ * 見てから手放す (seat は cancel を呼んだ後に destroy_signal の listener を外すので、cancel の中で解放すると
+ * 外す前の listener を回すことになる)
+ *
+ * Copyright © 2026 yasirot and the yadokari contributors
+ * SPDX-License-Identifier: MIT
+ */
+#include "config.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <libweston/libweston.h>
+#include <libweston/zalloc.h>
+#include "shared/helpers.h"
+#include "clip.h"
+
+#define CLIP_MAX (16u << 20) /* これより大きい文字はやり取りしない */
+
+static const char MARK_MIME[] = "application/x-yadokari-windows-clipboard";
+static const char *const TEXT_MIMES[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"};
+
+struct win_source {
+	struct weston_data_source base;
+	struct w32_clip *clip;
+	int refcount;
+};
+
+struct writer {
+	struct wl_list link;
+	struct wl_event_source *src;
+	int fd;
+	char *data;
+	size_t len, off;
+};
+
+struct w32_clip {
+	struct weston_seat *seat;
+	struct wl_display *display;
+	struct wl_event_loop *loop;
+	w32_handle hwnd;
+	bool listening;
+	struct wl_listener selection_listener;
+	struct win_source *source; /* Windows のクリップボードを表す、今の選択 (選択が変わったら NULL) */
+	/* Linux のアプリの選択を読んでいるところ */
+	struct wl_event_source *in_src;
+	int in_fd;
+	char *in_buf;
+	size_t in_len, in_cap;
+	struct wl_list writers;
+};
+
+/* --- 文字の変換 ------------------------------------------------------------------------------------- */
+
+static bool is_text_mime(const char *m)
+{
+	for (size_t i = 0; i < ARRAY_LENGTH(TEXT_MIMES); i++)
+		if (!strcmp(m, TEXT_MIMES[i]))
+			return true;
+	return false;
+}
+
+/* UTF-16 (n 単位まで、NUL で止まる) を UTF-8 に。CRLF は LF にする */
+static char *utf16_to_utf8(const uint16_t *w, size_t n, size_t *out_len)
+{
+	char *o = malloc(n * 3 + 1);
+	size_t k = 0;
+	if (!o)
+		return NULL;
+	for (size_t i = 0; i < n && w[i]; i++) {
+		uint32_t c = w[i];
+		if (c == '\r' && i + 1 < n && w[i + 1] == '\n')
+			continue;
+		if (c >= 0xd800 && c < 0xdc00 && i + 1 < n && w[i + 1] >= 0xdc00 && w[i + 1] < 0xe000) {
+			c = 0x10000 + ((c - 0xd800) << 10) + (w[i + 1] - 0xdc00);
+			i++;
+		} else if (c >= 0xd800 && c < 0xe000) {
+			c = 0xfffd;
+		}
+		if (c < 0x80) {
+			o[k++] = (char)c;
+		} else if (c < 0x800) {
+			o[k++] = (char)(0xc0 | c >> 6);
+			o[k++] = (char)(0x80 | (c & 0x3f));
+		} else if (c < 0x10000) {
+			o[k++] = (char)(0xe0 | c >> 12);
+			o[k++] = (char)(0x80 | ((c >> 6) & 0x3f));
+			o[k++] = (char)(0x80 | (c & 0x3f));
+		} else {
+			o[k++] = (char)(0xf0 | c >> 18);
+			o[k++] = (char)(0x80 | ((c >> 12) & 0x3f));
+			o[k++] = (char)(0x80 | ((c >> 6) & 0x3f));
+			o[k++] = (char)(0x80 | (c & 0x3f));
+		}
+	}
+	o[k] = 0;
+	*out_len = k;
+	return o;
+}
+
+/* UTF-8 (len バイトまで、NUL で止まる) を UTF-16 に。LF は CRLF にする。壊れた並びは U+FFFD */
+static uint16_t *utf8_to_utf16(const char *in, size_t len, size_t *out_n)
+{
+	const unsigned char *s = (const unsigned char *)in;
+	uint16_t *o = malloc((2 * len + 1) * sizeof *o);
+	size_t k = 0, i = 0;
+	if (!o)
+		return NULL;
+	while (i < len && s[i]) {
+		uint32_t c = s[i++];
+		int more = c >= 0xf0 && c < 0xf8 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+		if (c >= 0x80 && !more) {
+			c = 0xfffd;
+		} else if (more) {
+			c &= more == 3 ? 0x07 : more == 2 ? 0x0f : 0x1f;
+			for (int j = 0; j < more; j++) {
+				if (i >= len || (s[i] & 0xc0) != 0x80) {
+					c = 0xfffd;
+					break;
+				}
+				c = c << 6 | (s[i++] & 0x3f);
+			}
+			if (c > 0x10ffff || (c >= 0xd800 && c < 0xe000))
+				c = 0xfffd;
+		}
+		if (c == '\n' && (k == 0 || o[k - 1] != '\r'))
+			o[k++] = '\r';
+		if (c >= 0x10000) {
+			c -= 0x10000;
+			o[k++] = (uint16_t)(0xd800 | c >> 10);
+			o[k++] = (uint16_t)(0xdc00 | (c & 0x3ff));
+		} else {
+			o[k++] = (uint16_t)c;
+		}
+	}
+	o[k] = 0;
+	*out_n = k;
+	return o;
+}
+
+/* --- Windows のクリップボード -------------------------------------------------------------------------- */
+
+static char *read_windows_text(struct w32_clip *clip, size_t *len)
+{
+	*len = 0;
+	if (!w32.OpenClipboard(clip->hwnd)) {
+		weston_log("win32: クリップボードを開けません (読み取り。err %u)\n", w32.GetLastError());
+		return NULL;
+	}
+	char *r = NULL;
+	w32_handle h = w32.GetClipboardData(W32_CF_UNICODETEXT);
+	if (!h)
+		weston_log("win32: クリップボードに文字が無いか、読めません (err %u)\n", w32.GetLastError());
+	uint64_t size = h ? w32.GlobalSize(h) : 0;
+	const uint16_t *p = h && size / 2 <= CLIP_MAX ? w32.GlobalLock(h) : NULL;
+	if (p) {
+		r = utf16_to_utf8(p, size / 2, len);
+		w32.GlobalUnlock(h);
+	}
+	w32.CloseClipboard();
+	return r;
+}
+
+static void write_windows_text(struct w32_clip *clip, const char *s, size_t len)
+{
+	size_t n;
+	uint16_t *w = utf8_to_utf16(s, len, &n);
+	if (!w)
+		return;
+	w32_handle h = w32.GlobalAlloc(W32_GMEM_MOVEABLE, (n + 1) * sizeof *w);
+	void *p = h ? w32.GlobalLock(h) : NULL;
+	if (p) {
+		memcpy(p, w, (n + 1) * sizeof *w);
+		w32.GlobalUnlock(h);
+	}
+	free(w);
+	if (!p) {
+		if (h)
+			w32.GlobalFree(h);
+		return;
+	}
+	if (!w32.OpenClipboard(clip->hwnd)) {
+		weston_log("win32: クリップボードを開けません (書き込み。err %u)\n", w32.GetLastError());
+		w32.GlobalFree(h);
+		return;
+	}
+	/* 持ち主はこの窓になる (WM_CLIPBOARDUPDATE で自分の書いたものを見分ける) */
+	w32.EmptyClipboard();
+	if (!w32.SetClipboardData(W32_CF_UNICODETEXT, h)) {
+		weston_log("win32: クリップボードに書けません (err %u)\n", w32.GetLastError());
+		w32.GlobalFree(h);
+	}
+	w32.CloseClipboard();
+}
+
+/* --- Linux のアプリに書く (貼り付け) ---------------------------------------------------------------- */
+
+static void writer_free(struct writer *wr)
+{
+	if (wr->src)
+		wl_event_source_remove(wr->src);
+	close(wr->fd);
+	free(wr->data);
+	wl_list_remove(&wr->link);
+	free(wr);
+}
+
+/* 読む側が先に閉じても SIGPIPE で落ちない (Weston は SIGPIPE を無視していない。プロセスの扱いは変えない: exec する子に
+ * 引き継がれるため)。書く間だけ止め、出たものは取り除く */
+static ssize_t write_nosigpipe(int fd, const void *p, size_t n)
+{
+	sigset_t pipe_set, old;
+	sigemptyset(&pipe_set);
+	sigaddset(&pipe_set, SIGPIPE);
+	pthread_sigmask(SIG_BLOCK, &pipe_set, &old);
+	ssize_t r = write(fd, p, n);
+	int e = errno;
+	if (r < 0 && e == EPIPE) {
+		struct timespec zero = {0, 0};
+		sigtimedwait(&pipe_set, NULL, &zero);
+	}
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	errno = e;
+	return r;
+}
+
+static int writer_ready(int fd, uint32_t mask, void *data)
+{
+	struct writer *wr = data;
+	ssize_t n = write_nosigpipe(fd, wr->data + wr->off, wr->len - wr->off);
+	if (n > 0)
+		wr->off += (size_t)n;
+	if (wr->off == wr->len || n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+		writer_free(wr);
+	return 1;
+}
+
+/* --- Windows のクリップボードを表すデータソース ------------------------------------------------------ */
+
+static void src_accept(struct weston_data_source *base, uint32_t serial, const char *mime_type)
+{
+}
+
+static void src_cancel(struct weston_data_source *base)
+{
+	/* 手放すのは selection_changed で (上の説明) */
+}
+
+static void src_send(struct weston_data_source *base, const char *mime_type, int32_t fd)
+{
+	struct win_source *s = container_of(base, struct win_source, base);
+	struct w32_clip *clip = s->clip;
+	size_t len = 0;
+	char *text = clip && is_text_mime(mime_type) ? read_windows_text(clip, &len) : NULL;
+	if (clip && is_text_mime(mime_type))
+		weston_log("win32: Windows のクリップボードを貼り付けます (%zu バイト)\n", len);
+	if (!text || !len) {
+		free(text);
+		close(fd);
+		return;
+	}
+	struct writer *wr = zalloc(sizeof *wr);
+	if (!wr) {
+		free(text);
+		close(fd);
+		return;
+	}
+	wr->fd = fd;
+	wr->data = text;
+	wr->len = len;
+	wl_list_insert(&clip->writers, &wr->link);
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+	wr->src = wl_event_loop_add_fd(clip->loop, fd, WL_EVENT_WRITABLE, writer_ready, wr);
+	if (!wr->src)
+		writer_free(wr);
+}
+
+static void src_unref(struct win_source *s)
+{
+	if (--s->refcount > 0)
+		return;
+	wl_signal_emit(&s->base.destroy_signal, &s->base);
+	char **m;
+	wl_array_for_each(m, &s->base.mime_types)
+		free(*m);
+	wl_array_release(&s->base.mime_types);
+	free(s);
+}
+
+static struct win_source *src_create(struct w32_clip *clip)
+{
+	struct win_source *s = zalloc(sizeof *s);
+	if (!s)
+		return NULL;
+	wl_array_init(&s->base.mime_types);
+	wl_signal_init(&s->base.destroy_signal);
+	s->base.resource = NULL;
+	s->base.accept = src_accept;
+	s->base.send = src_send;
+	s->base.cancel = src_cancel;
+	s->clip = clip;
+	s->refcount = 1;
+	/* 最初の形は印 (clipboard.c がすぐ読むもの。中身を出さない) */
+	char **m = wl_array_add(&s->base.mime_types, sizeof *m);
+	if (m)
+		*m = strdup(MARK_MIME);
+	for (size_t i = 0; i < ARRAY_LENGTH(TEXT_MIMES); i++)
+		if ((m = wl_array_add(&s->base.mime_types, sizeof *m)))
+			*m = strdup(TEXT_MIMES[i]);
+	return s;
+}
+
+/* --- Linux のアプリの選択を読む (コピー) -------------------------------------------------------------- */
+
+static void read_cancel(struct w32_clip *clip)
+{
+	if (clip->in_src)
+		wl_event_source_remove(clip->in_src);
+	if (clip->in_fd >= 0)
+		close(clip->in_fd);
+	clip->in_src = NULL;
+	clip->in_fd = -1;
+	free(clip->in_buf);
+	clip->in_buf = NULL;
+	clip->in_len = clip->in_cap = 0;
+}
+
+static int read_ready(int fd, uint32_t mask, void *data)
+{
+	struct w32_clip *clip = data;
+	ssize_t n;
+	for (;;) {
+		if (clip->in_cap - clip->in_len < 4096) {
+			size_t cap = clip->in_cap ? clip->in_cap * 2 : 65536;
+			char *nb = cap <= CLIP_MAX + 65536 ? realloc(clip->in_buf, cap) : NULL;
+			if (!nb) {
+				weston_log("win32: コピーした文字が大きすぎます (Windows に渡しません)\n");
+				read_cancel(clip);
+				return 1;
+			}
+			clip->in_buf = nb;
+			clip->in_cap = cap;
+		}
+		n = read(fd, clip->in_buf + clip->in_len, clip->in_cap - clip->in_len);
+		if (n > 0) {
+			clip->in_len += (size_t)n;
+			continue;
+		}
+		if (n < 0 && (errno == EAGAIN || errno == EINTR))
+			return 1;
+		break;
+	}
+	if (n == 0 && clip->in_len)
+		write_windows_text(clip, clip->in_buf, clip->in_len);
+	read_cancel(clip);
+	return 1;
+}
+
+static const char *pick_text_mime(struct weston_data_source *src)
+{
+	for (size_t i = 0; i < ARRAY_LENGTH(TEXT_MIMES); i++) {
+		char **m;
+		wl_array_for_each(m, &src->mime_types)
+			if (*m && !strcmp(*m, TEXT_MIMES[i]))
+				return *m;
+	}
+	return NULL;
+}
+
+static void read_start(struct w32_clip *clip, struct weston_data_source *src)
+{
+	read_cancel(clip);
+	const char *mime = pick_text_mime(src);
+	int p[2];
+	if (!mime || pipe2(p, O_CLOEXEC) < 0)
+		return;
+	fcntl(p[0], F_SETFL, O_NONBLOCK);
+	clip->in_fd = p[0];
+	clip->in_src = wl_event_loop_add_fd(clip->loop, p[0], WL_EVENT_READABLE, read_ready, clip);
+	if (!clip->in_src) {
+		read_cancel(clip);
+		close(p[1]);
+		return;
+	}
+	src->send(src, mime, p[1]); /* p[1] は send が持つ (閉じる) */
+}
+
+static void selection_changed(struct wl_listener *l, void *data)
+{
+	struct w32_clip *clip = container_of(l, struct w32_clip, selection_listener);
+	struct weston_data_source *src = clip->seat->selection_data_source;
+	if (clip->source && src != &clip->source->base) {
+		/* Windows のクリップボードの選択が置き換えられた。seat はもう listener を外している */
+		struct win_source *old = clip->source;
+		clip->source = NULL;
+		src_unref(old);
+	}
+	if (!src || src->accept == src_accept)
+		return;
+	read_start(clip, src);
+}
+
+/* --- 外への口 ---------------------------------------------------------------------------------------- */
+
+void w32_clip_windows_changed(struct w32_clip *clip)
+{
+	if (w32.GetClipboardOwner() == clip->hwnd)
+		return; /* 自分で書いたもの */
+	weston_log("win32: Windows のクリップボードが変わりました\n");
+	struct win_source *s = src_create(clip);
+	if (!s)
+		return;
+	struct win_source *old = clip->source;
+	clip->source = s;
+	weston_seat_set_selection(clip->seat, &s->base, wl_display_next_serial(clip->display));
+	if (clip->seat->selection_data_source != &s->base) {
+		/* 断られた (seat は s を持っていない) */
+		clip->source = old;
+		src_unref(s);
+		return;
+	}
+	if (old)
+		src_unref(old);
+}
+
+struct w32_clip *w32_clip_create(struct weston_seat *seat, w32_handle hwnd)
+{
+	struct w32_clip *clip = zalloc(sizeof *clip);
+	if (!clip)
+		return NULL;
+	clip->seat = seat;
+	clip->display = seat->compositor->wl_display;
+	clip->loop = wl_display_get_event_loop(clip->display);
+	clip->hwnd = hwnd;
+	clip->in_fd = -1;
+	wl_list_init(&clip->writers);
+	clip->listening = w32.AddClipboardFormatListener(hwnd) != 0;
+	weston_log("win32: Windows のクリップボードの変化を%s\n", clip->listening ? "受けます" : "受けられません");
+	if (!clip->listening)
+		weston_log("win32: AddClipboardFormatListener (err %u)\n", w32.GetLastError());
+	clip->selection_listener.notify = selection_changed;
+	wl_signal_add(&seat->selection_signal, &clip->selection_listener);
+	/* 起動したときに Windows のクリップボードにあるものも貼り付けられるようにする */
+	w32_clip_windows_changed(clip);
+	return clip;
+}
+
+void w32_clip_destroy(struct w32_clip *clip)
+{
+	if (!clip)
+		return;
+	wl_list_remove(&clip->selection_listener.link);
+	if (clip->listening)
+		w32.RemoveClipboardFormatListener(clip->hwnd);
+	read_cancel(clip);
+	struct writer *wr, *next;
+	wl_list_for_each_safe(wr, next, &clip->writers, link)
+		writer_free(wr);
+	if (clip->source) {
+		struct win_source *s = clip->source;
+		clip->source = NULL;
+		s->clip = NULL;
+		if (clip->seat->selection_data_source == &s->base)
+			weston_seat_set_selection(clip->seat, NULL, wl_display_next_serial(clip->display));
+		if (clip->seat->selection_data_source != &s->base)
+			src_unref(s);
+	}
+	free(clip);
+}

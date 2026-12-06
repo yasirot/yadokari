@@ -1,0 +1,613 @@
+From 2d7e7cea69981706497aa63c1ccd9d5af98320e7 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 20:58:14 +0900
+Subject: [PATCH 07/27] lkl: add hostfs (access directories of the host)
+
+Applications running on LKL often need the files of the host they run
+on, for example to build a source tree that the host's tools edit, or to
+serve files that live on the host. A disk image cannot share them with the
+host while LKL runs.
+
+User-Mode Linux has the hostfs file system for this: fs/hostfs keeps the
+kernel side (inodes, page cache, directory reading) and calls a small set
+of host functions (fs/hostfs/hostfs.h) that UML implements with system
+calls. Make it usable on LKL:
+
+- fs/hostfs: build the UML host side (hostfs_user.c, Makefile.rules) and
+  include the UML headers and the hostfs= boot option only on UML; the
+  kernel side is unchanged, except that with CONFIG_LKL a file, a
+  directory or a special file created by a user other than root is given
+  to the caller's fsuid / fsgid with set_attr() (the host side does not
+  know which task creates a file), so that a host that keeps owners
+  (e.g. in NTFS extended attributes, when hostfs is the root file system)
+  records them.
+- arch/lkl: offer HOSTFS in Kconfig and implement the host functions by
+  forwarding them to optional host operations, struct lkl_hostfs_ops,
+  given in lkl_host_ops.hostfs_ops. Without them, mounting fails with
+  ENODEV. The operations are defined in their own header,
+  asm/host_hostfs.h (installed for the host with the others):
+  asm/host_ops.h, which nearly every file of the kernel includes, only
+  declares the structure, so changing the operations rebuilds hostfs and
+  not the whole kernel.
+
+The host mounts a directory with
+
+  mount("none", "/mnt/host", "hostfs", 0, "<host directory>")
+
+and receives the host directory followed by the path in the mount; it
+translates paths, attributes and errors (Linux error numbers).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Kconfig                        |  11 ++
+ arch/lkl/include/uapi/asm/host_hostfs.h | 141 +++++++++++++++
+ arch/lkl/include/uapi/asm/host_ops.h    |   7 +
+ arch/lkl/kernel/Makefile                |   2 +
+ arch/lkl/kernel/hostfs_ops.c            | 219 ++++++++++++++++++++++++
+ arch/lkl/scripts/headers_install.py     |   1 +
+ fs/hostfs/Makefile                      |   4 +
+ fs/hostfs/hostfs.h                      |   2 +
+ fs/hostfs/hostfs_kern.c                 |  28 ++-
+ 9 files changed, 414 insertions(+), 1 deletion(-)
+ create mode 100644 arch/lkl/include/uapi/asm/host_hostfs.h
+ create mode 100644 arch/lkl/kernel/hostfs_ops.c
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index ffb706aa7..af0116043 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -151,6 +151,17 @@ config RAID6_PQ_BENCHMARK
+ 	bool
+ 	default n
+ 
++config HOSTFS
++	bool "Host filesystem"
++	help
++	  The hostfs file system of User-Mode Linux (fs/hostfs): mount a
++	  directory of the host, for example
++
++	    mount none /mnt/host -t hostfs -o <host directory>
++
++	  The host provides the operations in lkl_host_ops.hostfs_ops; without
++	  them, mounting fails with ENODEV.
++
+ config STACKTRACE_SUPPORT
+ 	def_bool y
+ 
+diff --git a/arch/lkl/include/uapi/asm/host_hostfs.h b/arch/lkl/include/uapi/asm/host_hostfs.h
+new file mode 100644
+index 000000000..675d53ca7
+--- /dev/null
++++ b/arch/lkl/include/uapi/asm/host_hostfs.h
+@@ -0,0 +1,141 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _ASM_UAPI_LKL_HOST_HOSTFS_H
++#define _ASM_UAPI_LKL_HOST_HOSTFS_H
++
++/*
++ * Host operations of the hostfs file system (lkl_host_ops.hostfs_ops).
++ * Kept out of asm/host_ops.h, which nearly every file of the kernel
++ * includes: only hostfs and the host that provides the operations need
++ * them.
++ */
++
++/**
++ * lkl_hostfs_stat - attributes of a host file, as returned by
++ * lkl_hostfs_ops.stat (mode, uid and gid in the Linux ABI)
++ */
++struct lkl_hostfs_timespec {
++	long long tv_sec;
++	long long tv_nsec;
++};
++
++struct lkl_hostfs_stat {
++	unsigned long long ino;
++	unsigned int mode;
++	unsigned int nlink;
++	unsigned int uid;
++	unsigned int gid;
++	unsigned long long size;
++	struct lkl_hostfs_timespec atime, mtime, ctime;
++	unsigned int blksize;
++	unsigned long long blocks;
++	unsigned int rdev_major, rdev_minor;
++	unsigned int dev_major, dev_minor;
++};
++
++/* lkl_hostfs_iattr.valid: the attributes to change */
++#define LKL_HOSTFS_ATTR_MODE		1
++#define LKL_HOSTFS_ATTR_UID		2
++#define LKL_HOSTFS_ATTR_GID		4
++#define LKL_HOSTFS_ATTR_SIZE		8
++#define LKL_HOSTFS_ATTR_ATIME		16
++#define LKL_HOSTFS_ATTR_MTIME		32
++#define LKL_HOSTFS_ATTR_CTIME		64
++#define LKL_HOSTFS_ATTR_ATIME_SET	128
++#define LKL_HOSTFS_ATTR_MTIME_SET	256
++
++struct lkl_hostfs_iattr {
++	unsigned int valid;
++	unsigned int mode;
++	unsigned int uid;
++	unsigned int gid;
++	long long size;
++	struct lkl_hostfs_timespec atime, mtime, ctime;
++};
++
++struct lkl_hostfs_statfs {
++	long long bsize;
++	long long blocks;
++	long long bfree;
++	long long bavail;
++	long long files;
++	long long ffree;
++	int fsid[2];
++	long long namelen;
++};
++
++/**
++ * lkl_hostfs_ops - host file system operations
++ *
++ * If provided, the hostfs file system (fs/hostfs, as in User-Mode Linux) can
++ * be mounted to access a directory of the host:
++ *
++ *   mount("none", "/mnt/host", "hostfs", 0, "<host directory>")
++ *
++ * Paths are the host directory given at mount time followed by the path in
++ * the mount, separated by '/'; the host translates them. Open files and
++ * directories are identified by small integers (fd) chosen by the host.
++ * Errors are returned as negative Linux error numbers, except where noted.
++ * The operations are called with the kernel's CPU held.
++ *
++ * @stat - attributes of @path without following a symbolic link, or of @fd
++ * if it is not negative
++ * @access - check access to @path (as access(2))
++ * @open - open @path for reading and/or writing; returns an fd
++ * @create - create and open @path for reading and writing; returns an fd
++ * @close - close @fd
++ * @replace - make @fd refer to the file opened as @newfd (as dup2(@newfd,
++ * @fd)); @newfd is closed afterwards by the caller
++ * @read - read at *@off and advance it; returns the number of bytes read
++ * @write - write at *@off and advance it; returns the number of bytes written
++ * @fsync - as fsync(2) or fdatasync(2)
++ * @opendir - open the directory @path; returns NULL and sets *@err to a
++ * positive error number on failure
++ * @seekdir - continue reading the directory at a position returned by
++ * @readdir (0 is the beginning)
++ * @readdir - return the next entry (name, length, inode number, DT_* type and
++ * the position after it), or NULL at the end; the name stays valid until the
++ * next call
++ * @closedir - close the directory
++ * @setattr - change the attributes of @path (or of @fd if not negative) as
++ * given by @attr
++ * @symlink - create the symbolic link @path pointing to @target
++ * @readlink - as readlink(2)
++ * @unlink - remove the file @path
++ * @mkdir - create the directory @path
++ * @rmdir - remove the directory @path
++ * @mknod - create a device or special file (optional)
++ * @link - create the hard link @path to @existing (optional)
++ * @rename - rename @from to @to; @flags are RENAME_NOREPLACE /
++ * RENAME_EXCHANGE
++ * @statfs - file system statistics of the host directory @path
++ */
++struct lkl_hostfs_ops {
++	int (*stat)(const char *path, struct lkl_hostfs_stat *st, int fd);
++	int (*access)(const char *path, int r, int w, int x);
++	int (*open)(const char *path, int r, int w, int append);
++	int (*create)(const char *path, int mode);
++	void (*close)(int fd);
++	int (*replace)(int newfd, int fd);
++	int (*read)(int fd, unsigned long long *off, char *buf, int len);
++	int (*write)(int fd, unsigned long long *off, const char *buf, int len);
++	int (*fsync)(int fd, int datasync);
++	void *(*opendir)(const char *path, int *err);
++	void (*seekdir)(void *dir, unsigned long long pos);
++	const char *(*readdir)(void *dir, unsigned long long *pos,
++			       unsigned long long *ino, int *len,
++			       unsigned int *type);
++	void (*closedir)(void *dir);
++	int (*setattr)(const char *path, struct lkl_hostfs_iattr *attr, int fd);
++	int (*symlink)(const char *path, const char *target);
++	int (*readlink)(const char *path, char *buf, int size);
++	int (*unlink)(const char *path);
++	int (*mkdir)(const char *path, int mode);
++	int (*rmdir)(const char *path);
++	int (*mknod)(const char *path, int mode, unsigned int major,
++		     unsigned int minor);
++	int (*link)(const char *existing, const char *path);
++	int (*rename)(const char *from, const char *to, unsigned int flags);
++	int (*statfs)(const char *path, struct lkl_hostfs_statfs *st);
++};
++
++#endif
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index da4099aae..71634b22a 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -127,6 +127,9 @@ struct lkl_hostsock_ops {
+ 	int (*recv_ttl)(long h);
+ };
+ 
++/* the host file system of hostfs, see asm/host_hostfs.h */
++struct lkl_hostfs_ops;
++
+ /**
+  * lkl_host_operations - host operations used by the Linux kernel
+  *
+@@ -208,6 +211,9 @@ struct lkl_hostsock_ops {
+  *
+  * @hostsock_ops - optional; pass AF_INET / AF_INET6 sockets through to the
+  * host (see struct lkl_hostsock_ops)
++ *
++ * @hostfs_ops - optional; access directories of the host with the hostfs
++ * file system (see struct lkl_hostfs_ops)
+  */
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+@@ -270,6 +276,7 @@ struct lkl_host_operations {
+ 	struct lkl_dev_pci_ops *pci_ops;
+ 
+ 	struct lkl_hostsock_ops *hostsock_ops;
++	struct lkl_hostfs_ops *hostfs_ops;
+ };
+ 
+ /**
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 92a8c4a5e..78453127b 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -7,3 +7,5 @@ KASAN_SANITIZE_stacktrace.o := n
+ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o \
+ 	syscalls_32.o cpu.o init.o stacktrace.o
+ obj-$(CONFIG_NET) += hostsock.o
++obj-$(CONFIG_HOSTFS) += hostfs_ops.o
++CFLAGS_hostfs_ops.o += -I$(srctree)/fs/hostfs
+diff --git a/arch/lkl/kernel/hostfs_ops.c b/arch/lkl/kernel/hostfs_ops.c
+new file mode 100644
+index 000000000..612b1ad30
+--- /dev/null
++++ b/arch/lkl/kernel/hostfs_ops.c
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Host side of hostfs (fs/hostfs) for LKL: the functions that fs/hostfs
++ * expects from the host (fs/hostfs/hostfs.h, implemented with system calls by
++ * User-Mode Linux) are forwarded to the optional lkl_host_ops.hostfs_ops.
++ */
++#include <linux/errno.h>
++#include <linux/fs.h>
++#include <linux/string.h>
++#include <asm/host_ops.h>
++#include <asm/host_hostfs.h>
++#include "hostfs.h"
++
++#define HOPS (lkl_ops->hostfs_ops)
++
++static void ts_from_host(struct hostfs_timespec *t,
++			 const struct lkl_hostfs_timespec *h)
++{
++	t->tv_sec = h->tv_sec;
++	t->tv_nsec = h->tv_nsec;
++}
++
++static void ts_to_host(struct lkl_hostfs_timespec *h,
++		       const struct hostfs_timespec *t)
++{
++	h->tv_sec = t->tv_sec;
++	h->tv_nsec = t->tv_nsec;
++}
++
++int stat_file(const char *path, struct hostfs_stat *p, int fd)
++{
++	struct lkl_hostfs_stat st;
++	int err;
++
++	if (!HOPS)
++		return -ENODEV;
++	memset(&st, 0, sizeof(st));
++	err = HOPS->stat(path, &st, fd);
++	if (err)
++		return err;
++	p->ino = st.ino;
++	p->mode = st.mode;
++	p->nlink = st.nlink;
++	p->uid = st.uid;
++	p->gid = st.gid;
++	p->size = st.size;
++	ts_from_host(&p->atime, &st.atime);
++	ts_from_host(&p->mtime, &st.mtime);
++	ts_from_host(&p->ctime, &st.ctime);
++	p->blksize = st.blksize;
++	p->blocks = st.blocks;
++	p->rdev.maj = st.rdev_major;
++	p->rdev.min = st.rdev_minor;
++	p->dev.maj = st.dev_major;
++	p->dev.min = st.dev_minor;
++	return 0;
++}
++
++int access_file(char *path, int r, int w, int x)
++{
++	return HOPS ? HOPS->access(path, r, w, x) : -ENODEV;
++}
++
++int open_file(char *path, int r, int w, int append)
++{
++	return HOPS ? HOPS->open(path, r, w, append) : -ENODEV;
++}
++
++void *open_dir(char *path, int *err_out)
++{
++	if (!HOPS) {
++		*err_out = ENODEV;
++		return NULL;
++	}
++	return HOPS->opendir(path, err_out);
++}
++
++void seek_dir(void *stream, unsigned long long pos)
++{
++	HOPS->seekdir(stream, pos);
++}
++
++char *read_dir(void *stream, unsigned long long *pos_out,
++	       unsigned long long *ino_out, int *len_out,
++	       unsigned int *type_out)
++{
++	return (char *)HOPS->readdir(stream, pos_out, ino_out, len_out,
++				     type_out);
++}
++
++void close_file(void *stream)
++{
++	HOPS->close(*(int *)stream);
++}
++
++int replace_file(int oldfd, int fd)
++{
++	return HOPS->replace(oldfd, fd);
++}
++
++void close_dir(void *stream)
++{
++	HOPS->closedir(stream);
++}
++
++int read_file(int fd, unsigned long long *offset, char *buf, int len)
++{
++	return HOPS->read(fd, offset, buf, len);
++}
++
++int write_file(int fd, unsigned long long *offset, const char *buf, int len)
++{
++	return HOPS->write(fd, offset, buf, len);
++}
++
++int fsync_file(int fd, int datasync)
++{
++	return HOPS->fsync(fd, datasync);
++}
++
++int file_create(char *name, int mode)
++{
++	return HOPS ? HOPS->create(name, mode) : -ENODEV;
++}
++
++int set_attr(const char *file, struct hostfs_iattr *attrs, int fd)
++{
++	struct lkl_hostfs_iattr a;
++
++	if (!HOPS)
++		return -ENODEV;
++	memset(&a, 0, sizeof(a));
++	a.valid = attrs->ia_valid;
++	a.mode = attrs->ia_mode;
++	a.uid = attrs->ia_uid;
++	a.gid = attrs->ia_gid;
++	a.size = attrs->ia_size;
++	ts_to_host(&a.atime, &attrs->ia_atime);
++	ts_to_host(&a.mtime, &attrs->ia_mtime);
++	ts_to_host(&a.ctime, &attrs->ia_ctime);
++	return HOPS->setattr(file, &a, fd);
++}
++
++int make_symlink(const char *from, const char *to)
++{
++	if (!HOPS)
++		return -ENODEV;
++	return HOPS->symlink ? HOPS->symlink(from, to) : -EPERM;
++}
++
++int unlink_file(const char *file)
++{
++	return HOPS ? HOPS->unlink(file) : -ENODEV;
++}
++
++int do_mkdir(const char *file, int mode)
++{
++	return HOPS ? HOPS->mkdir(file, mode) : -ENODEV;
++}
++
++int hostfs_do_rmdir(const char *file)
++{
++	return HOPS ? HOPS->rmdir(file) : -ENODEV;
++}
++
++int do_mknod(const char *file, int mode, unsigned int major,
++	     unsigned int minor)
++{
++	if (!HOPS)
++		return -ENODEV;
++	return HOPS->mknod ? HOPS->mknod(file, mode, major, minor) : -EPERM;
++}
++
++int link_file(const char *to, const char *from)
++{
++	if (!HOPS)
++		return -ENODEV;
++	return HOPS->link ? HOPS->link(to, from) : -EPERM;
++}
++
++int hostfs_do_readlink(char *file, char *buf, int size)
++{
++	return HOPS ? HOPS->readlink(file, buf, size) : -ENODEV;
++}
++
++int rename_file(char *from, char *to)
++{
++	return HOPS ? HOPS->rename(from, to, 0) : -ENODEV;
++}
++
++int rename2_file(char *from, char *to, unsigned int flags)
++{
++	return HOPS ? HOPS->rename(from, to, flags) : -ENODEV;
++}
++
++int do_statfs(char *root, long *bsize_out, long long *blocks_out,
++	      long long *bfree_out, long long *bavail_out,
++	      long long *files_out, long long *ffree_out,
++	      void *fsid_out, int fsid_size, long *namelen_out)
++{
++	struct lkl_hostfs_statfs st;
++	int err;
++
++	if (!HOPS)
++		return -ENODEV;
++	memset(&st, 0, sizeof(st));
++	err = HOPS->statfs(root, &st);
++	if (err)
++		return err;
++	*bsize_out = st.bsize;
++	*blocks_out = st.blocks;
++	*bfree_out = st.bfree;
++	*bavail_out = st.bavail;
++	*files_out = st.files;
++	*ffree_out = st.ffree;
++	memcpy(fsid_out, st.fsid, min_t(int, fsid_size, sizeof(st.fsid)));
++	*namelen_out = st.namelen;
++	return 0;
++}
+diff --git a/arch/lkl/scripts/headers_install.py b/arch/lkl/scripts/headers_install.py
+index 7d3a889bf..aa58f36ec 100755
+--- a/arch/lkl/scripts/headers_install.py
++++ b/arch/lkl/scripts/headers_install.py
+@@ -107,6 +107,7 @@ class Installer:
+     def install_headers(self):
+         self.find_headers("arch/lkl/include/uapi/asm/syscalls.h")
+         self.headers.add("arch/lkl/include/uapi/asm/host_ops.h")
++        self.headers.add("arch/lkl/include/uapi/asm/host_hostfs.h")
+         self.find_headers("include/uapi/linux/android/binder.h")
+         self.find_headers("include/uapi/linux/uhid.h")
+         self.find_headers("include/uapi/linux/mman.h")
+diff --git a/fs/hostfs/Makefile b/fs/hostfs/Makefile
+index 16be592e8..7c03406d5 100644
+--- a/fs/hostfs/Makefile
++++ b/fs/hostfs/Makefile
+@@ -5,9 +5,13 @@
+ 
+ hostfs-objs := hostfs_kern.o
+ 
++ifdef CONFIG_UML
+ hostfs-builtin-$(CONFIG_HOSTFS) += hostfs_user.o hostfs_user_exp.o
+ 
+ obj-y := $(hostfs-builtin-y) $(hostfs-builtin-m)
++endif
+ obj-$(CONFIG_HOSTFS) += hostfs.o
+ 
++ifdef CONFIG_UML
+ include $(srctree)/arch/um/scripts/Makefile.rules
++endif
+diff --git a/fs/hostfs/hostfs.h b/fs/hostfs/hostfs.h
+index 8b39c15c4..c51b94d2b 100644
+--- a/fs/hostfs/hostfs.h
++++ b/fs/hostfs/hostfs.h
+@@ -2,7 +2,9 @@
+ #ifndef __UM_FS_HOSTFS
+ #define __UM_FS_HOSTFS
+ 
++#if defined(CONFIG_UML) || defined(__UM_HOST__)
+ #include <os.h>
++#endif
+ 
+ /*
+  * These are exactly the same definitions as in fs.h, but the names are
+diff --git a/fs/hostfs/hostfs_kern.c b/fs/hostfs/hostfs_kern.c
+index 6d1cf2436..209b6015a 100644
+--- a/fs/hostfs/hostfs_kern.c
++++ b/fs/hostfs/hostfs_kern.c
+@@ -20,8 +20,10 @@
+ #include <linux/fs_parser.h>
+ #include <linux/namei.h>
+ #include "hostfs.h"
++#ifdef CONFIG_UML
+ #include <init.h>
+ #include <kern.h>
++#endif
+ 
+ struct hostfs_fs_info {
+ 	char *host_root_path;
+@@ -52,7 +54,7 @@ static const struct inode_operations hostfs_iops;
+ static const struct inode_operations hostfs_dir_iops;
+ static const struct inode_operations hostfs_link_iops;
+ 
+-#ifndef MODULE
++#if defined(CONFIG_UML) && !defined(MODULE)
+ static int __init hostfs_args(char *options, int *add)
+ {
+ 	char *ptr;
+@@ -603,6 +605,26 @@ static struct inode *hostfs_iget(struct super_block *sb, char *name)
+ 	return inode;
+ }
+ 
++/*
++ * LKL: the host does not know the caller, so give a new file to the caller's
++ * fsuid / fsgid with set_attr() (a host that keeps owners, e.g. in NTFS
++ * extended attributes, records them). Nothing to do for root.
++ */
++static void hostfs_set_owner(const char *name, int fd)
++{
++	struct hostfs_iattr attrs = {};
++	kuid_t uid = current_fsuid();
++	kgid_t gid = current_fsgid();
++
++	if (!IS_ENABLED(CONFIG_LKL) ||
++	    (uid_eq(uid, GLOBAL_ROOT_UID) && gid_eq(gid, GLOBAL_ROOT_GID)))
++		return;
++	attrs.ia_valid = HOSTFS_ATTR_UID | HOSTFS_ATTR_GID;
++	attrs.ia_uid = from_kuid(&init_user_ns, uid);
++	attrs.ia_gid = from_kgid(&init_user_ns, gid);
++	set_attr(name, &attrs, fd);
++}
++
+ static int hostfs_create(struct mnt_idmap *idmap, struct inode *dir,
+ 			 struct dentry *dentry, umode_t mode, bool excl)
+ {
+@@ -619,6 +641,7 @@ static int hostfs_create(struct mnt_idmap *idmap, struct inode *dir,
+ 		__putname(name);
+ 		return fd;
+ 	}
++	hostfs_set_owner(name, fd);
+ 
+ 	inode = hostfs_iget(dir->i_sb, name);
+ 	__putname(name);
+@@ -706,6 +729,8 @@ static int hostfs_mkdir(struct mnt_idmap *idmap, struct inode *ino,
+ 	if ((file = dentry_name(dentry)) == NULL)
+ 		return -ENOMEM;
+ 	err = do_mkdir(file, mode);
++	if (!err)
++		hostfs_set_owner(file, -1);
+ 	__putname(file);
+ 	return err;
+ }
+@@ -738,6 +763,7 @@ static int hostfs_mknod(struct mnt_idmap *idmap, struct inode *dir,
+ 		__putname(name);
+ 		return err;
+ 	}
++	hostfs_set_owner(name, -1);
+ 
+ 	inode = hostfs_iget(dir->i_sb, name);
+ 	__putname(name);
+-- 
+2.53.0
+

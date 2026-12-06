@@ -1,0 +1,188 @@
+From d4ca92b9719f8d7f88296138ac76984677626dab Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 00:15:11 +0900
+Subject: [PATCH 13/27] lkl: drop the caches before the OOM killer gives up,
+ and do not panic
+
+Without an MMU there is no memory compaction, and LKL's memory is a
+small pool that the page cache fills and fragments. A GFP_KERNEL
+allocation of a few contiguous pages can then fail although most of the
+memory is clean page cache, as reclaim frees pages in LRU order and
+rarely makes a free block of the needed order. The OOM killer then finds
+nothing to kill, as the tasks of LKL's host processes have no mm, and
+out_of_memory() panics with "System is deadlocked on memory", taking the
+whole host process (all of its Linux processes) down. This was seen while
+running Go's standard library tests, and happens as soon as a program
+fills a ramfs (e.g. /dev/shm, as stress-ng's dev-shm stressor does;
+without an MMU tmpfs is ramfs and has no size limit).
+
+Register an OOM notifier that drops the clean page cache and the slab
+caches, as "echo 3 > /proc/sys/vm/drop_caches" does, so that the freed
+pages merge into large free blocks and the allocation is retried. A
+worker on a WQ_MEM_RECLAIM workqueue does it, outside of the allocating
+context, which may hold file system locks; the notifier waits for it for
+at most a second, and gives up after 10 drops in 10 seconds.
+
+When that does not help either, let the allocation fail instead of
+panicking: with CONFIG_LKL, out_of_memory() returns false, as it does
+when there is nothing to kill for a memcg, and the report is
+rate-limited.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/mm/Makefile |  3 +-
+ arch/lkl/mm/oom.c    | 97 ++++++++++++++++++++++++++++++++++++++++++++
+ mm/oom_kill.c        | 16 ++++++--
+ 3 files changed, 112 insertions(+), 4 deletions(-)
+ create mode 100644 arch/lkl/mm/oom.c
+
+diff --git a/arch/lkl/mm/Makefile b/arch/lkl/mm/Makefile
+index 1e92fe7c6..7cd898df2 100644
+--- a/arch/lkl/mm/Makefile
++++ b/arch/lkl/mm/Makefile
+@@ -4,4 +4,5 @@ KASAN_SANITIZE_kasan.o := n
+ obj-y = bootmem.o
+ obj-$(CONFIG_KASAN) += kasan.o
+ obj-$(CONFIG_MMU) += mmu_mem.o
+-obj-$(CONFIG_LKL_MMU_KUNIT_TEST) += mmu_test.o
+\ No newline at end of file
++obj-$(CONFIG_LKL_MMU_KUNIT_TEST) += mmu_test.o
++obj-$(CONFIG_SYSCTL) += oom.o
+diff --git a/arch/lkl/mm/oom.c b/arch/lkl/mm/oom.c
+new file mode 100644
+index 000000000..f90b3bd58
+--- /dev/null
++++ b/arch/lkl/mm/oom.c
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Without an MMU there is no memory compaction, and LKL's memory is a small,
++ * fixed pool that the page cache fills and fragments. A GFP_KERNEL allocation
++ * of a few contiguous pages (a kvmalloc() too: without an MMU, vmalloc() is
++ * kmalloc()) can then fail although most of the memory is clean page cache:
++ * reclaim frees pages in LRU order, which rarely makes a free block of the
++ * order that is needed. The OOM killer comes next and, as host tasks have no
++ * mm, finds nothing to kill and panics ("System is deadlocked on memory"),
++ * taking the whole host process down.
++ *
++ * Before that, drop the clean page cache and the slab caches, as
++ * "echo 3 > /proc/sys/vm/drop_caches" does: the freed pages merge into large
++ * free blocks, and the allocation is retried. A worker does it, outside of the
++ * allocating context, which may hold file system locks, and the OOM notifier
++ * waits for it with a timeout.
++ */
++#include <linux/completion.h>
++#include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/mm.h>
++#include <linux/notifier.h>
++#include <linux/oom.h>
++#include <linux/printk.h>
++#include <linux/sysctl.h>
++#include <linux/vmstat.h>
++#include <linux/workqueue.h>
++
++/* give up (and let the OOM killer go on) after this many drops in 10 seconds */
++#define LKL_OOM_MAX_DROPS	10
++
++static struct workqueue_struct *lkl_oom_wq;
++static DECLARE_COMPLETION(lkl_oom_done);
++static unsigned long lkl_oom_freed;
++
++static void lkl_oom_drop_caches(struct work_struct *work)
++{
++	const struct ctl_table table = {
++		.procname	= "drop_caches",
++		.data		= &sysctl_drop_caches,
++		.maxlen		= sizeof(int),
++		.mode		= 0200,
++		.proc_handler	= drop_caches_sysctl_handler,
++		.extra1		= SYSCTL_ONE,
++		.extra2		= SYSCTL_FOUR,
++	};
++	char val[] = "3";
++	size_t len = sizeof(val) - 1;
++	loff_t pos = 0;
++	unsigned long before, after;
++
++	before = global_zone_page_state(NR_FREE_PAGES);
++	drop_caches_sysctl_handler(&table, 1, val, &len, &pos);
++	after = global_zone_page_state(NR_FREE_PAGES);
++	WRITE_ONCE(lkl_oom_freed, after > before ? after - before : 0);
++	complete(&lkl_oom_done);
++}
++
++static DECLARE_WORK(lkl_oom_work, lkl_oom_drop_caches);
++
++static int lkl_oom_notify(struct notifier_block *nb, unsigned long unused,
++			  void *parm)
++{
++	static unsigned long window;
++	static int drops;
++	unsigned long *freed = parm;
++
++	if (time_after(jiffies, window + 10 * HZ)) {
++		window = jiffies;
++		drops = 0;
++	}
++	if (++drops > LKL_OOM_MAX_DROPS)
++		return NOTIFY_OK;
++
++	reinit_completion(&lkl_oom_done);
++	queue_work(lkl_oom_wq, &lkl_oom_work);
++	/* the worker may wait for a lock that the allocating task holds */
++	if (!wait_for_completion_timeout(&lkl_oom_done, HZ))
++		return NOTIFY_OK;
++	pr_warn_ratelimited("lkl: out of contiguous memory: dropped caches, %lu pages freed\n",
++			    READ_ONCE(lkl_oom_freed));
++	*freed += READ_ONCE(lkl_oom_freed);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block lkl_oom_nb = {
++	.notifier_call = lkl_oom_notify,
++};
++
++static int __init lkl_oom_init(void)
++{
++	lkl_oom_wq = alloc_workqueue("lkl_oom", WQ_MEM_RECLAIM, 1);
++	if (!lkl_oom_wq)
++		return -ENOMEM;
++	return register_oom_notifier(&lkl_oom_nb);
++}
++late_initcall(lkl_oom_init);
+diff --git a/mm/oom_kill.c b/mm/oom_kill.c
+index 4d7a0004d..2eec442a3 100644
+--- a/mm/oom_kill.c
++++ b/mm/oom_kill.c
+@@ -1159,14 +1159,24 @@ bool out_of_memory(struct oom_control *oc)
+ 	select_bad_process(oc);
+ 	/* Found nothing?!?! */
+ 	if (!oc->chosen) {
+-		dump_header(oc);
+-		pr_warn("Out of memory and no killable processes...\n");
++		static DEFINE_RATELIMIT_STATE(nokill_rs, DEFAULT_RATELIMIT_INTERVAL,
++					      DEFAULT_RATELIMIT_BURST);
++
++		if (!IS_ENABLED(CONFIG_LKL) || __ratelimit(&nokill_rs)) {
++			dump_header(oc);
++			pr_warn("Out of memory and no killable processes...\n");
++		}
+ 		/*
+ 		 * If we got here due to an actual allocation at the
+ 		 * system level, we cannot survive this and will enter
+ 		 * an endless loop in the allocator. Bail out now.
++		 *
++		 * Not with LKL: the tasks of the host's processes have no mm,
++		 * so there is never anything to kill, and a panic takes the
++		 * whole host process down (e.g. when a program fills a ramfs).
++		 * Let the allocation fail instead.
+ 		 */
+-		if (!is_sysrq_oom(oc) && !is_memcg_oom(oc))
++		if (!IS_ENABLED(CONFIG_LKL) && !is_sysrq_oom(oc) && !is_memcg_oom(oc))
+ 			panic("System is deadlocked on memory\n");
+ 	}
+ 	if (oc->chosen && oc->chosen != (void *)-1UL)
+-- 
+2.53.0
+

@@ -1,0 +1,30 @@
+# vim (Ubuntu の vim 9.1、動的リンク) で書いて保存する。括弧の上でカーソルが止まると matchparen が
+# POSIX タイマー (timer_create) で検索の時間切れを仕掛けるので、そのエラー (E1286) が出ないことも見る。
+# 引数なしの vi (busybox) で ydkd が落ちていた (open(NULL) が LKL の NULL 参照になった。パッチ 0015) のも確かめる
+# 実行: build\host\ptytest.exe tests\tty\vim.txt build\host\ydkd.exe build\rootfs.img /usr/bin/bash
+expect # @20000
+send PS1='Q''> '\r
+expect Q>
+send rm -f /tmp/v.c /tmp/.v.c.sw? /tmp/msgs; vim /tmp/v.c\r
+sleep 3000
+send iint main(void) { return 0; }\e
+sleep 1000
+send :redir! > /tmp/msgs | silent messages | redir END\r
+sleep 500
+send :wq\r
+sleep 1500
+expect Q>
+send cat /tmp/v.c\r
+expect int main(void) { return 0; }
+send echo "timeout errors: $(grep -c E1286 /tmp/msgs)"\r
+expect timeout errors: 0
+send /bin/vi\r
+sleep 2000
+send :q!\r
+# vi が終わりきる前に打つと、vi が終わるときに入力を捨てる (busybox-vi.txt と同じ)
+sleep 1500
+expect Q>
+send echo alive\r
+expect alive
+send exit\r
+exit 0

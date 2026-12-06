@@ -1,0 +1,43 @@
+#!/bin/sh
+# システムディストリの起動の台本 (tools/image/mksystem.sh が /usr/local/sbin に置く)。ydkd が起動のときに root で、
+# /mnt/ydkg/distro に chroot して動かす (src/ydkd/system.c)。出力は ydkd のログに出る。
+#   YDKG_AUDIO_SOCK  音を Windows に渡す unix ソケット (このディストリから見たパス)。ydkd (src/ydkd/audio.c) が LKL の
+#                    中でつないで WASAPI で鳴らす
+#
+# - /mnt/ydkg/PulseServer: ユーザーのディストリのアプリがつなぐ pulseaudio (PULSE_SERVER)。出力は null-sink の ydk で、
+#   そのモニターを module-simple-protocol-unix が s16le、48kHz、2ch で流す。Windows のポートは使わない (前は TCP の
+#   127.0.0.1 で、同じマシンのほかの Windows のユーザーもつないで音を録れた)
+# - pulseaudio は ydkg (uid 1000) で動かす。落ちたら起動し直す
+set -u
+R=/mnt/ydkg/runtime-dir
+H=/run/ydkg
+mkdir -p "$H"
+chown ydkg:ydkg "$H"
+# 音のソケットを置くので、ydkg のほかは入れない (ydkd は root でつなぐ)
+chmod 700 "$H"
+
+pulse() {
+	set -- -L "module-native-protocol-unix socket=/mnt/ydkg/PulseServer auth-anonymous=1" \
+		-L "module-null-sink sink_name=ydk rate=48000 channels=2 sink_properties=device.description=yadokari"
+	if [ -n "${YDKG_AUDIO_SOCK:-}" ]; then
+		rm -f "$YDKG_AUDIO_SOCK"
+		set -- "$@" -L "module-simple-protocol-unix record=true playback=false source=ydk.monitor format=s16le rate=48000 channels=2 socket=$YDKG_AUDIO_SOCK"
+	fi
+	# D-Bus は無い: リアルタイムの優先度 (rtkit が D-Bus を使う) は求めない。cookie と D-Bus の警告は出さない
+	exec setpriv --reuid=ydkg --regid=ydkg --init-groups env -i HOME="$H" XDG_RUNTIME_DIR="$R" PATH=/usr/bin:/bin \
+		pulseaudio -n --daemonize=no --exit-idle-time=-1 --disallow-exit=yes --use-pid-file=no \
+		--realtime=no --high-priority=no --log-target=stderr --log-level=error "$@"
+}
+
+(
+	delay=1
+	while :; do
+		start=$(date +%s)
+		(pulse)
+		echo "ydkg-init: pulseaudio が終わりました (終了コード $?)" >&2
+		# すぐ落ちるときは間を広げる (最大 60 秒)
+		if [ $(($(date +%s) - start)) -gt 60 ]; then delay=1; else delay=$((delay * 2 > 60 ? 60 : delay * 2)); fi
+		sleep "$delay"
+	done
+) &
+wait

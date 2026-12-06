@@ -1,0 +1,41 @@
+#!/bin/bash
+# clang -fno-integrated-as から呼ばれる x86_64-w64-mingw32-as の前段。
+#
+# clang は COFF 出力の全ファイルに ".globl @feat.00" を出す。GNU as は弱いシンボルの
+# 既定値に ".weak.<名前>.<ファイル内で最初の大域シンボル>" という名前を付けるため、
+# 全ファイルで ".weak.<名前>.@feat.00" になり、同じ弱いシンボルを複数ファイルが持つと
+# 名前が衝突して ld -r で弱さが失われる。@feat.00 は x64 では MS link 用の印でしかないので、
+# 大域宣言だけ消して gcc と同じ挙動にする。
+# 本物の as (tools/build/lkl-build.sh が PATH にこの前段を足す前に調べて渡す)
+REAL=${MINGW_AS_REAL:-/usr/bin/x86_64-w64-mingw32-as}
+args=()
+tmps=()
+for a in "$@"; do
+	case "$a" in
+	*.s|*.S)
+		if [ -f "$a" ]; then
+			t=$(mktemp --suffix=.s)
+			# .pushsection / .popsection は ELF だけの疑似命令 (CONFIG_IKCONFIG の kernel/configs.c が
+			# 読み取り専用のデータを置くのに使う)。COFF の .section (読み取り専用のデータ) と .text にする
+			# .seh_startepilogue / .seh_endepilogue (clang 20 以降): 巻き戻し情報 v2 の印。GNU as (2.47) は
+			# 知らない。.pdata / .xdata は tools/build/pe-weak-fixup.py が捨てるので、消しても困らない
+			# ___ksymtab+名前 (CONFIG_MODULES のときの EXPORT_SYMBOL。include/linux/export.h): clang は節の名前を
+			# 引用符なしで出すが、GNU as の COFF は引用符が無いと + を読めない
+			sed -E -e '/^[[:space:]]*\.globl[[:space:]]*@feat\.00/d' \
+				-e 's/^([[:space:]]*\.section[[:space:]]+)([^",[:space:]]*\+[^",[:space:]]*)/\1"\2"/' \
+				-e '/^[[:space:]]*\.seh_(start|end)epilogue([[:space:]]|$)/d' \
+				-e 's/^([[:space:]]*)\.pushsection[[:space:]]+([^,[:space:]]+).*$/\1.section \2,"dr"/' \
+				-e 's/^([[:space:]]*)\.popsection[[:space:]]*$/\1.text/' "$a" > "$t"
+			tmps+=("$t")
+			args+=("$t")
+		else
+			args+=("$a")
+		fi
+		;;
+	*) args+=("$a") ;;
+	esac
+done
+"$REAL" "${args[@]}"
+rc=$?
+[ ${#tmps[@]} -gt 0 ] && rm -f "${tmps[@]}"
+exit $rc

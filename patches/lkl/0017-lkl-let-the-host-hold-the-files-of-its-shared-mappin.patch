@@ -1,0 +1,409 @@
+From 65b29f876a650abcf26fa46c7adeb97e83cb8660 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 15:44:17 +0900
+Subject: [PATCH 17/27] lkl: let the host hold the files of its shared mappings
+
+A host that maps the application's files itself (the pages of a shared
+mapping are a copy of its own) has to write that copy back to the file
+when the last mapping goes. On Linux the mapping keeps its file open, so
+whoever maps or reads the file later sees what was written. The host has
+no such reference: it had to find the file again in the fd tables of the
+tasks, missed files whose fd was in flight in an SCM_RIGHTS message, and
+could not write back to a memfd sealed with F_SEAL_FUTURE_WRITE after the
+application wrote through a mapping it made before the seal (Firefox's IPC
+shared memory), so the contents were lost.
+
+Add host_file(op, arg, buf, len, pos). HOST_FILE_HOLD opens the regular
+file of the calling task's fd again with the same access mode (a
+description of the host's own: writes must not follow O_APPEND, O_DIRECT
+or O_SYNC of the application's) and returns a reference that any task can
+use until HOST_FILE_RELEASE. HOST_FILE_PREAD and HOST_FILE_PWRITE read and
+write at a position; the write needs the file to be open for writing and
+passes F_SEAL_FUTURE_WRITE of a memfd (ramfs_host_write_iter(), which
+still refuses F_SEAL_WRITE). HOST_FILE_SIZE returns the size.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/asm/unistd.h      |   1 +
+ arch/lkl/include/uapi/asm/unistd.h |   1 +
+ arch/lkl/kernel/Makefile           |   2 +-
+ arch/lkl/kernel/hostfile.c         | 144 +++++++++++++++++++++++++++++
+ arch/lkl/kernel/syscalls.c         |   3 +
+ fs/ramfs/file-mmu.c                |  23 ++++-
+ include/linux/ramfs.h              |   6 ++
+ tools/lkl/tests/boot.c             |  88 ++++++++++++++++++
+ 8 files changed, 265 insertions(+), 3 deletions(-)
+ create mode 100644 arch/lkl/kernel/hostfile.c
+
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index a0c796e7a..d004e087d 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -8,6 +8,7 @@ __SYSCALL(__NR_host_task_ptrace, sys_host_task_ptrace)
+ __SYSCALL(__NR_host_task_pid, sys_host_task_pid)
+ __SYSCALL(__NR_host_task_cputime, sys_host_task_cputime)
+ __SYSCALL(__NR_host_shm, sys_host_shm)
++__SYSCALL(__NR_host_file, sys_host_file)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index 86c911b59..076c97f11 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -22,3 +22,4 @@
+ #define __NR_host_task_pid		(__NR_arch_specific_syscall + 5)
+ #define __NR_host_task_cputime		(__NR_arch_specific_syscall + 7)
+ #define __NR_host_shm			(__NR_arch_specific_syscall + 8)
++#define __NR_host_file			(__NR_arch_specific_syscall + 9)
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 10e326ee8..e1ee3cf18 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -5,7 +5,7 @@ KASAN_SANITIZE_init.o := n
+ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o ptrace.o \
+-	syscalls_32.o cpu.o init.o stacktrace.o
++	syscalls_32.o cpu.o init.o stacktrace.o hostfile.o
+ obj-$(CONFIG_PROC_FS) += proc.o
+ obj-$(CONFIG_NET) += hostsock.o
+ obj-$(CONFIG_HOSTFS) += hostfs_ops.o
+diff --git a/arch/lkl/kernel/hostfile.c b/arch/lkl/kernel/hostfile.c
+new file mode 100644
+index 000000000..e286daa07
+--- /dev/null
++++ b/arch/lkl/kernel/hostfile.c
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * host_file(): for a host that maps the application's files itself and
++ * shares the pages of a shared mapping with a copy of its own. On Linux a
++ * shared mapping keeps its file open and what is written through it lands in
++ * the page cache, where whoever maps or reads the file later sees it. The
++ * host does the same with a reference it holds while its copy lives, and
++ * writes the copy back through it.
++ */
++#include <linux/fs.h>
++#include <linux/file.h>
++#include <linux/idr.h>
++#include <linux/mutex.h>
++#include <linux/ramfs.h>
++#include <linux/shmem_fs.h>
++#include <linux/syscalls.h>
++#include <linux/uio.h>
++
++#define HOST_FILE_HOLD		0
++#define HOST_FILE_RELEASE	1
++#define HOST_FILE_PREAD		2
++#define HOST_FILE_PWRITE	3
++#define HOST_FILE_SIZE		4
++
++static DEFINE_IDR(host_files);
++static DEFINE_MUTEX(host_files_lock);
++
++static long host_file_hold(unsigned int fd)
++{
++	struct file *app = fget(fd), *file;
++	long nr;
++
++	if (!app)
++		return -EBADF;
++	if (!S_ISREG(file_inode(app)->i_mode)) {
++		fput(app);
++		return -EINVAL;
++	}
++	/*
++	 * A description of our own, with the same access: writes through the
++	 * application's would follow its flags (O_APPEND, O_DIRECT, O_SYNC).
++	 */
++	file = dentry_open(&app->f_path,
++			   (app->f_flags & O_ACCMODE) | O_LARGEFILE, app->f_cred);
++	fput(app);
++	if (IS_ERR(file))
++		return PTR_ERR(file);
++	mutex_lock(&host_files_lock);
++	nr = idr_alloc(&host_files, file, 1, 0, GFP_KERNEL);
++	mutex_unlock(&host_files_lock);
++	if (nr < 0)
++		fput(file);
++	return nr;
++}
++
++static long host_file_release(unsigned long nr)
++{
++	struct file *file;
++
++	mutex_lock(&host_files_lock);
++	file = idr_remove(&host_files, nr);
++	mutex_unlock(&host_files_lock);
++	if (!file)
++		return -EINVAL;
++	fput(file);
++	return 0;
++}
++
++static long host_file_write(struct file *file, const char __user *buf,
++			    size_t len, loff_t pos)
++{
++	if (!(file->f_mode & FMODE_WRITE))
++		return -EBADF;
++#ifndef CONFIG_SHMEM
++	if (shmem_tiny_seals(file_inode(file))) {
++		struct kiocb kiocb;
++		struct iov_iter iter;
++		long ret;
++
++		ret = import_ubuf(ITER_SOURCE, (void __user *)buf, len, &iter);
++		if (ret)
++			return ret;
++		init_sync_kiocb(&kiocb, file);
++		kiocb.ki_pos = pos;
++		file_start_write(file);
++		ret = ramfs_host_write_iter(&kiocb, &iter);
++		file_end_write(file);
++		return ret;
++	}
++#endif
++	return vfs_write(file, buf, len, &pos);
++}
++
++/**
++ * host_file - keep a file open for the host and write back through it
++ * @op: HOST_FILE_HOLD (0), HOST_FILE_RELEASE (1), HOST_FILE_PREAD (2),
++ *      HOST_FILE_PWRITE (3) or HOST_FILE_SIZE (4)
++ * @arg: the calling task's fd (HOST_FILE_HOLD) or a reference
++ * @buf: the buffer of HOST_FILE_PREAD and HOST_FILE_PWRITE
++ * @len: its length
++ * @pos: the file position to read or write at
++ *
++ * HOST_FILE_HOLD opens the regular file of @arg again with the same access
++ * mode and returns a reference (> 0) that any task can use until it gives it
++ * back with HOST_FILE_RELEASE. HOST_FILE_PREAD and HOST_FILE_PWRITE read and
++ * write at @pos like pread() and pwrite(), except that the write passes
++ * F_SEAL_FUTURE_WRITE (what was written through mappings made before the
++ * seal); F_SEAL_WRITE and the other seals still apply. HOST_FILE_SIZE
++ * returns the size of the file.
++ */
++SYSCALL_DEFINE5(host_file, int, op, unsigned long, arg, void __user *, buf,
++		size_t, len, loff_t, pos)
++{
++	struct file *file;
++	long ret;
++
++	switch (op) {
++	case HOST_FILE_HOLD:
++		return host_file_hold(arg);
++	case HOST_FILE_RELEASE:
++		return host_file_release(arg);
++	case HOST_FILE_PREAD:
++	case HOST_FILE_PWRITE:
++	case HOST_FILE_SIZE:
++		break;
++	default:
++		return -EINVAL;
++	}
++	mutex_lock(&host_files_lock);
++	file = idr_find(&host_files, arg);
++	if (file)
++		get_file(file);
++	mutex_unlock(&host_files_lock);
++	if (!file)
++		return -EINVAL;
++	if (op == HOST_FILE_PREAD)
++		ret = vfs_read(file, buf, len, &pos);
++	else if (op == HOST_FILE_PWRITE)
++		ret = host_file_write(file, buf, len, pos);
++	else
++		ret = i_size_read(file_inode(file));
++	fput(file);
++	return ret;
++}
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 03b15d7f8..ab36cb514 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -42,6 +42,9 @@ asmlinkage long sys_host_shm(int op, unsigned long arg, u64 __user *out);
+ #else
+ #define sys_host_shm sys_ni_syscall
+ #endif
++/* arch/lkl/kernel/hostfile.c */
++asmlinkage long sys_host_file(int op, unsigned long arg, void __user *buf,
++			      size_t len, loff_t pos);
+ 
+ typedef long (*syscall_handler_t)(long arg1, ...);
+ 
+diff --git a/fs/ramfs/file-mmu.c b/fs/ramfs/file-mmu.c
+index 580bc0d3e..ea391012e 100644
+--- a/fs/ramfs/file-mmu.c
++++ b/fs/ramfs/file-mmu.c
+@@ -54,7 +54,9 @@ static unsigned long ramfs_mmu_get_unmapped_area(struct file *file,
+  * F_SEAL_GROW, no size changes against F_SEAL_SHRINK and F_SEAL_GROW. Seals
+  * are added under the inode lock, which the checks hold too.
+  */
+-static ssize_t ramfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
++static ssize_t ramfs_sealed_write_iter(struct kiocb *iocb,
++				       struct iov_iter *from,
++				       unsigned int deny)
+ {
+ 	struct inode *inode = file_inode(iocb->ki_filp);
+ 	unsigned int *seals = shmem_tiny_seals(inode);
+@@ -65,7 +67,7 @@ static ssize_t ramfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 
+ 	inode_lock(inode);
+ 	ret = generic_write_checks(iocb, from);
+-	if (ret > 0 && (*seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
++	if (ret > 0 && (*seals & deny))
+ 		ret = -EPERM;
+ 	if (ret > 0 && (*seals & F_SEAL_GROW) &&
+ 	    iocb->ki_pos + ret > i_size_read(inode)) {
+@@ -91,6 +93,23 @@ static ssize_t ramfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 	return ret;
+ }
+ 
++static ssize_t ramfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
++{
++	return ramfs_sealed_write_iter(iocb, from,
++				       F_SEAL_WRITE | F_SEAL_FUTURE_WRITE);
++}
++
++/*
++ * For a host that maps files itself (LKL's host_file()). F_SEAL_FUTURE_WRITE
++ * only stops new writes: on Linux, what is written through shared mappings
++ * made before the seal still reaches the page cache. The host writes that
++ * back with this, which refuses F_SEAL_WRITE only.
++ */
++ssize_t ramfs_host_write_iter(struct kiocb *iocb, struct iov_iter *from)
++{
++	return ramfs_sealed_write_iter(iocb, from, F_SEAL_WRITE);
++}
++
+ static int ramfs_file_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 			      struct iattr *attr)
+ {
+diff --git a/include/linux/ramfs.h b/include/linux/ramfs.h
+index 353ad7869..54aa44e2f 100644
+--- a/include/linux/ramfs.h
++++ b/include/linux/ramfs.h
+@@ -19,6 +19,12 @@ ramfs_nommu_expand_for_mapping(struct inode *inode, size_t newsize)
+ extern int ramfs_nommu_expand_for_mapping(struct inode *inode, size_t newsize);
+ #endif
+ 
++#ifndef CONFIG_SHMEM
++struct kiocb;
++struct iov_iter;
++ssize_t ramfs_host_write_iter(struct kiocb *iocb, struct iov_iter *from);
++#endif
++
+ extern const struct fs_parameter_spec ramfs_fs_parameters[];
+ extern const struct file_operations ramfs_file_operations;
+ extern const struct vm_operations_struct generic_file_vm_ops;
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index a4aaa8c14..79b06e34b 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -1120,6 +1120,93 @@ static int lkl_test_host_shm(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++#define HOST_FILE_HOLD		0
++#define HOST_FILE_RELEASE	1
++#define HOST_FILE_PREAD		2
++#define HOST_FILE_PWRITE	3
++#define HOST_FILE_SIZE		4
++
++static long sc5(long nr, long a, long b, long c, long d, long e)
++{
++	long params[6] = { a, b, c, d, e, 0 };
++
++	return lkl_syscall(nr, params);
++}
++
++#define lkl_sys_host_file(op, arg, buf, len, pos) \
++	sc5(__lkl__NR_host_file, op, arg, (long)(buf), len, pos)
++
++/*
++ * host_file(): a held file outlives the fd, writes pass F_SEAL_FUTURE_WRITE
++ * but not F_SEAL_WRITE, go through a description of the host's own (not
++ * O_APPEND), and need the fd to have been opened for writing.
++ */
++static int lkl_test_host_file(void)
++{
++	char buf[16];
++	long fd, ref;
++
++	/* memfd_create(MFD_ALLOW_SEALING) */
++	fd = sc5(__lkl__NR_memfd_create, (long)"host_file", 2, 0, 0, 0);
++	SHM_CHECK(fd >= 0, 1);
++	SHM_CHECK(lkl_sys_ftruncate(fd, 8), 0);
++	ref = lkl_sys_host_file(HOST_FILE_HOLD, fd, NULL, 0, 0);
++	SHM_CHECK(ref > 0, 1);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_SIZE, ref, NULL, 0, 0), 8);
++	/* F_ADD_SEALS, F_SEAL_FUTURE_WRITE */
++	SHM_CHECK(sc5(__lkl__NR_fcntl, fd, 1033, 0x10, 0, 0), 0);
++	SHM_CHECK(sc5(__lkl__NR_pwrite64, fd, (long)"x", 1, 0, 0), -LKL_EPERM);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_PWRITE, ref, "abc", 3, 2), 3);
++	SHM_CHECK(lkl_sys_close(fd), 0);
++	memset(buf, 1, sizeof(buf));
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_PREAD, ref, buf, 8, 0), 8);
++	SHM_CHECK(buf[0] == 0 && !memcmp(buf + 2, "abc", 3) && buf[5] == 0, 1);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_RELEASE, ref, NULL, 0, 0), 0);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_RELEASE, ref, NULL, 0, 0),
++		  -LKL_EINVAL);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_PREAD, ref, buf, 8, 0),
++		  -LKL_EINVAL);
++
++	/* F_SEAL_WRITE */
++	fd = sc5(__lkl__NR_memfd_create, (long)"host_file", 2, 0, 0, 0);
++	SHM_CHECK(lkl_sys_ftruncate(fd, 8), 0);
++	ref = lkl_sys_host_file(HOST_FILE_HOLD, fd, NULL, 0, 0);
++	SHM_CHECK(ref > 0, 1);
++	SHM_CHECK(sc5(__lkl__NR_fcntl, fd, 1033, 0x8, 0, 0), 0);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_PWRITE, ref, "abc", 3, 0),
++		  -LKL_EPERM);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_RELEASE, ref, NULL, 0, 0), 0);
++	SHM_CHECK(lkl_sys_close(fd), 0);
++
++	/* O_APPEND does not move the write */
++	fd = lkl_sys_open("/host_file", LKL_O_RDWR | LKL_O_CREAT | LKL_O_APPEND,
++			  0600);
++	SHM_CHECK(fd >= 0, 1);
++	SHM_CHECK(lkl_sys_write(fd, "0123456789", 10), 10);
++	ref = lkl_sys_host_file(HOST_FILE_HOLD, fd, NULL, 0, 0);
++	SHM_CHECK(ref > 0, 1);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_PWRITE, ref, "ab", 2, 0), 2);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_SIZE, ref, NULL, 0, 0), 10);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_PREAD, ref, buf, 3, 0), 3);
++	SHM_CHECK(!memcmp(buf, "ab2", 3), 1);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_RELEASE, ref, NULL, 0, 0), 0);
++	SHM_CHECK(lkl_sys_close(fd), 0);
++
++	/* read-only fd: no writes */
++	fd = lkl_sys_open("/host_file", LKL_O_RDONLY, 0);
++	ref = lkl_sys_host_file(HOST_FILE_HOLD, fd, NULL, 0, 0);
++	SHM_CHECK(ref > 0, 1);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_PWRITE, ref, "ab", 2, 0),
++		  -LKL_EBADF);
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_RELEASE, ref, NULL, 0, 0), 0);
++	SHM_CHECK(lkl_sys_close(fd), 0);
++
++	SHM_CHECK(lkl_sys_host_file(HOST_FILE_HOLD, -1, NULL, 0, 0),
++		  -LKL_EBADF);
++	SHM_CHECK(lkl_sys_host_file(5, 0, NULL, 0, 0), -LKL_EINVAL);
++	return TEST_SUCCESS;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -1389,6 +1476,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(host_task_siginfo),
+ 	LKL_TEST(host_task_get_signal),
+ 	LKL_TEST(host_shm),
++	LKL_TEST(host_file),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

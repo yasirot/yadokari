@@ -1,0 +1,150 @@
+From 83c2f3310e23dd4754eb9e53b6a7810860b55b27 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 03:56:56 +0900
+Subject: [PATCH] lkl: add a DRM render node whose ioctls the application
+ emulates
+
+There is no MMU and no GPU in LKL, so the DRM core cannot run. A host
+application that has its own access to the GPU (yadokari, through the
+host's graphics API) can still offer a render node to Mesa's GBM and EGL,
+if the device looks like a DRM device to libdrm.
+
+CONFIG_LKL_DRM_NODE registers the character device 226:128 and, under a
+"vgem" platform device, the class "drm" device renderD128, so that
+/sys/dev/char/226:128/device/{drm,subsystem,uevent} and the uevent
+DEVNAME dri/renderD128 are what libdrm expects. Opening the device works;
+the kernel implements no ioctl (ENOTTY), the application answers them
+before they reach the kernel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Kconfig           | 10 +++++
+ arch/lkl/kernel/Makefile   |  1 +
+ arch/lkl/kernel/drm_node.c | 84 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 95 insertions(+)
+ create mode 100644 arch/lkl/kernel/drm_node.c
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 56440c297..754881570 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -176,6 +176,16 @@ config HOSTFS
+ 	  The host provides the operations in lkl_host_ops.hostfs_ops; without
+ 	  them, mounting fails with ENODEV.
+ 
++config LKL_DRM_NODE
++	bool "DRM render node implemented by the application"
++	depends on !DRM
++	help
++	  Register the character device 226:128 as /dev/dri/renderD128 of a
++	  "vgem" platform device, with the sysfs entries that libdrm reads
++	  (class drm, device/drm, subsystem, uevent). The kernel implements
++	  no DRM ioctl: the application that runs the host tasks emulates the
++	  device (buffers, PRIME), for example on top of the host's GPU API.
++
+ config STACKTRACE_SUPPORT
+ 	def_bool y
+ 
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 4907d0328..f4eb3a885 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -10,4 +10,5 @@ obj-$(CONFIG_PROC_FS) += proc.o
+ obj-$(CONFIG_NET) += hostsock.o
+ obj-$(CONFIG_HOSTFS) += hostfs_ops.o
+ obj-$(CONFIG_MODULES) += module.o
++obj-$(CONFIG_LKL_DRM_NODE) += drm_node.o
+ CFLAGS_hostfs_ops.o += -I$(srctree)/fs/hostfs
+diff --git a/arch/lkl/kernel/drm_node.c b/arch/lkl/kernel/drm_node.c
+new file mode 100644
+index 000000000..738c68117
+--- /dev/null
++++ b/arch/lkl/kernel/drm_node.c
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * A DRM render node whose ioctls the application emulates (CONFIG_LKL_DRM_NODE).
++ *
++ * The kernel only provides the device identity that libdrm and Mesa look up:
++ * the character device 226:128, the class "drm" device renderD128 under the
++ * platform device "vgem" (/sys/dev/char/226:128/device/{drm,subsystem,uevent})
++ * and the uevent DEVNAME dri/renderD128. Opening works; ioctls fail with
++ * ENOTTY unless the application handles them before they reach the kernel.
++ */
++#include <linux/device.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/kdev_t.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++
++#define LKL_DRM_MAJOR		226
++#define LKL_DRM_RENDER_MINOR	128
++
++static int lkl_drm_open(struct inode *inode, struct file *file)
++{
++	return 0;
++}
++
++static long lkl_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	return -ENOTTY;
++}
++
++static const struct file_operations lkl_drm_fops = {
++	.owner = THIS_MODULE,
++	.open = lkl_drm_open,
++	.unlocked_ioctl = lkl_drm_ioctl,
++	.llseek = noop_llseek,
++};
++
++static char *lkl_drm_devnode(const struct device *dev, umode_t *mode)
++{
++	if (mode)
++		*mode = 0666;
++	return kasprintf(GFP_KERNEL, "dri/%s", dev_name(dev));
++}
++
++static const struct class lkl_drm_class = {
++	.name = "drm",
++	.devnode = lkl_drm_devnode,
++};
++
++static int __init lkl_drm_node_init(void)
++{
++	struct platform_device *pdev;
++	struct device *dev;
++	int ret;
++
++	ret = register_chrdev(LKL_DRM_MAJOR, "drm", &lkl_drm_fops);
++	if (ret < 0)
++		return ret;
++	ret = class_register(&lkl_drm_class);
++	if (ret)
++		goto err_chrdev;
++	pdev = platform_device_register_simple("vgem", -1, NULL, 0);
++	if (IS_ERR(pdev)) {
++		ret = PTR_ERR(pdev);
++		goto err_class;
++	}
++	dev = device_create(&lkl_drm_class, &pdev->dev,
++			    MKDEV(LKL_DRM_MAJOR, LKL_DRM_RENDER_MINOR), NULL,
++			    "renderD%d", LKL_DRM_RENDER_MINOR);
++	if (IS_ERR(dev)) {
++		ret = PTR_ERR(dev);
++		platform_device_unregister(pdev);
++		goto err_class;
++	}
++	return 0;
++
++err_class:
++	class_unregister(&lkl_drm_class);
++err_chrdev:
++	unregister_chrdev(LKL_DRM_MAJOR, "drm");
++	return ret;
++}
++device_initcall(lkl_drm_node_init);
+-- 
+2.53.0
+

@@ -1,0 +1,152 @@
+From 3af3efe0ebfdd274943d9d37f0535c3a64f5d76b Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Sat, 14 Nov 2026 12:45:15 +0000
+Subject: [PATCH] rdprail: send only the pixels that changed since the last
+ frame
+
+GTK applications report almost the whole window as damaged on every frame, even when one line of a terminal changes. With a maximized window on a 4K monitor, each frame was 8 million pixels to copy, compress and decode, about 100 ms per frame on yadokari. Keep the contents sent last for each window, compare the damaged box with them, and send only the box of pixels that changed (nothing when nothing changed). A new surface still gets the whole content.
+---
+ include/libweston/backend-rdp.h |  5 ++
+ libweston/backend-rdp/rdprail.c | 82 +++++++++++++++++++++++++++++++++
+ 2 files changed, 87 insertions(+)
+
+diff --git a/include/libweston/backend-rdp.h b/include/libweston/backend-rdp.h
+index 2140ac0..2882779 100644
+--- a/include/libweston/backend-rdp.h
++++ b/include/libweston/backend-rdp.h
+@@ -263,6 +263,11 @@ struct weston_surface_rail_state {
+ 
+ 	/* rdpgfx surface */
+ 	uint32_t surface_id;
++
++	/* contents sent last (content buffer size), to send only what changed */
++	uint32_t *last_frame;
++	int last_frame_width;
++	int last_frame_height;
+ };
+ 
+ #define WESTON_RDP_BACKEND_CONFIG_VERSION 3
+diff --git a/libweston/backend-rdp/rdprail.c b/libweston/backend-rdp/rdprail.c
+index fc4eaf9..1aa073e 100644
+--- a/libweston/backend-rdp/rdprail.c
++++ b/libweston/backend-rdp/rdprail.c
+@@ -165,6 +165,70 @@ rdp_rail_alpha_rle(BYTE *dst, int cap, const BYTE *data, int stride, int width,
+ 	return n;
+ }
+ 
++/* GTK and others report almost the whole window as damaged on every frame. Compare the
++   new contents of the damaged box (data, packed rows of width pixels) with what was sent
++   last, remember them, and shrink the box to the pixels that changed; data is compacted
++   to the smaller box. Returns false when nothing changed. */
++static bool
++rdp_rail_shrink_damage(struct weston_surface_rail_state *rail_state,
++		       int content_width, int content_height, BYTE *data,
++		       pixman_box32_t *box, int *width, int *height)
++{
++	int w = *width, h = *height;
++	int x1 = w, y1 = h, x2 = 0, y2 = 0;
++	size_t row = (size_t)w * 4;
++
++	if (box->x1 < 0 || box->y1 < 0 ||
++	    box->x1 + w > content_width || box->y1 + h > content_height) {
++		free(rail_state->last_frame);
++		rail_state->last_frame = NULL;
++		return true;
++	}
++	if (!rail_state->last_frame ||
++	    rail_state->last_frame_width != content_width ||
++	    rail_state->last_frame_height != content_height) {
++		free(rail_state->last_frame);
++		rail_state->last_frame = calloc((size_t)content_width * content_height, 4);
++		rail_state->last_frame_width = content_width;
++		rail_state->last_frame_height = content_height;
++		if (rail_state->last_frame)
++			for (int y = 0; y < h; y++)
++				memcpy(&rail_state->last_frame[(size_t)(box->y1 + y) * content_width + box->x1],
++				       data + y * row, row);
++		return true;
++	}
++	for (int y = 0; y < h; y++) {
++		uint32_t *old = &rail_state->last_frame[(size_t)(box->y1 + y) * content_width + box->x1];
++		const uint32_t *new = (const uint32_t *)(data + y * row);
++		int l = 0, r = w - 1;
++
++		if (!memcmp(old, new, row))
++			continue;
++		while (old[l] == new[l])
++			l++;
++		while (old[r] == new[r])
++			r--;
++		x1 = min(x1, l);
++		x2 = max(x2, r + 1);
++		if (y1 == h)
++			y1 = y;
++		y2 = y + 1;
++		memcpy(old, new, row);
++	}
++	if (y2 == 0)
++		return false;
++	for (int y = y1; y < y2; y++)
++		memmove(data + (size_t)(y - y1) * (x2 - x1) * 4,
++			data + y * row + (size_t)x1 * 4, (size_t)(x2 - x1) * 4);
++	box->x1 += x1;
++	box->y1 += y1;
++	box->x2 = box->x1 + (x2 - x1);
++	box->y2 = box->y1 + (y2 - y1);
++	*width = x2 - x1;
++	*height = y2 - y1;
++	return true;
++}
++
+ static void rdp_rail_destroy_window(struct wl_listener *listener, void *data);
+ static void rdp_rail_schedule_update_window(struct wl_listener *listener, void *data);
+ static void rdp_rail_dump_window_label(struct weston_surface *surface, char *label, uint32_t label_size);
+@@ -2030,6 +2094,7 @@ rdp_rail_destroy_window(struct wl_listener *listener, void *data)
+ 	}
+ 
+ Exit:
++	free(rail_state->last_frame);
+ 	free(rail_state);
+ 	surface->backend_state = NULL;
+ 
+@@ -2771,6 +2836,9 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 					}
+ 				}
+ 				rail_state->forceRecreateSurface = false;
++				/* a new surface gets the whole content: nothing to compare with */
++				free(rail_state->last_frame);
++				rail_state->last_frame = NULL;
+ 
+ 				/* make entire content buffer damaged */
+ 				damage_box.x1 = 0;
+@@ -2961,6 +3029,18 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 					return -1;
+ 				}
+ 
++				if (!rdp_rail_shrink_damage(rail_state, content_buffer_width,
++							    content_buffer_height, data, &damage_box,
++							    &damage_width, &damage_height)) {
++					free(data);
++					free(alpha);
++					goto rail_frame_unchanged;
++				}
++				damageStride = damage_width * bufferBpp;
++				damageSize = damageStride * damage_height;
++				if (hasAlpha)
++					alphaSize = alphaCodecHeaderSize + damage_width * damage_height;
++
+ 				/* generate alpha only bitmap */
+ 				/* set up alpha codec header */
+ 				alpha[0] = 'L';	/* signature */
+@@ -3064,6 +3144,8 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 				free(planar);
+ 				free(data);
+ 				free(alpha);
++rail_frame_unchanged:
++				;
+ 			}
+ 
+ 			pixman_region32_clear(&rail_state->damage);
+-- 
+2.43.0
+

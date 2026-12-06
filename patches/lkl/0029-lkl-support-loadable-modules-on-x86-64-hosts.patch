@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 22:37:51 +0900
+Subject: [PATCH 29/29] lkl: support loadable modules on x86-64 hosts
+
+Modules for LKL on x86-64 are ELF objects built with the calling
+convention and the data layout of the kernel (the MS x64 convention on
+Windows), so their relocations are those of x86-64 and the module
+loader of the kernel can load them.
+
+Add apply_relocate_add() for R_X86_64_64, 32, 32S, PC32, PLT32 and PC64,
+and accept EM_X86_64 in elf_check_arch(), which only the module loader
+uses since LKL loads no ELF programs.
+
+Without an MMU the generic execmem allocator hands out kernel memory,
+which the host may not map executable and which may be too far from the
+kernel image for the 32-bit PC-relative relocations. Take the memory of
+modules from the host instead, with the new module_alloc and
+module_free host operations, and do not build mm/execmem.c.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Kconfig                     |   1 +
+ arch/lkl/include/asm/elf.h           |   5 ++
+ arch/lkl/include/uapi/asm/host_ops.h |  10 +++
+ arch/lkl/kernel/Makefile             |   1 +
+ arch/lkl/kernel/module.c             | 101 +++++++++++++++++++++++++++
+ arch/lkl/kernel/threads.c            |   2 +
+ mm/Makefile                          |   3 +
+ 7 files changed, 123 insertions(+)
+ create mode 100644 arch/lkl/kernel/module.c
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 41a253048..b7431d5a7 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -17,6 +17,7 @@ config LKL
+ 	select GENERIC_STRNLEN_USER
+ 	select HAVE_ARCH_KASAN
+ 	select TRACING
++	select MODULES_USE_ELF_RELA
+ 
+ config LKL_FUZZING
+ 	bool "LLVM fuzzing instrumentation"
+diff --git a/arch/lkl/include/asm/elf.h b/arch/lkl/include/asm/elf.h
+index 721dfb5e4..43b9ddf1e 100644
+--- a/arch/lkl/include/asm/elf.h
++++ b/arch/lkl/include/asm/elf.h
+@@ -1,7 +1,12 @@
+ #ifndef _ASM_LKL_ELF_H
+ #define _ASM_LKL_ELF_H
+ 
++#if defined(CONFIG_MODULES) && defined(__x86_64__)
++/* loadable modules (arch/lkl/kernel/module.c); LKL loads no ELF programs */
++#define elf_check_arch(x) ((x)->e_machine == EM_X86_64)
++#else
+ #define elf_check_arch(x) 0
++#endif
+ 
+ #ifdef CONFIG_64BIT
+ #define ELF_CLASS ELFCLASS64
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 9abc55ea4..4ccab3b57 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -247,6 +247,13 @@ struct lkl_hostfs_ops;
+  * memory that it cannot reclaim, up to mem=. Returns 0, or a negative error
+  * when the host has no memory to give. Called with the CPU of LKL held: it
+  * must not block on LKL
++ *
++ * @module_alloc - optional, used with CONFIG_MODULES; allocate @size bytes
++ * for the code or the data of a loadable module: readable, writable and
++ * executable, within reach of 32-bit PC-relative relocations from the kernel
++ * image and from every other module_alloc memory. Returns NULL on failure.
++ * Without it, modules cannot be loaded
++ * @module_free - free memory that module_alloc returned
+  */
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+@@ -321,6 +328,9 @@ struct lkl_host_operations {
+ 	void (*signal_wake_up)(int pid);
+ 
+ 	int (*mem_commit)(void *addr, unsigned long size);
++
++	void *(*module_alloc)(unsigned long size);
++	void (*module_free)(void *addr);
+ };
+ 
+ /*
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 83d563841..4907d0328 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -9,4 +9,5 @@ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o ptrace.o exec
+ obj-$(CONFIG_PROC_FS) += proc.o
+ obj-$(CONFIG_NET) += hostsock.o
+ obj-$(CONFIG_HOSTFS) += hostfs_ops.o
++obj-$(CONFIG_MODULES) += module.o
+ CFLAGS_hostfs_ops.o += -I$(srctree)/fs/hostfs
+diff --git a/arch/lkl/kernel/module.c b/arch/lkl/kernel/module.c
+new file mode 100644
+index 000000000..03b31594b
+--- /dev/null
++++ b/arch/lkl/kernel/module.c
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Loadable modules for LKL on x86-64 hosts.
++ *
++ * The modules are ELF objects with the calling convention and the data
++ * layout of the kernel, so the relocations are those of x86-64. The memory
++ * comes from the host: it must be executable, which the memory of the kernel
++ * is not, and close enough to the kernel image for the 32-bit PC-relative
++ * relocations.
++ */
++#include <linux/moduleloader.h>
++#include <linux/execmem.h>
++#include <linux/elf.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <asm/host_ops.h>
++
++#define R_X86_64_NONE	0
++#define R_X86_64_64	1
++#define R_X86_64_PC32	2
++#define R_X86_64_PLT32	4
++#define R_X86_64_32	10
++#define R_X86_64_32S	11
++#define R_X86_64_PC64	24
++
++void *execmem_alloc(enum execmem_type type, size_t size)
++{
++	if (!lkl_ops->module_alloc)
++		return NULL;
++	return lkl_ops->module_alloc(size);
++}
++
++void execmem_free(void *ptr)
++{
++	if (ptr)
++		lkl_ops->module_free(ptr);
++}
++
++void __init execmem_init(void)
++{
++}
++
++int apply_relocate_add(Elf64_Shdr *sechdrs, const char *strtab,
++		       unsigned int symindex, unsigned int relsec,
++		       struct module *me)
++{
++	Elf64_Rela *rel = (void *)sechdrs[relsec].sh_addr;
++	unsigned int i;
++
++	for (i = 0; i < sechdrs[relsec].sh_size / sizeof(*rel); i++) {
++		void *loc = (void *)sechdrs[sechdrs[relsec].sh_info].sh_addr +
++			    rel[i].r_offset;
++		Elf64_Sym *sym = (Elf64_Sym *)sechdrs[symindex].sh_addr +
++				 ELF64_R_SYM(rel[i].r_info);
++		u64 val = sym->st_value + rel[i].r_addend;
++		unsigned int type = ELF64_R_TYPE(rel[i].r_info);
++		u32 v32;
++
++		switch (type) {
++		case R_X86_64_NONE:
++			break;
++		case R_X86_64_64:
++			memcpy(loc, &val, 8);
++			break;
++		case R_X86_64_32:
++			if (val != (u32)val)
++				goto overflow;
++			v32 = val;
++			memcpy(loc, &v32, 4);
++			break;
++		case R_X86_64_32S:
++			if ((s64)val != (s32)val)
++				goto overflow;
++			v32 = val;
++			memcpy(loc, &v32, 4);
++			break;
++		case R_X86_64_PC32:
++		case R_X86_64_PLT32:
++			val -= (u64)loc;
++			if ((s64)val != (s32)val)
++				goto overflow;
++			v32 = val;
++			memcpy(loc, &v32, 4);
++			break;
++		case R_X86_64_PC64:
++			val -= (u64)loc;
++			memcpy(loc, &val, 8);
++			break;
++		default:
++			pr_err("%s: unknown relocation %u for %s\n", me->name,
++			       type, strtab + sym->st_name);
++			return -ENOEXEC;
++		}
++		continue;
++overflow:
++		pr_err("%s: relocation %u for %s at %p overflows (value %llx)\n",
++		       me->name, type, strtab + sym->st_name, loc, val);
++		return -ENOEXEC;
++	}
++	return 0;
++}
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index e21300f43..209010ed6 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -104,6 +104,8 @@ void arch_free_thread_stack(struct task_struct *tsk)
+ }
+ 
+ struct thread_info *_current_thread_info = &init_thread_union.thread_info;
++/* current in modules */
++EXPORT_SYMBOL(_current_thread_info);
+ 
+ /*
+  * schedule() expects the return of this function to be the task that we
+diff --git a/mm/Makefile b/mm/Makefile
+index d5639b036..260eac83c 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -143,5 +143,8 @@ obj-$(CONFIG_IO_MAPPING) += io-mapping.o
+ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
++# LKL takes the memory of modules from the host (arch/lkl/kernel/module.c)
++ifndef CONFIG_LKL
+ obj-$(CONFIG_EXECMEM) += execmem.o
++endif
+ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
+-- 
+2.53.0
+

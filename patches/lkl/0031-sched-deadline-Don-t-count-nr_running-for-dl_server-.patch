@@ -1,0 +1,57 @@
+From 9e8d0ec0553e2a7f1193555f50cf470c95793208 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:27:31 +0900
+Subject: [PATCH 31/34] sched/deadline: Don't count nr_running for dl_server
+ proxy tasks
+
+[ Upstream commit 52d15521eb75f9b521744db675bee61025d2fa52 ]
+
+The dl_server is a proxy that runs the fair tasks: when it is enqueued,
+it added one to rq->nr_running in addition to the fair task it serves, so
+that a run queue with a single runnable task counted two.
+
+On LKL, single_task_running() then said that another task was runnable
+while only the task of the host thread was. lkl_cpu_put() switched away
+from idle_host_task to the idle task, which switched back to
+idle_host_task, tens of thousands of times per second while the system
+was idle (whenever the dl_server had runtime left, that is, as soon as
+idle_host_task no longer consumed it with the time the CPU was free).
+
+Skip the nr_running accounting for dl_server entities, as upstream does.
+This is a backport of the upstream fix (after the 6.12 of LKL), not a
+change for LKL to take: rebasing on upstream drops it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ kernel/sched/deadline.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/sched/deadline.c b/kernel/sched/deadline.c
+index be1b917dc..1ffc92676 100644
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -1874,7 +1874,9 @@ void inc_dl_tasks(struct sched_dl_entity *dl_se, struct dl_rq *dl_rq)
+ 	u64 deadline = dl_se->deadline;
+ 
+ 	dl_rq->dl_nr_running++;
+-	add_nr_running(rq_of_dl_rq(dl_rq), 1);
++
++	if (!dl_server(dl_se))
++		add_nr_running(rq_of_dl_rq(dl_rq), 1);
+ 
+ 	inc_dl_deadline(dl_rq, deadline);
+ }
+@@ -1884,7 +1886,9 @@ void dec_dl_tasks(struct sched_dl_entity *dl_se, struct dl_rq *dl_rq)
+ {
+ 	WARN_ON(!dl_rq->dl_nr_running);
+ 	dl_rq->dl_nr_running--;
+-	sub_nr_running(rq_of_dl_rq(dl_rq), 1);
++
++	if (!dl_server(dl_se))
++		sub_nr_running(rq_of_dl_rq(dl_rq), 1);
+ 
+ 	dec_dl_deadline(dl_rq, dl_se->deadline);
+ }
+-- 
+2.53.0
+

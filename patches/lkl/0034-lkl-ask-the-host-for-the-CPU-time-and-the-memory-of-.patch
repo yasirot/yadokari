@@ -1,0 +1,467 @@
+From 2b4e3e82fe74c561ff408916fd28ea3c7616babc Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:30:22 +0900
+Subject: [PATCH 34/34] lkl: ask the host for the CPU time and the memory of
+ host tasks
+
+The code of a host task runs in the host, and the host manages the memory
+of the application, so the kernel knows neither. The CPU time of a host
+task was what the application last reported with host_task_cputime() (at
+most every 100ms, from its next system call, and nothing for code that
+makes none), and its memory was the memory map of the kernel, which host
+tasks share: VIRT, RES and SHR were 0 for every process in top.
+
+Add CONFIG_ARCH_HAS_TASK_HOST_STATS, and two optional host operations that
+LKL uses for it:
+
+- task_cputime(pid, group, utime, stime): the CPU time the host measured
+  for a host task, or for its process. arch_task_host_cputime() replaces
+  the times of the scheduler in thread_group_cputime() and
+  task_cputime_adjusted(), which /proc/<pid>/stat, getrusage() and
+  times() use. The time of a task that has exited stays what was
+  reported before it exited.
+- task_mem(pid, mem): the memory the host measured for a process
+  (struct lkl_task_mem). arch_task_host_mem() replaces the memory map in
+  the vsize and rss of /proc/<pid>/stat, in statm, and in status, which
+  shows the fields of the kernels with an MMU (VmSize, VmRSS, RssAnon...)
+  that tools read.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/Kconfig                         |  9 ++++
+ arch/lkl/Kconfig                     |  1 +
+ arch/lkl/include/uapi/asm/host_ops.h | 30 ++++++++++++
+ arch/lkl/kernel/proc.c               | 25 +++++++++-
+ arch/lkl/kernel/syscalls.c           | 23 ++++++++++
+ fs/proc/array.c                      | 47 +++++++++++++++++--
+ include/linux/proc_fs.h              | 13 ++++++
+ include/linux/sched/cputime.h        | 11 +++++
+ kernel/sched/cputime.c               |  8 ++++
+ tools/lkl/tests/boot.c               | 69 ++++++++++++++++++++++++++++
+ 10 files changed, 231 insertions(+), 5 deletions(-)
+
+diff --git a/arch/Kconfig b/arch/Kconfig
+index a4891be20..164a8961b 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -280,6 +280,15 @@ config ARCH_HAS_OUTSIDE_TASKS
+ 	  arch_nr_running_outside(), the number of such tasks that run,
+ 	  for the load average and the running tasks in /proc.
+ 
++config ARCH_HAS_TASK_HOST_STATS
++	bool
++	help
++	  The memory and the code of user tasks may be managed outside of
++	  the kernel: LKL runs its host tasks in the host. The architecture
++	  provides arch_task_host_cputime() and arch_task_host_mem(), the
++	  CPU time and the memory that the host measured, for /proc,
++	  getrusage() and times().
++
+ config ARCH_HAS_SIGNAL_WAKE_UP
+ 	bool
+ 	help
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 27f71934d..5dc6ead83 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -5,6 +5,7 @@ config LKL
+ 	select ARCH_HAS_TASK_CMDLINE
+ 	select ARCH_HAS_SIGNAL_WAKE_UP
+ 	select ARCH_HAS_OUTSIDE_TASKS
++	select ARCH_HAS_TASK_HOST_STATS
+ 	select GENERIC_ATOMIC64
+ 	select GENERIC_HWEIGHT
+ 	select FLATMEM
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index ef7c5f800..98b261026 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -267,7 +267,33 @@ struct lkl_hostfs_ops;
+  * that run in the host (those for which task_state() returns 1). They count
+  * in the load average and as running in /proc/stat and /proc/loadavg. Called
+  * from the timer interrupt: it must not block or call back into LKL
++ *
++ * @task_cputime - optional; the CPU time that the host measured for the host
++ * task @pid (a thread id in the initial pid namespace), or with @group for
++ * its process (@pid is then the thread group id): the user and the system
++ * time in nanoseconds. Returns 0, or a negative error when the host does not
++ * know the task. The code of a host task runs in the host, so the kernel only
++ * sees what the application reports (host_task_cputime()); /proc, getrusage()
++ * and times() use this instead. May be called with locks held and interrupts
++ * disabled: it must not block or call back into LKL
++ *
++ * @task_mem - optional; the memory of the process @pid (a thread group id in
++ * the initial pid namespace) as the host measured it (struct lkl_task_mem).
++ * Returns 0, or a negative error when the host does not know the process.
++ * The host manages the memory of the application, so host tasks have none in
++ * the kernel; /proc/<pid>/stat, statm and status show this instead. It must
++ * not block on LKL
+  */
++/* the memory of a process, in bytes (see task_mem below) */
++struct lkl_task_mem {
++	unsigned long long vsize;	/* address space in use */
++	unsigned long long vpeak;	/* peak of vsize */
++	unsigned long long rss;		/* resident */
++	unsigned long long hwm;		/* peak of rss */
++	unsigned long long rss_shared;	/* resident and shareable with others */
++	unsigned long long data;	/* private memory that is committed */
++};
++
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+ 
+@@ -347,6 +373,10 @@ struct lkl_host_operations {
+ 
+ 	int (*task_state)(int pid);
+ 	int (*task_nr_running)(void);
++
++	int (*task_cputime)(int pid, int group, unsigned long long *utime,
++			    unsigned long long *stime);
++	int (*task_mem)(int pid, struct lkl_task_mem *mem);
+ };
+ 
+ /*
+diff --git a/arch/lkl/kernel/proc.c b/arch/lkl/kernel/proc.c
+index e5c7d1b20..7aedd26dd 100644
+--- a/arch/lkl/kernel/proc.c
++++ b/arch/lkl/kernel/proc.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * /proc/<pid>/cmdline of host tasks.
++ * /proc/<pid>/cmdline and the memory of host tasks.
+  *
+  * The application's memory is managed by the host: the memory map of a host
+  * task has no arguments, so the generic code (get_mm_cmdline()) has nothing to
+@@ -12,6 +12,29 @@
+ #include <linux/uaccess.h>
+ #include <asm/host_ops.h>
+ 
++/*
++ * The memory of the process of the host task @tsk, as the host measures it:
++ * the memory of the application belongs to the host, and host tasks share the
++ * memory map of the kernel.
++ */
++bool arch_task_host_mem(struct task_struct *tsk, struct task_host_mem *mem)
++{
++	struct lkl_task_mem m;
++
++	if (!lkl_ops->task_mem || !test_tsk_thread_flag(tsk, TIF_HOST_THREAD) ||
++	    (tsk->flags & PF_KTHREAD))
++		return false;
++	if (lkl_ops->task_mem(task_tgid_nr(tsk), &m) < 0)
++		return false;
++	mem->vsize = m.vsize;
++	mem->vpeak = max(m.vpeak, m.vsize);
++	mem->rss = m.rss;
++	mem->hwm = max(m.hwm, m.rss);
++	mem->rss_shared = min(m.rss_shared, m.rss);
++	mem->data = m.data;
++	return true;
++}
++
+ ssize_t arch_task_cmdline(struct task_struct *tsk, char __user *buf,
+ 			  size_t count, loff_t *pos)
+ {
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index ee8c90522..4be303012 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -14,6 +14,7 @@
+ #include <linux/syscalls.h>
+ #include <linux/kthread.h>
+ #include <linux/cgroup.h>
++#include <linux/sched/cputime.h>
+ #include <linux/platform_device.h>
+ #include <asm/host_ops.h>
+ #include <asm/syscalls.h>
+@@ -722,6 +723,28 @@ SYSCALL_DEFINE1(host_task_get_signal, siginfo_t __user *, info)
+  * The application may also call it while the task runs, so that the growth
+  * shows in the CPU time of the task and in cpu.stat of its cgroup.
+  */
++/*
++ * The CPU time of the host task @t, or of its process with @group, as the host
++ * measures it while the task lives (host_task_cputime() reports it only now
++ * and then, and not for code that makes no system call).
++ */
++bool arch_task_host_cputime(struct task_struct *t, bool group,
++			    struct task_cputime *times)
++{
++	unsigned long long ut, st;
++
++	if (!lkl_ops->task_cputime || !test_tsk_thread_flag(t, TIF_HOST_THREAD) ||
++	    (t->flags & PF_KTHREAD))
++		return false;
++	if (lkl_ops->task_cputime(group ? task_tgid_nr(t) : task_pid_nr(t),
++				  group, &ut, &st) < 0)
++		return false;
++	times->utime = ut;
++	times->stime = st;
++	times->sum_exec_runtime = ut + st;
++	return true;
++}
++
+ SYSCALL_DEFINE3(host_task_cputime, u64, utime, u64, stime, unsigned long, maxrss)
+ {
+ 	u64 total = utime + stime;
+diff --git a/fs/proc/array.c b/fs/proc/array.c
+index fe6477ed9..15fe97b67 100644
+--- a/fs/proc/array.c
++++ b/fs/proc/array.c
+@@ -445,10 +445,33 @@ __weak void arch_proc_pid_thread_features(struct seq_file *m,
+ {
+ }
+ 
++/* the memory of a task that the architecture measured (task_mem() otherwise) */
++static void task_host_mem_show(struct seq_file *m, struct task_host_mem *hm)
++{
++	static const char *const names[] = {
++		"VmPeak:\t", "VmSize:\t", "VmLck:\t", "VmPin:\t", "VmHWM:\t",
++		"VmRSS:\t", "RssAnon:\t", "RssFile:\t", "RssShmem:\t",
++		"VmData:\t", "VmStk:\t", "VmExe:\t", "VmLib:\t", "VmPTE:\t",
++		"VmSwap:\t",
++	};
++	unsigned long v[ARRAY_SIZE(names)] = {
++		hm->vpeak, hm->vsize, 0, 0, hm->hwm, hm->rss,
++		hm->rss - min(hm->rss_shared, hm->rss), hm->rss_shared, 0,
++		hm->data,
++	};
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		seq_put_decimal_ull_width(m, names[i], v[i] >> 10, 8);
++		seq_puts(m, " kB\n");
++	}
++}
++
+ int proc_pid_status(struct seq_file *m, struct pid_namespace *ns,
+ 			struct pid *pid, struct task_struct *task)
+ {
+ 	struct mm_struct *mm = get_task_mm(task);
++	struct task_host_mem hm;
+ 
+ 	seq_puts(m, "Name:\t");
+ 	proc_task_name(m, task, true);
+@@ -457,7 +480,10 @@ int proc_pid_status(struct seq_file *m, struct pid_namespace *ns,
+ 	task_state(m, ns, pid, task);
+ 
+ 	if (mm) {
+-		task_mem(m, mm);
++		if (arch_task_host_mem(task, &hm))
++			task_host_mem_show(m, &hm);
++		else
++			task_mem(m, mm);
+ 		task_core_dumping(m, task);
+ 		task_thp_status(m, mm);
+ 		task_untag_mask(m, mm);
+@@ -491,6 +517,8 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
+ 	unsigned long rsslim = 0;
+ 	unsigned long flags;
+ 	int exit_code = task->exit_code;
++	struct task_host_mem hm;
++	bool host_mem;
+ 	struct signal_struct *sig = task->signal;
+ 	unsigned int seq = 1;
+ 
+@@ -498,8 +526,9 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
+ 	vsize = eip = esp = 0;
+ 	permitted = ptrace_may_access(task, PTRACE_MODE_READ_FSCREDS | PTRACE_MODE_NOAUDIT);
+ 	mm = get_task_mm(task);
++	host_mem = arch_task_host_mem(task, &hm);
+ 	if (mm) {
+-		vsize = task_vsize(mm);
++		vsize = host_mem ? hm.vsize : task_vsize(mm);
+ 		/*
+ 		 * esp and eip are intentionally zeroed out.  There is no
+ 		 * non-racy way to read them without freezing the task.
+@@ -620,7 +649,8 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
+ 	seq_put_decimal_ull(m, " ", 0);
+ 	seq_put_decimal_ull(m, " ", start_time);
+ 	seq_put_decimal_ull(m, " ", vsize);
+-	seq_put_decimal_ull(m, " ", mm ? get_mm_rss(mm) : 0);
++	seq_put_decimal_ull(m, " ", host_mem ? hm.rss >> PAGE_SHIFT :
++				    mm ? get_mm_rss(mm) : 0);
+ 	seq_put_decimal_ull(m, " ", rsslim);
+ 	seq_put_decimal_ull(m, " ", mm ? (permitted ? mm->start_code : 1) : 0);
+ 	seq_put_decimal_ull(m, " ", mm ? (permitted ? mm->end_code : 1) : 0);
+@@ -692,8 +722,17 @@ int proc_tgid_stat(struct seq_file *m, struct pid_namespace *ns,
+ int proc_pid_statm(struct seq_file *m, struct pid_namespace *ns,
+ 			struct pid *pid, struct task_struct *task)
+ {
+-	struct mm_struct *mm = get_task_mm(task);
++	struct mm_struct *mm;
++	struct task_host_mem hm;
+ 
++	if (arch_task_host_mem(task, &hm)) {
++		seq_printf(m, "%lu %lu %lu 0 0 %lu 0\n", hm.vsize >> PAGE_SHIFT,
++			   hm.rss >> PAGE_SHIFT, hm.rss_shared >> PAGE_SHIFT,
++			   hm.data >> PAGE_SHIFT);
++		return 0;
++	}
++
++	mm = get_task_mm(task);
+ 	if (mm) {
+ 		unsigned long size;
+ 		unsigned long resident = 0;
+diff --git a/include/linux/proc_fs.h b/include/linux/proc_fs.h
+index e199510fb..d5799ddcd 100644
+--- a/include/linux/proc_fs.h
++++ b/include/linux/proc_fs.h
+@@ -83,6 +83,19 @@ extern void proc_flush_pid(struct pid *);
+ /* /proc/<pid>/cmdline of a user task without a memory map (CONFIG_ARCH_HAS_TASK_CMDLINE) */
+ ssize_t arch_task_cmdline(struct task_struct *tsk, char __user *buf,
+ 			  size_t count, loff_t *pos);
++/* the memory of a user task that the architecture measured, in bytes */
++struct task_host_mem {
++	unsigned long vsize, vpeak, rss, hwm, rss_shared, data;
++};
++#ifdef CONFIG_ARCH_HAS_TASK_HOST_STATS
++bool arch_task_host_mem(struct task_struct *tsk, struct task_host_mem *mem);
++#else
++static inline bool arch_task_host_mem(struct task_struct *tsk,
++				      struct task_host_mem *mem)
++{
++	return false;
++}
++#endif
+ 
+ extern struct proc_dir_entry *proc_symlink(const char *,
+ 		struct proc_dir_entry *, const char *);
+diff --git a/include/linux/sched/cputime.h b/include/linux/sched/cputime.h
+index 5f8fd5b24..2dd008368 100644
+--- a/include/linux/sched/cputime.h
++++ b/include/linux/sched/cputime.h
+@@ -8,6 +8,17 @@
+  * cputime accounting APIs:
+  */
+ 
++#ifdef CONFIG_ARCH_HAS_TASK_HOST_STATS
++bool arch_task_host_cputime(struct task_struct *t, bool group,
++			    struct task_cputime *times);
++#else
++static inline bool arch_task_host_cputime(struct task_struct *t, bool group,
++					  struct task_cputime *times)
++{
++	return false;
++}
++#endif
++
+ #ifdef CONFIG_VIRT_CPU_ACCOUNTING_GEN
+ extern bool task_cputime(struct task_struct *t,
+ 			 u64 *utime, u64 *stime);
+diff --git a/kernel/sched/cputime.c b/kernel/sched/cputime.c
+index 0bed0fa1a..46e88cfd4 100644
+--- a/kernel/sched/cputime.c
++++ b/kernel/sched/cputime.c
+@@ -317,6 +317,10 @@ void thread_group_cputime(struct task_struct *tsk, struct task_cputime *times)
+ 	unsigned int seq, nextseq;
+ 	unsigned long flags;
+ 
++	/* the code of the tasks runs outside of the kernel, which measures it */
++	if (arch_task_host_cputime(tsk, true, times))
++		return;
++
+ 	/*
+ 	 * Update current task runtime to account pending time since last
+ 	 * scheduler action or thread_group_cputime() call. This thread group
+@@ -626,6 +630,10 @@ void task_cputime_adjusted(struct task_struct *p, u64 *ut, u64 *st)
+ 		.sum_exec_runtime = p->se.sum_exec_runtime,
+ 	};
+ 
++	if (arch_task_host_cputime(p, false, &cputime)) {
++		cputime_adjust(&cputime, &p->prev_cputime, ut, st);
++		return;
++	}
+ 	if (task_cputime(p, &cputime.utime, &cputime.stime))
+ 		cputime.sum_exec_runtime = task_sched_runtime(p);
+ 	cputime_adjust(&cputime, &p->prev_cputime, ut, st);
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index 4c9b84e40..fdbac6ee3 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -1492,6 +1492,74 @@ static int lkl_test_host_task_outside(void)
+ 	return ret;
+ }
+ 
++static long stats_tid, stats_tgid;
++
++static int stats_cputime(int pid, int group, unsigned long long *utime,
++			 unsigned long long *stime)
++{
++	if (pid != (group ? stats_tgid : stats_tid))
++		return -LKL_ESRCH;
++	*utime = group ? 3000000000ULL : 1500000000ULL;
++	*stime = group ? 1000000000ULL : 500000000ULL;
++	return 0;
++}
++
++static int stats_mem(int pid, struct lkl_task_mem *mem)
++{
++	if (pid != stats_tgid)
++		return -LKL_ESRCH;
++	memset(mem, 0, sizeof(*mem));
++	mem->vsize = 100 << 20;
++	mem->rss = 40 << 20;
++	mem->rss_shared = 10 << 20;
++	mem->data = 30 << 20;
++	return 0;
++}
++
++/*
++ * The CPU time and the memory of a host task in /proc are what the host
++ * measured: the code and the memory of the application are the host's.
++ */
++static int lkl_test_host_task_stats(void)
++{
++	char buf[2048];
++	int ret = TEST_FAILURE;
++
++	stats_tid = lkl_sys_gettid();
++	stats_tgid = lkl_sys_getpid();
++	lkl_host_ops.task_cputime = stats_cputime;
++	lkl_host_ops.task_mem = stats_mem;
++	/* USER_HZ is 100 */
++	if (proc_stat_field("/proc/thread-self/stat", 14) != 150 ||
++	    proc_stat_field("/proc/thread-self/stat", 15) != 50 ||
++	    proc_stat_field("/proc/self/stat", 14) != 300 ||
++	    proc_stat_field("/proc/self/stat", 15) != 100) {
++		lkl_test_logf("utime and stime of the thread and the process\n");
++		goto out;
++	}
++	if (proc_stat_field("/proc/self/stat", 23) != 100 << 20 ||
++	    proc_stat_field("/proc/self/stat", 24) != (40 << 20) / 4096) {
++		lkl_test_logf("vsize and rss\n");
++		goto out;
++	}
++	proc_read("/proc/self/statm", buf, sizeof(buf));
++	if (strcmp(buf, "25600 10240 2560 0 0 7680 0\n")) {
++		lkl_test_logf("statm: %s", buf);
++		goto out;
++	}
++	proc_read("/proc/self/status", buf, sizeof(buf));
++	if (!strstr(buf, "VmRSS:\t   40960 kB\n") ||
++	    !strstr(buf, "RssAnon:\t   30720 kB\n")) {
++		lkl_test_logf("status: %s", buf);
++		goto out;
++	}
++	ret = TEST_SUCCESS;
++out:
++	lkl_host_ops.task_cputime = NULL;
++	lkl_host_ops.task_mem = NULL;
++	return ret;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -1765,6 +1833,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(host_file),
+ 	LKL_TEST(host_task_steal),
+ 	LKL_TEST(host_task_outside),
++	LKL_TEST(host_task_stats),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

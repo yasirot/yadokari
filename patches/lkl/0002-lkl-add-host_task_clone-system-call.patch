@@ -1,0 +1,449 @@
+From 7da729fb785d31827f9e663bca2a405558fa8577 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 11:39:41 +0900
+Subject: [PATCH 02/27] lkl: add host_task_clone system call
+
+Host tasks are always created as clones of host0: either as threads of
+host0, or, with new_thread_group_leader, as new processes that still
+share host0's file table and fs info and have host0 as their parent.
+This makes it impossible to model the process and thread hierarchy of
+an application on top of LKL, e.g. to emulate fork() for programs that
+run with LKL as their kernel: the child should get a copy of its
+parent's file table and be reaped by its parent with wait4(), and the
+threads of a process should share its file table.
+
+Add host_task_clone(pid, flags), which, like new_thread_group_leader,
+must be the first system call of a host thread. It creates the host
+task of the calling thread as a clone of the host task @pid (host0 if
+0) instead of host0. The supported flags are CLONE_FS, CLONE_FILES,
+CLONE_SIGHAND, CLONE_THREAD and CLONE_PARENT plus the exit signal;
+CLONE_VM is implied as for every host task. For example:
+
+- host_task_clone(parent, SIGCHLD) creates a process that is a child
+  of @parent, with copies of its file table, fs info and signal
+  handlers;
+- host_task_clone(pid, CLONE_THREAD | CLONE_SIGHAND | CLONE_FILES |
+  CLONE_FS) adds a thread to the process of @pid that shares its
+  file table.
+
+The new task is created the same way new_host_task() creates tasks
+from host0: the calling host thread briefly runs as the task being
+cloned, so that task must not be inside a system call in its own host
+thread at that time. The system call returns the thread id of the new
+task, -EBUSY if the calling host thread already has a host task,
+-ESRCH if @pid does not exist and -EINVAL for unsupported flags or if
+@pid is not a host task.
+
+Add boot tests for fork-like and thread-like clones and for the error
+cases.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/asm/unistd.h      |   1 +
+ arch/lkl/include/uapi/asm/unistd.h |   1 +
+ arch/lkl/kernel/syscalls.c         | 102 +++++++++++++--
+ tools/lkl/tests/boot.c             | 199 +++++++++++++++++++++++++++++
+ 4 files changed, 294 insertions(+), 9 deletions(-)
+
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index 0ed3f151f..0318fcc5e 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -2,6 +2,7 @@
+ 
+ __SYSCALL(__NR_virtio_mmio_device_add, sys_virtio_mmio_device_add)
+ __SYSCALL(__NR_new_thread_group_leader, sys_new_thread_group_leader)
++__SYSCALL(__NR_host_task_clone, sys_host_task_clone)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index 6290c9772..98bee1dc3 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -16,3 +16,4 @@
+ 
+ #define __NR_virtio_mmio_device_add		(__NR_arch_specific_syscall + 0)
+ #define __NR_new_thread_group_leader	(__NR_arch_specific_syscall + 1)
++#define __NR_host_task_clone		(__NR_arch_specific_syscall + 2)
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 66ce045bf..1bf56cfc0 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -1,6 +1,7 @@
+ #include <linux/stat.h>
+ #include <linux/irq.h>
+ #include <linux/sched.h>
++#include <linux/sched/task.h>
+ #include <linux/interrupt.h>
+ #include <linux/jhash.h>
+ #include <linux/slab.h>
+@@ -21,6 +22,8 @@ static asmlinkage long sys_virtio_mmio_device_add(long base, long size,
+ 
+ static asmlinkage long sys_new_thread_group_leader(void);
+ 
++static asmlinkage long sys_host_task_clone(pid_t pid, unsigned long flags);
++
+ typedef long (*syscall_handler_t)(long arg1, ...);
+ 
+ #undef __SYSCALL
+@@ -55,18 +58,26 @@ static long run_syscall(long no, long *params)
+ #define CLONE_FLAGS (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_THREAD |	\
+ 		     CLONE_SIGHAND | SIGCHLD)
+ 
++/* Flags that may be passed to the host_task_clone system call. */
++#define HOST_TASK_CLONE_FLAGS (CLONE_FS | CLONE_FILES | CLONE_SIGHAND |	\
++			       CLONE_THREAD | CLONE_PARENT | CSIGNAL)
++
+ static int host_task_id;
+ static struct task_struct *host0;
++static struct task_struct *idle_host_task;
+ 
+-static int new_host_task(struct task_struct **task, int new_tg_leader)
++/*
++ * Create a new host task by cloning @from with @flags. As with host0, the
++ * calling host thread temporarily runs as @from while the new task is
++ * created, so @from must not be running a system call in its own host thread
++ * at that time.
++ */
++static int new_host_task(struct task_struct **task, struct task_struct *from,
++			 unsigned long flags)
+ {
+ 	pid_t pid;
+-	unsigned long flags = CLONE_FLAGS;
+-
+-	switch_to_host_task(host0);
+ 
+-	if (new_tg_leader)
+-		flags &= ~CLONE_THREAD;
++	switch_to_host_task(from);
+ 
+ 	pid = kernel_thread(host_task_stub, NULL, NULL, flags);
+ 	if (pid < 0)
+@@ -82,6 +93,39 @@ static int new_host_task(struct task_struct **task, int new_tg_leader)
+ 
+ 	return 0;
+ }
++
++/*
++ * Create the host task of the calling host thread as a clone of the host
++ * task @pid (host0 if @pid is 0), see sys_host_task_clone() below.
++ */
++static int clone_host_task(struct task_struct **task, pid_t pid,
++			   unsigned long flags)
++{
++	struct task_struct *from;
++	int ret;
++
++	if (flags & ~HOST_TASK_CLONE_FLAGS)
++		return -EINVAL;
++
++	rcu_read_lock();
++	from = pid ? find_task_by_pid_ns(pid, &init_pid_ns) : host0;
++	if (from)
++		get_task_struct(from);
++	rcu_read_unlock();
++	if (!from)
++		return -ESRCH;
++
++	if (!test_tsk_thread_flag(from, TIF_HOST_THREAD) ||
++	    from == idle_host_task || (from->flags & PF_EXITING)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	ret = new_host_task(task, from, flags | CLONE_VM);
++out:
++	put_task_struct(from);
++	return ret;
++}
+ static void exit_task(void)
+ {
+ 	do_exit(0);
+@@ -145,10 +189,20 @@ long lkl_syscall(long no, long *params)
+ 	if (lkl_ops->tls_get) {
+ 		task = lkl_ops->tls_get(task_key);
+ 		if (!task) {
+-			ret = new_host_task(&task, no == __NR_new_thread_group_leader);
++			if (no == __NR_host_task_clone)
++				ret = clone_host_task(&task, params[0], params[1]);
++			else if (no == __NR_new_thread_group_leader)
++				ret = new_host_task(&task, host0,
++						    CLONE_FLAGS & ~CLONE_THREAD);
++			else
++				ret = new_host_task(&task, host0, CLONE_FLAGS);
+ 			if (ret)
+ 				goto out;
+ 			lkl_ops->tls_set(task_key, task);
++		} else if (no == __NR_host_task_clone) {
++			/* the calling host thread already has a host task */
++			ret = -EBUSY;
++			goto out;
+ 		}
+ 	}
+ 
+@@ -174,8 +228,6 @@ long lkl_syscall(long no, long *params)
+ 	return ret;
+ }
+ 
+-static struct task_struct *idle_host_task;
+-
+ /* called from idle, don't failed, don't block */
+ void wakeup_idle_host_task(void)
+ {
+@@ -302,3 +354,35 @@ SYSCALL_DEFINE0(new_thread_group_leader)
+ 	else
+ 		return -1;
+ }
++
++/**
++ * host_task_clone - create the host task of the calling host thread as a
++ * clone of another host task
++ *
++ * @pid: the host task to clone (its thread id), or 0 for host0
++ * @flags: a combination of CLONE_FS, CLONE_FILES, CLONE_SIGHAND,
++ * CLONE_THREAD and CLONE_PARENT, and the exit signal in the low byte
++ *
++ * Must be the first system call made from a host thread; the host task is
++ * created by lkl_syscall() and this handler only runs in the new task. This
++ * lets an application build process and thread hierarchies inside LKL, e.g.:
++ *
++ * - fork: host_task_clone(parent, SIGCHLD) gives a new process whose parent
++ *   is @pid and whose file table, fs info and signal handlers are copies of
++ *   the parent's, so wait4() and getppid() work as usual;
++ * - threads: host_task_clone(pid, CLONE_THREAD | CLONE_SIGHAND |
++ *   CLONE_FILES | CLONE_FS) adds a thread to the process of @pid that shares
++ *   its file table.
++ *
++ * The host thread of @pid must not be inside a system call while the clone
++ * is made, since the calling host thread briefly runs as @pid.
++ *
++ * Returns the thread id of the new task, -EBUSY if the calling host thread
++ * already has a host task, -ESRCH if @pid does not exist, or -EINVAL if @pid
++ * is not a host task or @flags is not supported.
++ */
++SYSCALL_DEFINE2(host_task_clone, pid_t, pid, unsigned long, flags)
++{
++	// The new task has been created in lkl_syscall routine.
++	return task_pid_vnr(current);
++}
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index 41f8d52ba..4dfafeb39 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -592,6 +592,202 @@ static int lkl_test_new_tgid_exit(void)
+ 	return ret;
+ }
+ 
++struct lkl_test_clone {
++	long from;		/* host task to clone */
++	unsigned long flags;	/* host_task_clone flags */
++	int fd;			/* fd opened by the parent before the clone */
++	long ret;		/* result of host_task_clone */
++	long pid, tid, ppid;	/* as seen by the new task */
++	long fd_flags;		/* F_GETFD on @fd in the new task */
++	long new_fd;		/* fd opened by the new task */
++	int exit_code;		/* exit code for fork-like clones */
++};
++
++static void thread_clone(void *arg)
++{
++	struct lkl_test_clone *t = (struct lkl_test_clone *)arg;
++
++	t->ret = lkl_sys_host_task_clone(t->from, t->flags);
++	if (t->ret < 0)
++		return;
++
++	t->pid = lkl_sys_getpid();
++	t->tid = lkl_sys_gettid();
++	t->ppid = lkl_sys_getppid();
++	t->fd_flags = lkl_sys_fcntl(t->fd, LKL_F_GETFD, 0);
++
++	if (t->flags & LKL_CLONE_THREAD) {
++		t->new_fd = lkl_sys_open("/", LKL_O_RDONLY, 0);
++		return;
++	}
++
++	/* the fd table is a copy: closing here must not affect the parent */
++	lkl_sys_close(t->fd);
++	/* ends the host task; the host thread returns here without one */
++	lkl_sys_exit(t->exit_code);
++}
++
++static long run_clone_thread(struct lkl_test_clone *t)
++{
++	lkl_thread_t tid = lkl_host_ops.thread_create(thread_clone, t);
++
++	if (!tid) {
++		lkl_test_logf("failed to create thread\n");
++		return -1;
++	}
++	if (lkl_host_ops.thread_join(tid)) {
++		lkl_test_logf("failed to join thread\n");
++		return -1;
++	}
++	return 0;
++}
++
++static long set_sigchld(void *handler)
++{
++	struct lkl_sigaction sa;
++
++	memset(&sa, 0, sizeof(sa));
++	sa.lkl_sa_handler = handler;
++	return lkl_sys_rt_sigaction(LKL_SIGCHLD, &sa, NULL,
++				    sizeof(lkl_sigset_t));
++}
++
++static int lkl_test_host_task_clone_fork(void)
++{
++	struct lkl_test_clone t;
++	long pid = lkl_sys_getpid();
++	int status = 0, ret = TEST_FAILURE;
++	long wpid;
++
++	/*
++	 * host0 ignores SIGCHLD so that exited host tasks are reaped
++	 * automatically; the default action keeps the zombie for wait4.
++	 */
++	if (set_sigchld(LKL_SIG_DFL) < 0) {
++		lkl_test_logf("failed to set SIGCHLD to SIG_DFL\n");
++		return TEST_FAILURE;
++	}
++
++	memset(&t, 0, sizeof(t));
++	t.from = pid;
++	t.flags = LKL_SIGCHLD;
++	t.exit_code = 42;
++	t.fd = lkl_sys_open("/", LKL_O_RDONLY, 0);
++	if (t.fd < 0) {
++		lkl_test_logf("open: %s\n", lkl_strerror(t.fd));
++		goto out;
++	}
++
++	if (run_clone_thread(&t) < 0)
++		goto out;
++
++	if (t.ret <= 0 || t.pid != t.ret || t.tid != t.ret) {
++		lkl_test_logf("host_task_clone=%ld pid=%ld tid=%ld\n", t.ret,
++			      t.pid, t.tid);
++		goto out;
++	}
++	if (t.pid == pid || t.ppid != pid) {
++		lkl_test_logf("child pid=%ld ppid=%ld, parent pid=%ld\n",
++			      t.pid, t.ppid, pid);
++		goto out;
++	}
++	if (t.fd_flags < 0) {
++		lkl_test_logf("fd not inherited: %s\n",
++			      lkl_strerror(t.fd_flags));
++		goto out;
++	}
++	if (lkl_sys_fcntl(t.fd, LKL_F_GETFD, 0) < 0) {
++		lkl_test_logf("fd closed in the parent by the child\n");
++		goto out;
++	}
++
++	wpid = lkl_sys_wait4(t.pid, &status, 0, NULL);
++	if (wpid != t.pid || (status & 0x7f) || ((status >> 8) & 0xff) != 42) {
++		lkl_test_logf("wait4=%ld status=%x\n", wpid, status);
++		goto out;
++	}
++
++	lkl_test_logf("child pid %ld, parent %ld, exit code %d\n", t.pid,
++		      t.ppid, (status >> 8) & 0xff);
++	ret = TEST_SUCCESS;
++out:
++	if (t.fd >= 0)
++		lkl_sys_close(t.fd);
++	set_sigchld(LKL_SIG_IGN);
++	return ret;
++}
++
++static int lkl_test_host_task_clone_thread(void)
++{
++	struct lkl_test_clone t;
++	long pid = lkl_sys_getpid();
++	int ret = TEST_FAILURE;
++
++	memset(&t, 0, sizeof(t));
++	t.from = pid;
++	t.flags = LKL_CLONE_THREAD | LKL_CLONE_SIGHAND | LKL_CLONE_FILES |
++		  LKL_CLONE_FS;
++	t.fd = lkl_sys_open("/", LKL_O_RDONLY, 0);
++	t.new_fd = -1;
++	if (t.fd < 0) {
++		lkl_test_logf("open: %s\n", lkl_strerror(t.fd));
++		return TEST_FAILURE;
++	}
++
++	if (run_clone_thread(&t) < 0)
++		goto out;
++
++	if (t.ret <= 0 || t.pid != pid || t.tid != t.ret || t.tid == pid) {
++		lkl_test_logf("host_task_clone=%ld pid=%ld tid=%ld, parent pid %ld\n",
++			      t.ret, t.pid, t.tid, pid);
++		goto out;
++	}
++	if (t.fd_flags < 0 || t.new_fd < 0 ||
++	    lkl_sys_fcntl(t.new_fd, LKL_F_GETFD, 0) < 0) {
++		lkl_test_logf("file table not shared: fd_flags=%ld new_fd=%ld\n",
++			      t.fd_flags, t.new_fd);
++		goto out;
++	}
++
++	lkl_test_logf("thread tid %ld in process %ld\n", t.tid, t.pid);
++	ret = TEST_SUCCESS;
++out:
++	lkl_sys_close(t.fd);
++	if (t.new_fd >= 0)
++		lkl_sys_close(t.new_fd);
++	return ret;
++}
++
++static int lkl_test_host_task_clone_errors(void)
++{
++	struct lkl_test_clone t;
++	long ret;
++
++	/* the calling host thread already has a host task */
++	ret = lkl_sys_host_task_clone(0, 0);
++	if (ret != -LKL_EBUSY) {
++		lkl_test_logf("existing task: %ld\n", ret);
++		return TEST_FAILURE;
++	}
++
++	memset(&t, 0, sizeof(t));
++	t.from = lkl_sys_getpid();
++	t.flags = LKL_CLONE_VM | LKL_CLONE_NEWNS;
++	if (run_clone_thread(&t) < 0 || t.ret != -LKL_EINVAL) {
++		lkl_test_logf("unsupported flags: %ld\n", t.ret);
++		return TEST_FAILURE;
++	}
++
++	memset(&t, 0, sizeof(t));
++	t.from = 0x7ffffff;
++	if (run_clone_thread(&t) < 0 || t.ret != -LKL_ESRCH) {
++		lkl_test_logf("no such task: %ld\n", t.ret);
++		return TEST_FAILURE;
++	}
++
++	return TEST_SUCCESS;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -853,6 +1049,9 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(new_tgid_threads),
+ #endif
+ 	LKL_TEST(new_tgid_exit),
++	LKL_TEST(host_task_clone_fork),
++	LKL_TEST(host_task_clone_thread),
++	LKL_TEST(host_task_clone_errors),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

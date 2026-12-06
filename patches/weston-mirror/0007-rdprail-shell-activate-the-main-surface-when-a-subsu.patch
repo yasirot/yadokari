@@ -1,0 +1,44 @@
+From 19ea2eb4e1ee5af417ef3cb815d798e58faa9635 Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Thu, 19 Nov 2026 07:03:31 +0900
+Subject: [PATCH] rdprail-shell: activate the main surface when a subsurface is
+ clicked
+
+Firefox draws some popups, such as the permission prompt for installing an extension, as a wl_subsurface of the browser window, and the RDP backend sends the subsurface to the client as a window of its own. A click on it activated the subsurface's view, which moved the keyboard focus to the subsurface. GTK saw its toplevel lose the keyboard focus, and Firefox ignored the click ("Button click happened before the window was focused / active"), so the extension could not be added.
+---
+ rdprail-shell/shell.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/rdprail-shell/shell.c b/rdprail-shell/shell.c
+index 75fc836..fa83842 100644
+--- a/rdprail-shell/shell.c
++++ b/rdprail-shell/shell.c
+@@ -3951,6 +3951,7 @@ activate_binding(struct weston_seat *seat,
+ {
+ 	struct weston_view *main_view;
+ 	struct weston_surface *main_surface;
++	struct shell_surface *shsurf;
+ 
+ 	if (!focus_view)
+ 		return;
+@@ -3959,9 +3960,16 @@ activate_binding(struct weston_seat *seat,
+ 		focus_view = main_view;
+ 
+ 	main_surface = weston_surface_get_main_surface(focus_view->surface);
+-	if (!get_shell_surface(main_surface))
++	shsurf = get_shell_surface(main_surface);
++	if (!shsurf)
+ 		return;
+ 
++	/* A click on a subsurface activates its main surface. Activating the
++	 * subsurface's view moved the keyboard focus to the subsurface, and the
++	 * client (GTK) saw its toplevel lose the focus. */
++	if (focus_view->surface != main_surface && shsurf->view)
++		focus_view = shsurf->view;
++
+ 	activate(shell, focus_view, seat, flags);
+ }
+ 
+-- 
+2.56.0.windows.4
+

@@ -1,0 +1,235 @@
+From a31d69a0bfe685b8c86f1ea882aee4ff1a146a93 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 22:00:00 +0900
+Subject: [PATCH 20/27] lkl: give the CPU back without waking up
+ idle_host_task's host thread
+
+A host thread that enters the kernel right after a host task exits (a
+pthread_join() that returns, then the next system call of the joining
+thread) waited for the CPU to be handed over several times between host
+threads, each of which woke up a sleeping host thread:
+
+- when no task is runnable, the idle task wakes idle_host_task up and
+  switches to it, and the host thread of idle_host_task only finishes
+  the switch (schedule_tail()) and gives the CPU back (lkl_cpu_put()),
+  which hands it to a host thread waiting in lkl_cpu_get();
+- when a host task that releases itself exits (a thread, or a process
+  whose parent ignores SIGCHLD), the RCU callback queued by do_exit()
+  (the one that frees the pid) makes its last switch wake ksoftirqd up,
+  which then switches to the idle task, which goes on as above.
+
+Do the work of idle_host_task on the host thread of the idle task
+instead, from __switch_to(): finish the switch, give the CPU back, then
+wait to be switched back in as the idle task. The host thread of
+idle_host_task is not woken up any more when the idle task switches to
+it; it is still used when idle_host_task is switched in from another
+task, and by syscalls_cleanup().
+
+Run the RCU callback of an exiting task in release_thread(), which
+release_task() calls when the task releases itself in do_exit(), where
+no RCU read-side critical section is held: with tiny RCU on the single
+CPU of LKL, this is a quiescent state, so rcu_qs() ends the grace period
+of the queued callbacks, and the RCU softirq that it raises with
+softirqs disabled runs at local_bh_enable() rather than in ksoftirqd.
+rcu_qs() is internal to tiny RCU, so this is only done with
+CONFIG_TINY_RCU. Then, if no other task is runnable, wake idle_host_task
+up, so that the last switch of the task goes to it, and finish that
+switch on the host thread of the exiting task in __switch_to(), as for
+the idle task: run schedule_tail(), then the RCU callback that
+finish_task_switch() queues and that frees the task, give the CPU back,
+and jump back from the system call of the task. The CPU now goes to the
+waiting host thread with one hand-over.
+
+A thread that creates and joins threads in a loop on Windows takes 85 to
+88us instead of 102 to 119us per thread (median, measured alternately);
+the idle task part alone took it from 114us to 109us.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/asm/sched.h |   3 +
+ arch/lkl/kernel/syscalls.c   | 107 +++++++++++++++++++++++++++++++++++
+ arch/lkl/kernel/threads.c    |  30 ++++++++++
+ 3 files changed, 140 insertions(+)
+
+diff --git a/arch/lkl/include/asm/sched.h b/arch/lkl/include/asm/sched.h
+index 534cd555e..dbae8d481 100644
+--- a/arch/lkl/include/asm/sched.h
++++ b/arch/lkl/include/asm/sched.h
+@@ -24,5 +24,8 @@ static inline void thread_sched_jb(void)
+ 
+ void switch_to_host_task(struct task_struct *);
+ int host_task_stub(void *unused);
++bool idle_host_task_switch_in(struct task_struct *next);
++bool is_idle_host_task(struct task_struct *task);
++void idle_host_task_exit_switch(struct task_struct *prev);
+ 
+ #endif /*  _ASM_LKL_SCHED_H */
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index ab36cb514..35ae8e36a 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -3,6 +3,7 @@
+ #include <linux/sched.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/signal.h>
++#include <linux/sched/stat.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/interrupt.h>
+ #include <linux/jhash.h>
+@@ -327,6 +328,112 @@ void wakeup_idle_host_task(void)
+ 		wake_up_process(idle_host_task);
+ }
+ 
++/*
++ * Run the RCU callbacks whose grace period has ended on the calling host
++ * thread, now, instead of in ksoftirqd. Only for points where the current task
++ * holds no RCU read-side critical section, with interrupts enabled: with tiny
++ * RCU on our single CPU, such a point is a quiescent state, after which every
++ * queued callback may run. rcu_qs() then raises the RCU softirq, which
++ * local_bh_enable() runs right away, without waking ksoftirqd up, since
++ * softirqs are disabled when it is raised.
++ */
++static void run_rcu_callbacks(void)
++{
++#ifdef CONFIG_TINY_RCU
++	local_bh_disable();
++	rcu_qs();
++	local_bh_enable();
++#endif
++}
++
++/*
++ * Called by release_task(). A host task that nobody waits for (a thread that
++ * is not the thread group leader, a process whose parent ignores SIGCHLD,
++ * such as an orphan adopted by host0) releases itself in do_exit()
++ * (exit_notify()) when it exits, then switches out for the last time. That
++ * switch used to wake ksoftirqd up, to run the RCU callbacks queued by the
++ * exit (the one that frees the pid), then went to the idle task, which wakes
++ * idle_host_task up to give the CPU back: three hand-overs between host
++ * threads before a host thread waiting for the CPU (a pthread_join() that
++ * returned, then the next system call of the joining thread) gets it.
++ *
++ * Run those callbacks here instead (do_exit() holds no RCU read-side critical
++ * section at this point). If no other task is runnable, also wake
++ * idle_host_task up, so that the last switch of the task goes to
++ * idle_host_task, which __switch_to() then finishes on the host thread of the
++ * task (see idle_host_task_exit_switch()). Another runnable task would run
++ * first, then switch to idle_host_task on the host thread of idle_host_task,
++ * so leave the CPU to it as before.
++ */
++void release_thread(struct task_struct *dead_task)
++{
++	if (dead_task != current || !idle_host_task ||
++	    !test_tsk_thread_flag(dead_task, TIF_HOST_THREAD) ||
++	    (dead_task->flags & PF_KTHREAD) ||
++	    !task_thread_info(dead_task)->jb_on_dead)
++		return;
++
++	run_rcu_callbacks();
++	if (single_task_running())
++		wake_up_process(idle_host_task);
++}
++
++bool is_idle_host_task(struct task_struct *task)
++{
++	return idle_host_task && task == idle_host_task;
++}
++
++/*
++ * Do on the calling host thread what the host thread of idle_host_task would
++ * do once switched in (idle_host_task_loop()): finish the switch from @prev and
++ * give the CPU back, which hands it to a host thread waiting in lkl_cpu_get(),
++ * if any. The host thread of idle_host_task is not woken up, and stays asleep
++ * until a switch to idle_host_task that is not finished this way, if any, or
++ * until syscalls_cleanup().
++ */
++static void idle_host_task_run_here(struct task_struct *prev, bool dead)
++{
++	lkl_cpu_change_owner(lkl_ops->thread_self());
++	schedule_tail(prev);
++	/* the callback queued by finish_task_switch() frees @prev */
++	if (dead)
++		run_rcu_callbacks();
++	lkl_cpu_put();
++}
++
++/*
++ * Called by __switch_to() on the host thread of the idle task when it switches
++ * to @next. If @next is idle_host_task, finish the switch and give the CPU
++ * back on this host thread (see idle_host_task_run_here()).
++ *
++ * Going idle while host threads wait for the CPU (a host task that exits, then
++ * a host thread entering the kernel) otherwise hands the CPU over to the host
++ * thread of the idle task, then to the one of idle_host_task, and only then to
++ * the waiting host thread. The host thread that called this goes on as the idle
++ * task when the idle task is switched back in.
++ */
++bool idle_host_task_switch_in(struct task_struct *next)
++{
++	if (!is_idle_host_task(next))
++		return false;
++
++	idle_host_task_run_here(task_thread_info(next)->prev_sched, false);
++	return true;
++}
++
++/*
++ * Called by __switch_to() on the host thread of a host task that exits, when
++ * it switches out for the last time to idle_host_task (woken up by
++ * release_thread()). Finish the switch and give the CPU back on this host
++ * thread (see idle_host_task_run_here()); the host thread then jumps back from
++ * the system call of the task. This frees @prev, so the caller must not use it
++ * any more.
++ */
++void idle_host_task_exit_switch(struct task_struct *prev)
++{
++	idle_host_task_run_here(prev, true);
++}
++
+ static int idle_host_task_loop(void *unused)
+ {
+ 	struct thread_info *ti = task_thread_info(current);
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 5af5e4676..b1944fdaf 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -110,6 +110,36 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	abs_prev = prev;
+ 
+ 	BUG_ON(!_next->tid);
++
++	/*
++	 * The idle task switches to idle_host_task, which only finishes the
++	 * switch and gives the CPU back: do that on this host thread instead
++	 * of waking the host thread of idle_host_task (see
++	 * idle_host_task_switch_in()), then wait to be switched back.
++	 */
++	if (is_idle_task(prev) && !test_bit(TIF_SCHED_JB, &_prev_flags) &&
++	    idle_host_task_switch_in(next)) {
++		lkl_ops->sem_down(_prev->sched_sem);
++		return abs_prev;
++	}
++
++	/*
++	 * A host task that exits switches out for the last time to
++	 * idle_host_task (woken up by release_thread()): finish the switch and
++	 * give the CPU back on this host thread (see
++	 * idle_host_task_exit_switch()), then jump back from the system call of
++	 * the task. Finishing the switch frees the task, so copy the jump buffer
++	 * first.
++	 */
++	if (test_bit(TIF_SCHED_JB, &_prev_flags) && _prev->jb_on_dead &&
++	    READ_ONCE(prev->__state) == TASK_DEAD && is_idle_host_task(next)) {
++		clear_ti_thread_flag(_prev, TIF_SCHED_JB);
++		_prev->jb_on_dead = false;
++		_prev_jb = _prev->sched_jb;
++		idle_host_task_exit_switch(prev);
++		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
++	}
++
+ 	lkl_cpu_change_owner(_next->tid);
+ 
+ 	/*
+-- 
+2.53.0
+

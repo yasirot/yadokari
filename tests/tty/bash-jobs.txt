@@ -1,0 +1,70 @@
+# bash を端末 (pty) で対話的に使う: 行編集、履歴、Ctrl-C、Ctrl-Z とジョブ制御、SIGTTIN、大きさの変更
+# 実行: build\host\ptytest.exe tests\tty\bash-jobs.txt build\host\ydkd.exe build\rootfs.img /usr/bin/bash
+expect # @20000
+send PS1='P''> '\r
+expect P>
+send tty; stty size; echo TERM=$TERM\r
+expect /dev/pts/0
+expect 30 120
+expect TERM=xterm-256color
+
+# 行編集 (左矢印で戻って挿入) と履歴 (上矢印)
+send echo abc\e[D\e[DX\r
+expect aXbc
+send \e[A\r
+expect aXbc
+
+# 前面のコマンドを Ctrl-C で止める
+send sleep 30\r
+sleep 700
+send \x03
+expect P>
+send echo rc=$?\r
+expect rc=130
+
+# Ctrl-Z で止め、bg で後ろで動かし、fg で前に戻して Ctrl-C
+send sleep 30\r
+sleep 700
+send \x1a
+expect Stopped
+send jobs\r
+expect Stopped
+send bg\r
+expect sleep 30 &
+send jobs\r
+expect Running
+send fg\r
+expect sleep 30
+sleep 700
+send \x03
+expect P>
+send echo rc=$?\r
+expect rc=130
+
+# kill -STOP / -CONT で後ろのジョブを止めて戻す
+send sleep 30 &\r
+expect P>
+send kill -STOP %1; sleep 0.3\r
+send jobs\r
+expect Stopped
+send kill -CONT %1; sleep 0.3; jobs\r
+expect Running
+send kill %1\r
+expect Terminated
+
+# 後ろのジョブが端末から読むと SIGTTIN で止まる
+send cat &\r
+expect P>
+send sleep 0.5\r
+expect Stopped
+send kill -9 %1\r
+expect Killed
+
+# 大きさの変更 (SIGWINCH)
+resize 100 40
+sleep 500
+send stty size\r
+expect 40 100
+
+send exit\r
+exit 0

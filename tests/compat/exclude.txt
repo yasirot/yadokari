@@ -1,0 +1,100 @@
+# Phase 5: WSL2 で通って LKL で通らないもののうち、直さないもの (tests/compat/compat-diff.py が読む)
+# 1行に1つ: 「試験 名前の正規表現 # 理由」。名前は gvisor なら「テスト/Suite.Case」、python は「module/…」か
+# 「case/…」、go は「pkg/…」か「test/パッケージ.テスト」、stress は stress-ng のストレッサー名
+# 理由の分類 (internal/history/phase5.md の「除外の一覧」に説明):
+#   [hostsock]  AF_INET / AF_INET6 は Winsock への中継 (パッチ 0006)。Windows の TCP / UDP の振る舞いになる
+#   [nommu]     LKL は MMU なし。プロセスのメモリはカーネル (LKL) の外 (ydkproc) にある
+#   [noconfig]  LKL に無い機能 (NUMA、io_uring、landlock、AIO など)
+#   [proc]      Linux のプロセスとスレッドは Windows のプロセスとスレッド。fork は複製、CLONE_VM は共有できない
+#   [privmap]   ファイルの MAP_PRIVATE は読み込んだコピー。ファイルの終わりより先の SIGBUS や、後からのファイルの変更は見えない
+#   [env]       試験の環境の違い (WSL2 のカーネルの版、CPU の数、時間の測り方)
+
+# --- gVisor: ネットワーク (hostsock) ---
+gvisor ^socket_ip_tcp_generic_loopback_test/ # [hostsock] TCP_INFO、TCP_CORK、TCP_MAXSEG などは Winsock に無い。RST や SO_LINGER の振る舞いは Windows のもの
+gvisor ^socket_inet_loopback(_isolated|_nogotsan)?_test/ # [hostsock] Windows の TCP (TIME_WAIT、ポートの再利用、0.0.0.0 への connect、shutdown の EPIPE / ECONNRESET の違い)
+gvisor ^socket_ip_udp_loopback_test/AllUDPSockets/NonStreamSocketPairTest\.MsgTrunc # [hostsock] MSG_TRUNC の戻り値は Windows のもの
+gvisor ^(tcp|udp)_socket_test/ # [hostsock] Winsock に無いオプション (TCP_DEFER_ACCEPT、TCP_CONGESTION、IPV6_RECVTCLASS など) と Windows の UDP / TCP の振る舞い
+gvisor ^socket_ip_unbound(_netlink)?_test/ # [hostsock] IP_TOS / IPV6_TCLASS / IP_TTL の既定値と範囲は Windows のもの
+gvisor ^socket_ipv[46]_(udp_unbound_(loopback|loopback_netlink|loopback_nogotsan|external_networking)|unbound|datagram_based_socket_unbound_loopback)_test/ # [hostsock] マルチキャスト、ブロードキャスト、SO_REUSEPORT、IP_PKTINFO は Windows のもの
+gvisor ^socket_(stream|non_stream)_blocking_(tcp|udp)_test/ # [hostsock] Windows の TCP / UDP の振る舞い
+gvisor ^udp_bind_test/ # [hostsock] Windows の UDP の bind / connect の振る舞い
+gvisor ^proc_net_(tcp|udp)_test/|^proc_net_test/ProcNetSnmp\.(TcpEstab|UdpIn|TcpReset|UdpNoPorts) # [hostsock] Winsock に中継したソケットは LKL の /proc/net/tcp・udp に出ず、/proc/net/snmp の数にも入らない
+gvisor ^socket_netdevice_test/NetdeviceTest\.Netmask # [env] lo に 127.0.0.1/8 と 10.255.255.254/32 がある (外とつながる番地。WSL2 も lo に置く)。試験は lo の IPv4 の番地が 1 つだけとみなし、netlink の最後の番地と SIOCGIFNETMASK (最初の番地) を比べる。WSL2 の基準は新しいネットワーク名前空間 (127.0.0.1 だけ) で取った
+gvisor ^socket_stress_test/ # [hostsock] Windows のポートの上限
+gvisor ^socket_bind_to_device(_sequence|_distribution)?_test/ # [hostsock] SO_BINDTODEVICE は Winsock に無い (tun も使う)
+gvisor ^(raw_socket|raw_socket_icmp|raw_socket_hdrincl|packet_socket|packet_socket_raw|packet_socket_dgram|packet_mmap)_test/ # [hostsock] SOCK_RAW (AF_INET) は Windows の管理者の権限が要るので EPERM。AF_PACKET は LKL の中の lo / eth0 だけ
+gvisor ^iptables_test/|^ip6tables_test/ # [hostsock] iptables の試験は SOCK_RAW の ICMP を使う (同上)
+gvisor ^socket_netlink(_netfilter|_route)?_test/ # [hostsock] Winsock の側のアドレスは LKL の netlink に出ない。netfilter の一部の式は入れていない
+gvisor ^tuntap_test/TuntapTest\.(SendUdpTriggersArpResolution|SaveRestorePreservesAddressesAndPendingPackets) # [hostsock] 初期の名前空間の UDP の sendto は TAP の経路の宛てでも Winsock に行く (connect はパッチ 0006 で LKL の TCP/IP に回る)
+
+# --- gVisor: LKL に無い機能 ---
+gvisor ^(iouring|aio)_test/ # [noconfig][nommu] io_uring と AIO はリングをプロセスのメモリに写す (MMU なしでは ydkproc に写せない)
+gvisor ^landlock_v\d_test/ # [noconfig] landlock (LSM) は入れていない
+gvisor ^seccomp_test/SeccompTest\.(SeccompAppliesToVsyscall|RetKillVsyscallCausesDeathBySIGSYS) # [proc] vsyscall の番地 (0xffffffffff600000) は Windows のカーネルの範囲で写せない。GVISOR_PLATFORM_SUPPORT が無いと試験のバイナリが止まる (VSYSCALL:FALSE なら飛ばす)
+gvisor ^mempolicy_test/ # [noconfig] NUMA なし (CONFIG_NUMA の無い Linux と同じく ENOSYS)
+gvisor ^rseq_test/ # [noconfig] rseq は ENOSYS (glibc は使わずに動く)
+gvisor ^fuse_test/FuseTest\.AioRead # [noconfig][nommu] AIO (io_setup) は無い (aio_test と同じ)
+gvisor ^keys_test/ # [noconfig] keyctl は ENOSYS (鍵の管理は使わない)
+gvisor ^msgqueue_test/MsgqueueTest\.MsgCopy # [noconfig] MSG_COPY は CONFIG_CHECKPOINT_RESTORE が要る
+gvisor ^proc_pid_coredump_test/ # [noconfig] コアダンプは作らない (/proc/self/coredump_filter が無い)
+gvisor ^posix_acl_test/ # [noconfig] POSIX ACL は入れていない
+gvisor ^mount_test/MountTest\.Tmpfs # [nommu] tmpfs は ramfs (大きさの制限、fallocate が無い)
+gvisor ^openat2_test/Openat2Test\..*RaceWithMount # [env] マウントと競合させる試験は時間の進み方に依る
+gvisor ^openat2_test/Openat2Test\.(Beneath|InRoot)RaceWithRename # [env] LKL は CPU が1つで、カーネルの中では横取りされないので、パスをたどる途中に rename が割り込まない (EAGAIN が起きない)
+gvisor ^cgroup2_test/Cgroup2Test\.CpusetRejectsImpossibleCpu # [noconfig] cpuset は SMP が要る (GTEST_SKIP)
+gvisor ^pidfd_test/PidfdTest\.PidfdThread # [env] PIDFD_THREAD の 6.15 からの振る舞い (LKL は 6.12。GTEST_SKIP)
+gvisor ^mount_fd_test/(MoveMountTest\.(MoveMountOntoDetached|MoveMountSubmountToFs)|OpenTreeTest\.OpenTreeClone(NonRecursive|Recursive)OnDetached|OpenTreeTest\.OpenTreeCloneAsOverlayLowerdir) # [env] 切り離したマウントへの move_mount、open_tree の複製を overlayfs の下の層にするのは 6.15 から (LKL は 6.12)
+gvisor ^cgroup2_ebpf_test/EbpfTest\.QueryRevisionStartsAtOne # [env] 6.17 から (GTEST_SKIP)
+gvisor ^mount_fd_test/(FsConfigTest\.FsConfigReconfigureSucceeds|FsMountTest\.FsMountSuccess) # [nommu] tmpfs は ramfs で、nr_inodes (statfs の f_files) が無い
+
+# --- gVisor: MMU なし (メモリは ydkproc) ---
+gvisor ^process_vm_read_write_test/ # [nommu] process_vm_readv / writev は無い (ほかのプロセスのメモリは LKL から見えない)
+gvisor ^proc_test/ProcPidMem\. # [nommu] /proc/<pid>/mem は LKL から読めない
+gvisor ^mlock_test/ # [nommu] メモリのロックはしない (RLIMIT_MEMLOCK も数えない)
+gvisor ^madvise_test/MadviseDontfork # [proc] fork は Windows のプロセスの複製で、MADV_DONTFORK は効かない
+gvisor ^madvise_test/MadviseDontneedTest\.CleansPrivateFileHugePage # [privmap] ファイルの私有の写像の MADV_DONTNEED はファイルの中身に戻らない
+gvisor ^mmap_test/.*(SigBus|SIGBUS)|^mmap_test/MMapFileTest\.MapOffsetBeyondEnd|^write_test/WriteTest\.PartialWriteSIGBUS|^socket_unix(_pair)?_test/.*SendFromMmapBeyondEof # [privmap] ファイルの終わりより先の写像は SIGBUS にならない
+gvisor ^mmap_test/MMapTest\.ExceedLimitData # [nommu] RLIMIT_DATA は数えない
+gvisor ^dup_test/RlimitTest\.DupLimitedByNROpenSysctl # [nommu] 400 万個の fd の表 (32MB) を取れない (MMU なしの vmalloc は連続した領域で、4MB まで)
+gvisor ^shm_test/ # [nommu] SysV 共有メモリの shmat は ydkd が行い、LKL の shm_nattch は写しているプロセスがあれば 1 (いくつあっても)、shm_atime は最初の shmat だけ
+gvisor ^mount_test/MountTest\.(MMapWithExecProtFailsOnNoExecFile|MProtectWithNoExecProtFailsOnNoExecFile) # [nommu] noexec のマウントの写像の確かめはしない
+gvisor ^partial_bad_buffer_test/ # [nommu] 一部が不正なバッファは、Linux は書けた分を返すが、ydkproc は全体を EFAULT にする
+gvisor ^readv_test/ReadvTest\.IovecOutsideTaskAddressRangeInNonemptyArray|^readv_test/ReadvTestNoFixture\.TruncatedAtMax # [nommu] 同上。2GB 近い readv はキャラクタデバイスではスロットの大きさで切れる
+
+# --- gVisor: プロセスとスレッド ---
+gvisor ^wait_test/Waiters/(WaitAnyChildTest\.(CloneSIGCHLD|ForkAndClone)|WaitSpecificChildTest\.(CloneSIGCHLD|CloneNoSIGCHLD|CloneAfterExit|CloneWCLONE|WALL))/ # [proc] CLONE_VM で別のプロセスを作る clone (CLONE_THREAD なし) は無い (ENOSYS)
+gvisor ^wait_test/Waiters/(WaitAnyChildTest\.WaitWNOHANG|WaitSpecificChildTest\.AfterChildExecve/0) # [proc] 上の ForkAndClone などは fork した子を回収せずに終わるので、続けて動かすとその子が見つかる (1ケースずつなら通る)
+gvisor ^processes_test/Processes\.SetsidOrphansSharedSignalHandlers # [proc] 同上 (CLONE_SIGHAND | CLONE_VM)
+gvisor ^32bit_test/|^arch_prctl_test/ArchPrctlTest\.CheckCPUIDFault|^exceptions_test/|^sysret_test/|^fpsig_(mut|nested)_test/ # [proc] 32 ビットのコード、int 0x80、sysret の境界、CPU の例外の細部は Windows の上の ydkproc と違う
+gvisor ^futex_test/.*PIWithOrdinaryWaiter # [proc] futex で待つスレッドは LKL では眠っていない (/proc/<pid>/task/<tid>/stat が S にならない)
+gvisor ^ptrace_test/PtraceTest\.(.*Sysemu.*|ChangeRegSetInOptSyscall|SingleStep) # [proc] PTRACE_SYSEMU とシングルステップは無い
+gvisor ^mremap_test/(PrivateShared/MremapParamTest\..*/1$|MremapTest\.(MayMove_Copy|MustMove_Copy)|MremapDeathTest\.SharedAnon) # [nommu] 共有の写像の mremap は区画の記録の長さを変えるだけ (縮めても外せない、MREMAP_FIXED と old_len 0 の複製は無い)
+gvisor ^mremap_test/MremapTest\.ExpansionPreservesCOWPagesAndExposesNewFilePages|^madvise_test/MadviseDontneedTest\.CleansPrivateFilePage|^mmap_test/MMapDeathTest\.TruncateAfterCOWBreak # [privmap] ファイルの私有の写像はコピーで、広げたり MADV_DONTNEED したりしてもファイルの中身は見えない
+gvisor ^cgroup2_test/Cgroup2Test\.(Memory.*|CpuLimits) # [nommu] プロセスのメモリと CPU 時間は LKL の外 (ydkproc) で、memory.current に計上されず、cpu.max でも止まらない
+gvisor ^cgroup2_test/Cgroup2Test\.CloneInto(Cgroup|CgroupBypassesParentLimit|FrozenCgroupStartsFrozen|FrozenCgroupRepeatedStartsAllFrozen)$ # [proc] CLONE_INTO_CGROUP は親が子を作った後で cgroup.procs に書く (子は少しの間元の cgroup で動き、凍結された cgroup でも最初は動く)
+gvisor ^exec_binary_test/(ElfTest\.|Cases/ElfInterpreterStaticTest|ExecveTest\.BrkAfterBinary) # [nommu] ELF の細部の試験は、子を ptrace で止めて /proc/<pid>/maps やレジスタ、決まった番地のメモリ (PTRACE_PEEKDATA、process_vm_readv) を見る (ほかのプロセスの写像は LKL から見えない)
+gvisor ^exec_test/ExecTest\.FileCaps.* # [proc] file capability は無い。execve の細部は ydkd が LKL の外で行う
+gvisor ^proc_test/(ProcSelfMaps\.|ProcPidStatTest\.|Proc\.PidReuse|Proc\.PidTidIOAccounting|ProcSelfFd\.GetdentsDuplicates|ProcTask\.|ProcPidEnviron) # [nommu] /proc の写像、メモリの量 (vsize)、ほかのプロセスの値は LKL の中に無い
+gvisor ^proc_pid_smaps_test/ # [nommu] /proc/<pid>/smaps は無い
+gvisor ^lseek_test/LseekTest\.(ProcFile|ProcStatTwice) # [nommu] ydkproc が作る /proc のファイル (meminfo、stat など) は memfd で、SEEK_END が EINVAL にならない
+gvisor ^getdents_test/GetdentsTest/\d\.PartialBuffer # [nommu] 一部が不正なバッファ (partial_bad_buffer_test と同じ)
+gvisor ^overlay_test/ # [env] overlayfs の上位層が LKL の ramfs (tmpfs) で、xattr (trusted.overlay.*) とホワイトアウトの作りが違う
+gvisor /AllSocketPairTest\.SetGet(Recv|Send)Timeout # [env] LKL の HZ は 100 (arch/lkl の Kconfig で固定) で、SO_RCVTIMEO / SO_SNDTIMEO は 10ms 単位に丸められる
+gvisor /AllSocketPairTest\.GetSocketRcvbufOption # [env] SO_RCVBUF の最小値は 2048 + sizeof(struct sk_buff) で、LKL の sk_buff の大きさが違う
+gvisor /UnixSocketPairCmsgTest\.FDPassRecvEFAULT|SendFromMmapBeyondEof # [nommu] 不正なバッファへの recvmsg で渡された fd の後始末、ファイルの終わりより先の写像からの send (SIGBUS / EFAULT にならない)
+gvisor ^socket_unix_(dgram|seqpacket)_local_test/.*Fragmented # [env] 大きい SO_SNDBUF が取れず GTEST_SKIP (LKL の net.core.wmem_max が小さい)
+gvisor ^socket_ip_udp_loopback_test/ # [hostsock] UDP は Winsock への中継。IP_TOS / IP_PKTINFO / IP_RECVORIGDSTADDR、MSG_TRUNC / MSG_PEEK の長さ、大きすぎるデータグラムは Windows の振る舞い
+gvisor ^ptrace_test/PtraceTest\.(ExecvePtraceLockStress|Prctl.*Ptracer.*|PrctlNotInherited|Trace(Non)?DescendantsAllowed|TraceNonDescendantNotAllowed|TraceParentNotAllowed|AccessVmUsesAttachCreds.*|85|GetRegSet|ExitWhenParentIsNotTracer.*)|^ptrace_test/TraceExec/ # [proc] Yama (PR_SET_PTRACER)、ptrace の資格情報の細部、レジスタの一部 (syscall の外のレジスタは ydkproc が持つ)、vfork の停止は合わせない
+gvisor ^wait_test/WaitTest\.(WaitidRusage|Wait4Rusage)|^wait_test/Waiters/WaitAnyChildTest\.WaitedChildRusage # [env] 子の CPU 時間は Windows の値で、刻み (15.6ms) のぶん 3 秒の回転が 2.9 秒台に数えられることがある
+gvisor ^proc_test/(ProcPid\.AccessDeny|ProcPidFile\.Subprocess.*|ProcSelfStat\.PopulateWriteRSS|ProcSelfFdInfo\.GetdentsDuplicates|SelfAndNumericPid/ProcSelfMapsMmapFileTest\.AnonNameFile) # [nommu] ほかのプロセスの /proc/<pid>/mem・maps、RSS の計上、無名の写像の名前は LKL の中に無い
+gvisor ^(vdso|udp_raw_socket)_test/ # [env] WSL2 のカーネルの vDSO / raw ソケットを前提にした GTEST_SKIP の差
+
+# --- Python ---
+python ^case/\.test\.test_socket\.Recvmsg(Into)?RFC3542AncillaryUDP6Test\. # [hostsock] IPV6_RECVHOPLIMIT / IPV6_RECVTCLASS の制御メッセージは Winsock の中継で渡していない (ENOPROTOOPT)
+python ^case/\.test\.test_socket\.(BasicCANTest|ISOTPTest|J1939Test)\. # [noconfig] LKL に CAN (CONFIG_CAN、ISO-TP、J1939) を入れていない
+python ^case/\.test\.test_socket\.LinuxKernelCryptoAPI\. # [noconfig] LKL に AF_ALG (CONFIG_CRYPTO_USER_API) を入れていない
+python ^case/\.test\.test_socket\.(Recvmsg|RecvmsgInto|Sendmsg)SCTPStreamTest\. # [noconfig] SCTP は LKL に入れておらず、Winsock にも無い
+python ^case/\.test\.test_ssl\.TestPreHandshakeClose\.test_preauth_data_to_tls_(client|server) # [hostsock] Windows の TCP は RST を受けると受信済みのデータを捨てる (相手が読む前に ECONNRESET。Linux は先にデータを渡す)
+go ^test/runtime\.TestPallocDataFindScavengeCandidate/PreserveHugePage # [env] huge page (THP) が無い環境では作られないサブテスト (physHugePageSize が 0)。WSL2 のカーネルには THP がある
+stress ^sockpair$ # [env] AF_UNIX の組を fd の上限 (hard 4096) まで開いて送信のバッファを埋め、1 本で約 420MB の skb を使う。LKL のメモリの既定は 256M で (WSL2 のカーネルは数 GB)、カーネルの OOM killer は ydkproc のプロセスを止められないので ENOBUFS になる (1 本なら mem=1024M で通る)
+stress ^env$ # [env] 環境変数を足し続けて、コミットの守りの残り (約 2GB) まで Windows のコミットを使い切る。Claude Code がメモリ不足とみなして試験を止めるので、結果に SKIP を先に書いて飛ばす

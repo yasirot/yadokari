@@ -1,0 +1,196 @@
+From c619ef771bd9b32d1cf4a9a6e817434903e8ea58 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:07:25 +0900
+Subject: [PATCH 30/30] lkl: read the module file into host memory
+
+The module loader reads the whole module file into vmalloc() memory
+(kernel_read_file() for finit_module, __vmalloc() for init_module).
+Without an MMU, vmalloc() is one contiguous allocation from the page
+allocator, and there is no compaction: once the page cache has
+fragmented the free memory, loading even a small module fails with
+-ENOMEM (order 6 for a 150 KB module, after compiling it). The OOM
+notifiers, which could drop the cache or grow the memory, are not
+called for costly orders.
+
+Let an architecture allocate this copy itself, with
+CONFIG_ARCH_HAS_MODULE_IMAGE_ALLOC and module_image_alloc() /
+module_image_free(). init_module_from_file() allocates the buffer
+before kernel_read_file(), which reads into a buffer it is given and
+checks the size again. LKL takes it from the host with mem_alloc.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/Kconfig                 | 10 ++++++++++
+ arch/lkl/Kconfig             |  1 +
+ arch/lkl/kernel/module.c     | 16 ++++++++++++++++
+ include/linux/moduleloader.h |  9 +++++++++
+ kernel/module/main.c         | 35 ++++++++++++++++++++++++++++++-----
+ 5 files changed, 66 insertions(+), 5 deletions(-)
+
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 0a96c14bb..f2ee910a8 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -279,6 +279,16 @@ config ARCH_HAS_SIGNAL_WAKE_UP
+ 	  application code outside the kernel and would not notice the
+ 	  signal until their next system call.
+ 
++config ARCH_HAS_MODULE_IMAGE_ALLOC
++	bool
++	help
++	  The architecture provides module_image_alloc() and
++	  module_image_free(), for the copy of the module file that the
++	  module loader reads, in place of vmalloc(). Without an MMU,
++	  vmalloc() is one contiguous allocation from the page allocator,
++	  which fails once the free memory is fragmented (there is no
++	  compaction), even for a small module.
++
+ config HAVE_DMA_CONTIGUOUS
+ 	bool
+ 
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index b7431d5a7..b6ba2c3f8 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -18,6 +18,7 @@ config LKL
+ 	select HAVE_ARCH_KASAN
+ 	select TRACING
+ 	select MODULES_USE_ELF_RELA
++	select ARCH_HAS_MODULE_IMAGE_ALLOC
+ 
+ config LKL_FUZZING
+ 	bool "LLVM fuzzing instrumentation"
+diff --git a/arch/lkl/kernel/module.c b/arch/lkl/kernel/module.c
+index 03b31594b..e4e8fe0f4 100644
+--- a/arch/lkl/kernel/module.c
++++ b/arch/lkl/kernel/module.c
+@@ -40,6 +40,22 @@ void __init execmem_init(void)
+ {
+ }
+ 
++/*
++ * The copy of the module file, which the loader frees once the module is
++ * in place. Without an MMU, vmalloc() needs free pages in one block of the
++ * size of the file, which the page cache soon leaves none of.
++ */
++void *module_image_alloc(unsigned long size)
++{
++	return lkl_ops->mem_alloc(size);
++}
++
++void module_image_free(void *image)
++{
++	if (image)
++		lkl_ops->mem_free(image);
++}
++
+ int apply_relocate_add(Elf64_Shdr *sechdrs, const char *strtab,
+ 		       unsigned int symindex, unsigned int relsec,
+ 		       struct module *me)
+diff --git a/include/linux/moduleloader.h b/include/linux/moduleloader.h
+index e395461d5..070106598 100644
+--- a/include/linux/moduleloader.h
++++ b/include/linux/moduleloader.h
+@@ -16,6 +16,15 @@
+ /* arch may override to do additional checking of ELF header architecture */
+ bool module_elf_check_arch(Elf_Ehdr *hdr);
+ 
++#ifdef CONFIG_ARCH_HAS_MODULE_IMAGE_ALLOC
++/*
++ * Allocate and free the copy of the module file that the loader reads, in
++ * place of vmalloc(). module_image_free() must accept NULL.
++ */
++void *module_image_alloc(unsigned long size);
++void module_image_free(void *image);
++#endif
++
+ /* Adjust arch-specific sections.  Return 0 on success.  */
+ int module_frob_arch_sections(Elf_Ehdr *hdr,
+ 			      Elf_Shdr *sechdrs,
+diff --git a/kernel/module/main.c b/kernel/module/main.c
+index 49b9bca9d..c358920f7 100644
+--- a/kernel/module/main.c
++++ b/kernel/module/main.c
+@@ -1957,6 +1957,19 @@ static void check_modinfo_retpoline(struct module *mod, struct load_info *info)
+ 		mod->name);
+ }
+ 
++#ifndef CONFIG_ARCH_HAS_MODULE_IMAGE_ALLOC
++/* The copy of the module file that load_module() reads. */
++static void *module_image_alloc(unsigned long size)
++{
++	return __vmalloc(size, GFP_KERNEL | __GFP_NOWARN);
++}
++
++static void module_image_free(void *image)
++{
++	vfree(image);
++}
++#endif
++
+ /* Sets info->hdr and info->len. */
+ static int copy_module_from_user(const void __user *umod, unsigned long len,
+ 				  struct load_info *info)
+@@ -1972,7 +1985,7 @@ static int copy_module_from_user(const void __user *umod, unsigned long len,
+ 		return err;
+ 
+ 	/* Suck in entire file: we'll want most of it. */
+-	info->hdr = __vmalloc(info->len, GFP_KERNEL | __GFP_NOWARN);
++	info->hdr = module_image_alloc(info->len);
+ 	if (!info->hdr)
+ 		return -ENOMEM;
+ 
+@@ -1985,7 +1998,7 @@ static int copy_module_from_user(const void __user *umod, unsigned long len,
+ 					     LOADING_MODULE, "init_module");
+ out:
+ 	if (err)
+-		vfree(info->hdr);
++		module_image_free(info->hdr);
+ 
+ 	return err;
+ }
+@@ -1995,7 +2008,7 @@ static void free_copy(struct load_info *info, int flags)
+ 	if (flags & MODULE_INIT_COMPRESSED_FILE)
+ 		module_decompress_cleanup(info);
+ 	else
+-		vfree(info->hdr);
++		module_image_free(info->hdr);
+ }
+ 
+ static int rewrite_section_headers(struct load_info *info, int flags)
+@@ -3173,18 +3186,30 @@ static int idempotent_wait_for_completion(struct idempotent *u)
+ static int init_module_from_file(struct file *f, const char __user * uargs, int flags)
+ {
+ 	struct load_info info = { };
++	loff_t size = i_size_read(file_inode(f));
+ 	void *buf = NULL;
+ 	int len;
+ 
+-	len = kernel_read_file(f, 0, &buf, INT_MAX, NULL, READING_MODULE);
++	/*
++	 * Read into a module_image_alloc() buffer. Without one (a size that
++	 * kernel_read_file() refuses), it fails before it allocates.
++	 */
++	if (size > 0 && size <= INT_MAX) {
++		buf = module_image_alloc(size);
++		if (!buf)
++			return -ENOMEM;
++	}
++	len = kernel_read_file(f, 0, &buf, buf ? size : 0, NULL,
++			       READING_MODULE);
+ 	if (len < 0) {
++		module_image_free(buf);
+ 		mod_stat_inc(&failed_kreads);
+ 		return len;
+ 	}
+ 
+ 	if (flags & MODULE_INIT_COMPRESSED_FILE) {
+ 		int err = module_decompress(&info, buf, len);
+-		vfree(buf); /* compressed data is no longer needed */
++		module_image_free(buf); /* compressed data is no longer needed */
+ 		if (err) {
+ 			mod_stat_inc(&failed_decompress);
+ 			mod_stat_add_long(len, &invalid_decompress_bytes);
+-- 
+2.53.0
+

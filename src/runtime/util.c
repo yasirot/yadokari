@@ -1,0 +1,140 @@
+/* ログ出力 (ydkproc / ydkrun / ydkd で共有) */
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <string.h>
+#include <lkl.h>
+#include <lkl_host.h>
+#include "runtime.h"
+
+int lkr_verbose;
+const char *lkr_progname = "ydkrun";
+const char *lkr_exe = "";
+
+/*
+ * Windows 11 は、窓を持たずに待っているプロセスを電力スロットリング (EcoQoS。効率コアと低いクロック) の対象に
+ * することがある。前もって起動して待たせておく ydkproc (予備) で処理が 2〜3 倍遅くなったので、明示的に外す
+ */
+void lkr_no_throttle(void)
+{
+#ifndef PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+	typedef struct {
+		ULONG Version, ControlMask, StateMask;
+	} PROCESS_POWER_THROTTLING_STATE;
+#define PROCESS_POWER_THROTTLING_EXECUTION_SPEED 1
+#define PROCESS_POWER_THROTTLING_CURRENT_VERSION 1
+#endif
+	PROCESS_POWER_THROTTLING_STATE st = {PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+					     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
+	typedef BOOL(WINAPI * fn_t)(HANDLE, int, void *, DWORD);
+	fn_t f = (fn_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetProcessInformation");
+	if (f)
+		f(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st, sizeof st);
+}
+
+/*
+ * 標準出力か標準エラーが Windows のコンソールなら、終わるまでコンソールの出力のコードページを UTF-8 にする。
+ * メッセージは UTF-8 なので、コンソールが CP932 などのままだと使い方の表示やログが文字化けする
+ */
+static UINT saved_out_cp;
+
+static void restore_out_cp(void)
+{
+	if (saved_out_cp)
+		SetConsoleOutputCP(saved_out_cp);
+}
+
+void lkr_console_utf8(void)
+{
+	DWORD m;
+	if (saved_out_cp || !(GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &m) ||
+			      GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &m)))
+		return;
+	UINT cp = GetConsoleOutputCP();
+	if (cp == CP_UTF8)
+		return;
+	saved_out_cp = cp;
+	SetConsoleOutputCP(CP_UTF8);
+	atexit(restore_out_cp);
+}
+
+/*
+ * 環境変数 YDK_LOGTIME を1度だけ調べる。msvcrt の getenv は名前をロケールの照合 (kernel32 の NLS) で比べ、
+ * 照合表は最初に使ったときに読み込まれる。fork の子 (RtlCloneUserProcess の複製) で初めて使うと読み込みに
+ * 失敗して不正な番地を読み、例外の記録 (lkr_log) の中でまた例外になって処理用のスタックを使い切った。
+ * ydkproc は起動時に呼ぶ (子は結果を引き継ぐ)
+ */
+static int logtime = -1;
+
+void lkr_log_init(void)
+{
+	if (logtime < 0)
+		logtime = getenv("YDK_LOGTIME") != NULL;
+}
+
+void lkr_log(const char *fmt, ...)
+{
+	char buf[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	int n;
+	lkr_log_init();
+	if (logtime) {
+		/* 時刻 (ミリ秒、マシンの起動から) を付ける。プロセスをまたいで比べられる */
+		LARGE_INTEGER c, f;
+		QueryPerformanceCounter(&c);
+		QueryPerformanceFrequency(&f);
+		n = snprintf(buf, sizeof buf, "%.3f %s: ", (double)c.QuadPart * 1000.0 / (double)f.QuadPart, lkr_progname);
+	} else {
+		n = snprintf(buf, sizeof buf, "%s: ", lkr_progname);
+	}
+	n += vsnprintf(buf + n, sizeof buf - n, fmt, ap);
+	va_end(ap);
+	if (n > (int)sizeof buf - 2)
+		n = sizeof buf - 2;
+	buf[n++] = '\n';
+	DWORD w;
+	WriteFile(GetStdHandle(STD_ERROR_HANDLE), buf, n, &w, NULL);
+}
+
+/* NtQueryInformationProcess(ProcessVmCounters) の VM_COUNTERS_EX2 */
+struct vm_counters {
+	SIZE_T peak_virtual, virtual_size;
+	ULONG page_faults;
+	SIZE_T peak_ws, ws, quota_peak_paged, quota_paged, quota_peak_nonpaged, quota_nonpaged, pagefile, peak_pagefile,
+		private_usage, private_ws, shared_commit;
+};
+
+/*
+ * Windows のプロセスのメモリを、Linux の /proc/<pid>/stat、statm、status の形 (patches/lkl/0034 の struct lkl_task_mem)
+ * にする。仮想の大きさは予約を含む (Linux の VmSize も PROT_NONE の写像を含む)。共有の常駐は作業セットのうち
+ * プライベートでないもの (DLL、写したファイル、共有の区画)、data はプライベートのコミット
+ */
+int win_task_mem(HANDLE proc, struct lkl_task_mem *mem)
+{
+	typedef LONG(NTAPI *QueryFn)(HANDLE, int, void *, ULONG, ULONG *);
+	static QueryFn query;
+	if (!query)
+		query = (QueryFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+	if (!query)
+		return -38; /* ENOSYS */
+	struct vm_counters vm = {0};
+	LONG st = query(proc, 3 /* ProcessVmCounters */, &vm, sizeof vm, NULL);
+	if (st < 0) {
+		/* VM_COUNTERS_EX2 の無い Windows: 作業セットのどれだけがプライベートかは分からない */
+		memset(&vm, 0, sizeof vm);
+		st = query(proc, 3, &vm, offsetof(struct vm_counters, private_ws), NULL);
+		vm.private_ws = vm.ws;
+	}
+	if (st < 0)
+		return -3; /* ESRCH */
+	mem->vsize = vm.virtual_size;
+	mem->vpeak = vm.peak_virtual;
+	mem->rss = vm.ws;
+	mem->hwm = vm.peak_ws;
+	mem->rss_shared = vm.ws > vm.private_ws ? vm.ws - vm.private_ws : 0;
+	mem->data = vm.private_usage;
+	return 0;
+}

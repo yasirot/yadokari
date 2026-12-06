@@ -1,0 +1,45 @@
+#!/bin/sh
+# Docker Hub からイメージの層 (tar.gz) を取る (tools/image/dockerhub-pull.py と同じ手順を curl と jq で)。
+#   ydk-docker-pull イメージ[:タグ] 出力ディレクトリ
+# linux/amd64 の層を 出力ディレクトリ/<ダイジェスト>.tar.gz に置き、層のパスを下から順に1行ずつ出す。
+# 層は sha256 で確かめる
+set -eu
+REF=$1
+OUT=$2
+REGISTRY=https://registry-1.docker.io
+ACCEPT='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+name=${REF%%:*}
+tag=latest
+case $REF in *:*) tag=${REF#*:} ;; esac
+case $name in */*) ;; *) name=library/$name ;; esac
+
+token=$(curl -fsSL --retry 3 "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$name:pull" | jq -r .token)
+get() {
+	curl -fsSL --retry 3 -H "Authorization: Bearer $token" -H "Accept: $ACCEPT" "$@"
+}
+man=$(get "$REGISTRY/v2/$name/manifests/$tag") || { echo "ydk-docker-pull: $REF が見つかりません" >&2; exit 1; }
+if [ "$(echo "$man" | jq 'has("manifests")')" = true ]; then
+	# マルチアーキテクチャの一覧から linux/amd64 を選ぶ
+	dig=$(echo "$man" | jq -r '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")][0].digest')
+	if [ -z "$dig" ] || [ "$dig" = null ]; then
+		echo "ydk-docker-pull: $REF に linux/amd64 がありません" >&2
+		exit 1
+	fi
+	man=$(get "$REGISTRY/v2/$name/manifests/$dig")
+fi
+mkdir -p "$OUT"
+for dig in $(echo "$man" | jq -r '.layers[].digest'); do
+	case $dig in sha256:*) ;; *) echo "ydk-docker-pull: 知らないダイジェスト: $dig" >&2; exit 1 ;; esac
+	hex=${dig#sha256:}
+	path=$OUT/$hex.tar.gz
+	if [ ! -f "$path" ]; then
+		get -L -o "$path.part" "$REGISTRY/v2/$name/blobs/$dig"
+		if [ "$(sha256sum "$path.part" | cut -d' ' -f1)" != "$hex" ]; then
+			rm -f "$path.part"
+			echo "ydk-docker-pull: ダイジェストが合いません: $dig" >&2
+			exit 1
+		fi
+		mv "$path.part" "$path"
+	fi
+	echo "$path"
+done

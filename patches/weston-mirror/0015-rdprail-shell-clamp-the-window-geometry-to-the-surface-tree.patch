@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Tue, 1 Dec 2026 16:30:00 +0900
+Subject: [PATCH] rdprail-shell: clamp the window geometry to the surface tree
+
+shell_backend_get_window_geometry() clamped the window geometry to the size of the main surface. Waydroid's window is a main surface that only shows a background (a 1x1 buffer stretched by wp_viewport to the size the window had when it was created) and Android's screen in a subsurface, and its xdg window geometry is the size of Android's screen. When the screen grew larger than the background, the geometry was cut to the background: a maximized window became as narrow as the background and cut the screen's right side, and a restored window was asked for the wrong height (the backend adds the difference between the surface and the geometry to the size it asks for, and request_window_snap() subtracts the difference from the unclamped geometry).
+
+Clamp to the bounding box of the surface and its subsurfaces. Without subsurfaces the box is the main surface, as before.
+---
+ rdprail-shell/shell.c | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/rdprail-shell/shell.c b/rdprail-shell/shell.c
+--- a/rdprail-shell/shell.c
++++ b/rdprail-shell/shell.c
+@@ -4896,20 +4896,28 @@
+ 	struct weston_desktop_surface *desktop_surface =
+ 		weston_surface_get_desktop_surface(surface);
+ 	if (desktop_surface) {
++		/* Clamp the geometry to the surface and its subsurfaces, not
++		 * to the main surface alone: a client may draw its window in a
++		 * subsurface that is larger than the main surface (Waydroid's
++		 * main surface is a background that keeps the size the window
++		 * was created with, and Android's screen is a subsurface).
++		 * Without subsurfaces the box is the main surface, as before. */
++		struct weston_geometry box = weston_surface_get_bounding_box(surface);
++		int32_t right = box.x + box.width, bottom = box.y + box.height;
++
+ 		*geometry = weston_desktop_surface_get_geometry(desktop_surface);
+-		/* clamp geometry to surface size */
+ 		if (geometry->x < 0)
+ 			geometry->x = 0;
+ 		if (geometry->y < 0)
+ 			geometry->y = 0;
+ 		if (geometry->width == 0)
+ 			geometry->width = surface->width;
+-		else if (geometry->width > (geometry->x + surface->width))
+-			geometry->width = (geometry->x + surface->width);
++		else if (geometry->width > (geometry->x + right))
++			geometry->width = (geometry->x + right);
+ 		if (geometry->height == 0)
+ 			geometry->height = surface->height;
+-		else if (geometry->height > (geometry->y + surface->height))
+-			geometry->height = (geometry->y + surface->height);
++		else if (geometry->height > (geometry->y + bottom))
++			geometry->height = (geometry->y + bottom);
+ 	} else {
+ 		geometry->x = 0;
+ 		geometry->y = 0;
+-- 
+2.43.0
+

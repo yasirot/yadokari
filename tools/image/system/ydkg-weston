@@ -1,0 +1,95 @@
+#!/bin/sh
+# Weston の RDP バックエンドを起動する (ydk --desktop weston / rail と gui = rail が ydk --system で動かす。
+# src/ydk/desktop.c)。root で動かし、weston は ydkg で動かす。ログは /run/ydkg/weston.log
+#   ydkg-weston [幅x高さ]      デスクトップの形 (Debian の Weston 14 の desktop-shell。ydkrdp.exe の窓 1 枚に出す)
+#   ydkg-weston -r             アプリ単位の窓の形 (RAIL。/opt/ydkg-rail の weston-mirror と rdprail-shell。
+#                              ydkrdp.exe -r が Linux の窓を 1 枚ずつ Windows の窓に出す。internal/gui.md)
+# どちらも同じ RDP のポート、Wayland と X のソケットを使うので、同時には 1 つだけ。動いている形は
+# /run/ydkg/weston.mode に書く。同じ形が動いていれば何もせず、違う形が動いていれば終了コード 3 で終わる
+# (ydkd を起動し直すと止まる)。Weston は別のセッションで動かして、この台本は終わる。-r は Xwayland が待ち受けを
+# 始めるまで待ってから終わる
+# Weston の RDP には認証が無いので、ydkd が用意した Windows から見えないネットワーク名前空間 (/run/ydkg/rdp-netns) の
+# 127.0.0.1:3390 で待つ。Windows の 127.0.0.1:3390 は ydkd が待ち、ydkd と同じ Windows のユーザーのプロセスだけを
+# ここに中継する (src/ydkd/rdp.c)
+# Wayland のソケットは /mnt/ydkg/runtime-dir/wayland-0 (ydkd がユーザーのディストリのセッションに WAYLAND_DISPLAY を
+# 付ける)。Xwayland のソケットは /tmp/.X11-unix (ユーザーのディストリと同じもの)
+set -eu
+mode=desktop
+if [ "${1:-}" = -r ]; then
+	mode=rail
+	shift
+fi
+size=${1:-1600x900}
+H=/run/ydkg
+R=/mnt/ydkg/runtime-dir
+N=$H/rdp-netns
+M=$H/weston.mode
+RAIL=/opt/ydkg-rail
+if pgrep -x weston >/dev/null; then
+	running=$(cat "$M" 2>/dev/null || echo desktop)
+	if [ "$running" = "$mode" ]; then
+		exit 0
+	fi
+	echo "ydkg-weston: $running の形の Weston が動いています ($mode の形にするには、ydkd を起動し直してください)" >&2
+	exit 3
+fi
+if [ ! -e "$N" ]; then
+	echo "ydkg-weston: $N がありません (ydkd が RDP の名前空間を用意できませんでした。ydkd のログを見てください)" >&2
+	exit 1
+fi
+if [ $mode = rail ] && [ ! -x $RAIL/bin/weston ]; then
+	echo "ydkg-weston: $RAIL がありません (system.img を tools/build/ydkg-rail.sh の後で作り直してください)" >&2
+	exit 1
+fi
+mkdir -p "$H"
+chown ydkg:ydkg "$H"
+# RDP の TLS の鍵。mstsc の「今後確認しない」が効くよう、名前は 127.0.0.1 にし、ydkd が用意する /mnt/ydkg/state
+# (Windows の %LOCALAPPDATA%\ydk\ydkg) に残して使い回す。そこが無ければ /run に毎回作る
+K=$H
+if [ -d /mnt/ydkg/state ] && [ -w /mnt/ydkg/state ]; then
+	K=/mnt/ydkg/state
+fi
+if [ ! -s "$K/rdp.key" ] || [ ! -s "$K/rdp.crt" ]; then
+	openssl req -x509 -newkey rsa:2048 -nodes -keyout "$K/rdp.key" -out "$K/rdp.crt" -days 3650 \
+		-subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 2>/dev/null
+	chmod 600 "$K/rdp.key"
+	chown ydkg:ydkg "$K/rdp.key" "$K/rdp.crt"
+fi
+echo $mode > "$M"
+L=$H/weston.log
+# Weston は新しいセッションにして、ydk --system のセッションが終わっても動き続けるようにする (背景のジョブは
+# プロセスグループの長ではないので、setsid は fork せず $! がそのまま Weston になる)。この台本は前で動かし、
+# 違う形が動いているときの終了コードを ydk に返す
+as_ydkg() {
+	setsid nsenter --net="$N" setpriv --reuid=ydkg --regid=ydkg --init-groups env -i HOME="$H" XDG_RUNTIME_DIR="$R" \
+		"$@" </dev/null >>"$L" 2>&1 &
+}
+if [ $mode = desktop ]; then
+	as_ydkg PATH=/usr/bin:/bin \
+		weston --backend=rdp --address=127.0.0.1 --port=3390 --rdp-tls-cert="$K/rdp.crt" --rdp-tls-key="$K/rdp.key" \
+		--xwayland --socket=wayland-0 --width="${size%x*}" --height="${size#*x}"
+	exit 0
+fi
+# RAIL: VAIL (WSLg の共有メモリ) が無いので画面は RDP で送る (patches/weston-mirror で、変わった画素だけを Planar で
+# 圧縮して送る)。音は pulseaudio (ydkg-init) が出すので RDP では送らない。スタートメニューの一覧 (RDPAPPLIST) は
+# ydkrdp.exe が受けないので送らない。分数の倍率 (WESTON_RDP_FRACTIONAL_HI_DPI_SCALING) は使わない (RDP の ActiveX が
+# 拡大しないので窓と絵がずれる。HiDPI は ydk が GDK_DPI_SCALE などで渡す。internal/gui.md)
+off=$(stat -c %s "$L" 2>/dev/null || echo 0)
+as_ydkg PATH=$RAIL/bin:/usr/bin:/bin \
+	WESTON_RDP_SHARED_MEMORY=false WESTON_RDP_COPY_WARNING_TITLE=false \
+	WESTON_RDP_AUDIO_PLAYBACK=false WESTON_RDP_AUDIO_CAPTURE=false WESTON_RDP_APPLIST=false \
+	$RAIL/bin/weston --backend=rdp-backend.so --shell=rdprail-shell.so --xwayland --socket=wayland-0 \
+	--address=127.0.0.1 --port=3390 --rdp-tls-cert="$K/rdp.crt" --rdp-tls-key="$K/rdp.key"
+pid=$!
+# ydk はこの後すぐアプリを動かす。ydkd はソケットがあるときだけ WAYLAND_DISPLAY と DISPLAY を付けるので、Xwayland の
+# 待ち受けまで待つ。/tmp/.X11-unix はユーザーのディストリのディスクにあり、前の X0 が残っていることがあるので、
+# ソケットではなく、今回のログに出る行で見る
+i=0
+until tail -c +$((off + 1)) "$L" | grep -q 'xserver listening on display'; do
+	i=$((i + 1))
+	if [ $i -gt 100 ] || ! kill -0 $pid 2>/dev/null; then
+		echo "ydkg-weston: Weston が起動しません ($L を見てください)" >&2
+		exit 1
+	fi
+	sleep 0.1
+done

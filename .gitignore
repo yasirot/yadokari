@@ -1,0 +1,11 @@
+# ビルド生成物 (実行ファイル、rootfs イメージ、LKL のビルド結果)
+/build/
+*.img
+*.o
+*.exe
+*.tmp
+# 公開に出したくない語の一覧など、手元だけのもの (tools/export-public.ps1 が読む)
+/download/
+# Python のキャッシュ
+__pycache__/
+*.pyc

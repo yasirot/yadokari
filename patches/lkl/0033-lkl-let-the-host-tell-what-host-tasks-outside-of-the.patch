@@ -1,0 +1,458 @@
+From edece7858dee95c4480d5f313bbb8e3b54e904f9 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:28:03 +0900
+Subject: [PATCH 33/34] lkl: let the host tell what host tasks outside of the
+ kernel do
+
+A host task whose system call returned waits in the kernel, in
+TASK_UNINTERRUPTIBLE, until its host thread enters the kernel again
+(thread_sched_jb()). Every thread of the application that ran its own code
+or waited in the host, for a futex the host implements for instance, was
+then in an uninterruptible sleep: D in /proc, and counted in the load
+average, which went up to the number of threads (49 with an idle desktop).
+The task that stayed current after its system call, and idle_host_task
+when the CPU was idle, counted as running instead.
+
+Park the task with TASK_IDLE, which is not counted in the load average,
+and remember that it is outside of the kernel. Add
+CONFIG_ARCH_HAS_OUTSIDE_TASKS for the state that /proc shows and for the
+runnable tasks that the scheduler does not see:
+
+- arch_task_state_index(): /proc/<pid>/stat and status show a host task
+  outside of the kernel as running or sleeping, as the new optional host
+  operation task_state(pid) tells (sleeping without it);
+- arch_nr_running_outside(): the load average and the running tasks of
+  /proc/stat and /proc/loadavg add the host tasks that run in the host
+  (the new optional host operation task_nr_running()) and the host
+  threads that wait for the CPU to enter the kernel, and no longer count
+  idle_host_task or a host task that stayed current outside of the
+  kernel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/Kconfig                         | 10 +++
+ arch/lkl/Kconfig                     |  1 +
+ arch/lkl/include/asm/cpu.h           |  1 +
+ arch/lkl/include/asm/sched.h         |  9 ++-
+ arch/lkl/include/asm/thread_info.h   |  5 ++
+ arch/lkl/include/uapi/asm/host_ops.h | 16 +++++
+ arch/lkl/kernel/cpu.c                |  9 +++
+ arch/lkl/kernel/threads.c            | 45 ++++++++++++++
+ fs/proc/array.c                      |  9 +++
+ include/linux/sched/stat.h           |  9 +++
+ kernel/sched/core.c                  |  8 ++-
+ kernel/sched/loadavg.c               |  1 +
+ tools/lkl/tests/boot.c               | 91 ++++++++++++++++++++++++++++
+ 13 files changed, 210 insertions(+), 4 deletions(-)
+
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 0a96c14bb..a4891be20 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -270,6 +270,16 @@ config TRACE_IRQFLAGS_NMI_SUPPORT
+ config HAVE_ARCH_TRACEHOOK
+ 	bool
+ 
++config ARCH_HAS_OUTSIDE_TASKS
++	bool
++	help
++	  User tasks may run outside of the kernel in a way the scheduler
++	  does not see: LKL runs the code of its host tasks in the host,
++	  while the task waits in the kernel. The architecture provides
++	  arch_task_state_index(), the state /proc shows for a task, and
++	  arch_nr_running_outside(), the number of such tasks that run,
++	  for the load average and the running tasks in /proc.
++
+ config ARCH_HAS_SIGNAL_WAKE_UP
+ 	bool
+ 	help
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 4b9cfe21d..27f71934d 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -4,6 +4,7 @@ config LKL
+ 	select ARCH_THREAD_STACK_ALLOCATOR
+ 	select ARCH_HAS_TASK_CMDLINE
+ 	select ARCH_HAS_SIGNAL_WAKE_UP
++	select ARCH_HAS_OUTSIDE_TASKS
+ 	select GENERIC_ATOMIC64
+ 	select GENERIC_HWEIGHT
+ 	select FLATMEM
+diff --git a/arch/lkl/include/asm/cpu.h b/arch/lkl/include/asm/cpu.h
+index f90e32093..0a53590ad 100644
+--- a/arch/lkl/include/asm/cpu.h
++++ b/arch/lkl/include/asm/cpu.h
+@@ -10,5 +10,6 @@ void lkl_cpu_wait_shutdown(void);
+ void lkl_cpu_change_owner(lkl_thread_t owner);
+ void lkl_cpu_set_irqs_pending(void);
+ void lkl_cpu_steal_init(void);
++unsigned int lkl_cpu_waiters(void);
+ 
+ #endif /* _ASM_LKL_CPU_H */
+diff --git a/arch/lkl/include/asm/sched.h b/arch/lkl/include/asm/sched.h
+index dbae8d481..6e8b2bd07 100644
+--- a/arch/lkl/include/asm/sched.h
++++ b/arch/lkl/include/asm/sched.h
+@@ -9,7 +9,14 @@ static inline void thread_sched_jb(void)
+ {
+ 	if (test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD)) {
+ 		set_ti_thread_flag(current_thread_info(), TIF_SCHED_JB);
+-		set_current_state(TASK_UNINTERRUPTIBLE);
++		/*
++		 * The host thread goes back to host code, and the task waits
++		 * until it enters the kernel again. That is no uninterruptible
++		 * sleep: TASK_IDLE keeps it out of the load average, and
++		 * /proc asks the host what the task does meanwhile.
++		 */
++		current_thread_info()->outside = true;
++		set_current_state(TASK_IDLE);
+ 		lkl_ops->jmp_buf_set(&current_thread_info()->sched_jb,
+ 				     schedule);
+ 		/*
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index 139b09f89..25cd6820b 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -36,6 +36,11 @@ struct thread_info {
+ 	bool jb_on_dead;	/* take sched_jb only once the task is dead */
+ 	void *jb_arg;		/* argument of the function run from sched_jb */
+ 	bool dead;
++	/*
++	 * A host task outside of the kernel: its host thread runs host code (see
++	 * arch_task_state_index())
++	 */
++	bool outside;
+ 	lkl_thread_t tid;
+ 	struct task_struct *prev_sched;
+ 	unsigned long stackend;
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 4ccab3b57..ef7c5f800 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -254,6 +254,19 @@ struct lkl_hostfs_ops;
+  * image and from every other module_alloc memory. Returns NULL on failure.
+  * Without it, modules cannot be loaded
+  * @module_free - free memory that module_alloc returned
++ *
++ * @task_state - optional; whether the host task @pid (a thread id in the
++ * initial pid namespace), which is outside of the kernel, runs in the host
++ * (1: it runs application code or waits for the CPU of the host) or waits
++ * there (0: e.g. for a futex that the host implements); negative when the host
++ * does not know the task. The kernel does not see what the host thread of
++ * the task does meanwhile; without it, such tasks show as sleeping in /proc.
++ * May be called with locks held: it must not block or call back into LKL
++ *
++ * @task_nr_running - optional; the number of host tasks outside of the kernel
++ * that run in the host (those for which task_state() returns 1). They count
++ * in the load average and as running in /proc/stat and /proc/loadavg. Called
++ * from the timer interrupt: it must not block or call back into LKL
+  */
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+@@ -331,6 +344,9 @@ struct lkl_host_operations {
+ 
+ 	void *(*module_alloc)(unsigned long size);
+ 	void (*module_free)(void *addr);
++
++	int (*task_state)(int pid);
++	int (*task_nr_running)(void);
+ };
+ 
+ /*
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index ce3bf672f..939baaffc 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -91,6 +91,12 @@ static void cpu_free_end(void)
+ 	}
+ }
+ 
++/* host threads that wait in lkl_cpu_get() to enter the kernel */
++unsigned int lkl_cpu_waiters(void)
++{
++	return READ_ONCE(cpu.sleepers);
++}
++
+ void lkl_cpu_steal_init(void)
+ {
+ 	static_key_slow_inc(&paravirt_steal_enabled);
+@@ -191,6 +197,9 @@ void lkl_cpu_put(void)
+ 
+ 	cpu.owner = 0;
+ 	cpu.free_since = sched_clock();
++	/* the system call of a host task returned, and it stays current */
++	if (test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD))
++		current_thread_info()->outside = true;
+ 
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 209010ed6..b405860f5 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -5,6 +5,7 @@
+ #include <linux/slab.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/signal.h>
++#include <linux/sched/stat.h>
+ #include <asm/host_ops.h>
+ #include <asm/cpu.h>
+ #include <asm/sched.h>
+@@ -208,6 +209,48 @@ void arch_signal_wake_up(struct task_struct *t)
+ 		lkl_ops->signal_wake_up(task_pid_nr(t));
+ }
+ 
++/* @t is a host task of the application outside of the kernel */
++static bool host_task_outside(struct task_struct *t)
++{
++	return test_tsk_thread_flag(t, TIF_HOST_THREAD) &&
++	       !(t->flags & PF_KTHREAD) && task_thread_info(t)->outside &&
++	       !t->exit_state;
++}
++
++/*
++ * The state of @t in /proc, as an index of the state names (0 is R, 1 is S),
++ * or -1 for the state the scheduler knows. A host task outside of the kernel
++ * waits for its host thread to enter the kernel again (TASK_IDLE), but the
++ * host thread runs or waits in the host meanwhile: ask the host.
++ */
++int arch_task_state_index(struct task_struct *t)
++{
++	if (!host_task_outside(t))
++		return -1;
++	return lkl_ops->task_state && lkl_ops->task_state(task_pid_nr(t)) > 0 ?
++		       0 : 1;
++}
++
++/*
++ * Runnable tasks that the scheduler does not count (or counts wrongly) on a
++ * CPU whose current task is @curr: host tasks that run in the host, outside
++ * of the kernel (the host counts them), and host threads that wait for the CPU
++ * to enter the kernel. @curr is counted as running, but it is not when it is
++ * idle_host_task, or a host task that stayed current after its system call
++ * (lkl_cpu_put()): only the host knows whether that one runs.
++ */
++long arch_nr_running_outside(struct task_struct *curr)
++{
++	long n = lkl_cpu_waiters();
++
++	if (curr && task_is_running(curr) &&
++	    (is_idle_host_task(curr) || host_task_outside(curr)))
++		n--;
++	if (lkl_ops->task_nr_running)
++		n += lkl_ops->task_nr_running();
++	return n;
++}
++
+ int host_task_stub(void *unused)
+ {
+ 	return 0;
+@@ -219,6 +262,7 @@ void switch_to_host_task(struct task_struct *task)
+ 		return;
+ 
+ 	task_thread_info(task)->tid = lkl_ops->thread_self();
++	task_thread_info(task)->outside = false;
+ 
+ 	if (current == task)
+ 		return;
+@@ -257,6 +301,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 	struct thread_info *ti = task_thread_info(p);
+ 	struct thread_bootstrap_arg *tba;
+ 
++	ti->outside = false;
+ 	if ((int (*)(void *))esp == host_task_stub) {
+ 		set_ti_thread_flag(ti, TIF_HOST_THREAD);
+ 		return 0;
+diff --git a/fs/proc/array.c b/fs/proc/array.c
+index 34a47fb0c..fe6477ed9 100644
+--- a/fs/proc/array.c
++++ b/fs/proc/array.c
+@@ -64,6 +64,7 @@
+ #include <linux/mman.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/numa_balancing.h>
++#include <linux/sched/stat.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/cputime.h>
+@@ -142,6 +143,14 @@ static const char * const task_state_array[] = {
+ static inline const char *get_task_state(struct task_struct *tsk)
+ {
+ 	BUILD_BUG_ON(1 + ilog2(TASK_REPORT_MAX) != ARRAY_SIZE(task_state_array));
++#ifdef CONFIG_ARCH_HAS_OUTSIDE_TASKS
++	{
++		int i = arch_task_state_index(tsk);
++
++		if (i >= 0)
++			return task_state_array[i];
++	}
++#endif
+ 	return task_state_array[task_state_index(tsk)];
+ }
+ 
+diff --git a/include/linux/sched/stat.h b/include/linux/sched/stat.h
+index 0108a38bb..a79ddf7ae 100644
+--- a/include/linux/sched/stat.h
++++ b/include/linux/sched/stat.h
+@@ -18,6 +18,15 @@ extern int nr_threads;
+ DECLARE_PER_CPU(unsigned long, process_counts);
+ extern int nr_processes(void);
+ extern unsigned int nr_running(void);
++#ifdef CONFIG_ARCH_HAS_OUTSIDE_TASKS
++long arch_nr_running_outside(struct task_struct *curr);
++int arch_task_state_index(struct task_struct *tsk);
++#else
++static inline long arch_nr_running_outside(struct task_struct *curr)
++{
++	return 0;
++}
++#endif
+ extern bool single_task_running(void);
+ extern unsigned int nr_iowait(void);
+ extern unsigned int nr_iowait_cpu(int cpu);
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 9f8ab0a28..83b7da495 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -5339,12 +5339,14 @@ context_switch(struct rq *rq, struct task_struct *prev,
+  */
+ unsigned int nr_running(void)
+ {
+-	unsigned int i, sum = 0;
++	unsigned int i;
++	long sum = 0;
+ 
+ 	for_each_online_cpu(i)
+-		sum += cpu_rq(i)->nr_running;
++		sum += cpu_rq(i)->nr_running +
++		       arch_nr_running_outside(cpu_rq(i)->curr);
+ 
+-	return sum;
++	return sum > 0 ? sum : 0;
+ }
+ 
+ /*
+diff --git a/kernel/sched/loadavg.c b/kernel/sched/loadavg.c
+index c48900b85..77f32466b 100644
+--- a/kernel/sched/loadavg.c
++++ b/kernel/sched/loadavg.c
+@@ -81,6 +81,7 @@ long calc_load_fold_active(struct rq *this_rq, long adjust)
+ 
+ 	nr_active = this_rq->nr_running - adjust;
+ 	nr_active += (int)this_rq->nr_uninterruptible;
++	nr_active += arch_nr_running_outside(this_rq->curr);
+ 
+ 	if (nr_active != this_rq->calc_load_active) {
+ 		delta = nr_active - this_rq->calc_load_active;
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index 5577e776b..4c9b84e40 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -1402,6 +1402,96 @@ static int lkl_test_host_task_steal(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++/* the state (field 3) of the stat file @path */
++static char proc_state(const char *path)
++{
++	char buf[1024], *p;
++
++	if (proc_read(path, buf, sizeof(buf)) <= 0)
++		return 0;
++	p = strrchr(buf, ')');
++	return p && p[1] == ' ' ? p[2] : 0;
++}
++
++static long outside_tid;
++static int outside_stop;
++
++static void outside_thread(void *unused)
++{
++	__atomic_store_n(&outside_tid, lkl_sys_gettid(), __ATOMIC_RELEASE);
++	while (!__atomic_load_n(&outside_stop, __ATOMIC_ACQUIRE))
++		;
++}
++
++static int outside_state(int pid)
++{
++	return pid == outside_tid ? 1 : -1;
++}
++
++static int outside_nr_running(void)
++{
++	return 5;
++}
++
++/* the running tasks in /proc/loadavg ("0.00 0.00 0.00 running/total ...") */
++static long proc_loadavg_running(void)
++{
++	char buf[128], *p;
++
++	if (proc_read("/proc/loadavg", buf, sizeof(buf)) <= 0)
++		return -1;
++	p = strrchr(buf, '/');
++	while (p && p > buf && p[-1] != ' ')
++		p--;
++	return p ? strtol(p, NULL, 10) : -1;
++}
++
++/*
++ * A host task outside of the kernel waits for its host thread to enter the
++ * kernel again: it is not in an uninterruptible sleep (D), nor in the load
++ * average. The host tells whether it runs.
++ */
++static int lkl_test_host_task_outside(void)
++{
++	char path[64];
++	lkl_thread_t tid;
++	long running;
++	int ret = TEST_FAILURE;
++
++	outside_tid = 0;
++	outside_stop = 0;
++	tid = lkl_host_ops.thread_create(outside_thread, NULL);
++	SHM_CHECK(tid != 0, 1);
++	while (!__atomic_load_n(&outside_tid, __ATOMIC_ACQUIRE))
++		;
++	snprintf(path, sizeof(path), "/proc/%ld/stat", outside_tid);
++	if (proc_state(path) != 'S') {
++		lkl_test_logf("state without the host: %c\n", proc_state(path));
++		goto out;
++	}
++	running = proc_loadavg_running();
++	lkl_host_ops.task_state = outside_state;
++	lkl_host_ops.task_nr_running = outside_nr_running;
++	if (proc_state(path) != 'R') {
++		lkl_test_logf("state with the host: %c\n", proc_state(path));
++		goto out;
++	}
++	/* a kernel thread may become runnable meanwhile */
++	if (proc_loadavg_running() < running + 4 ||
++	    proc_loadavg_running() > running + 6) {
++		lkl_test_logf("running: %ld, then %ld\n", running,
++			      proc_loadavg_running());
++		goto out;
++	}
++	ret = TEST_SUCCESS;
++out:
++	lkl_host_ops.task_state = NULL;
++	lkl_host_ops.task_nr_running = NULL;
++	__atomic_store_n(&outside_stop, 1, __ATOMIC_RELEASE);
++	lkl_host_ops.thread_join(tid);
++	return ret;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -1674,6 +1764,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(host_shm),
+ 	LKL_TEST(host_file),
+ 	LKL_TEST(host_task_steal),
++	LKL_TEST(host_task_outside),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

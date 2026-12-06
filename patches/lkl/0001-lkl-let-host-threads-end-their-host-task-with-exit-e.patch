@@ -1,0 +1,246 @@
+From 0543679e1f768d51800e63fbe4927535f4b79b87 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 11:37:17 +0900
+Subject: [PATCH 01/27] lkl: let host threads end their host task with
+ exit()/exit_group()
+
+A host task that runs exit() or exit_group() dies inside the system
+call. When it is switched out for the last time, __switch_to() waits on
+the scheduling semaphore of the dead task, which is never signalled for
+host threads, so the host thread blocks forever. The only supported way
+to end a host task so far is to terminate the host thread and let
+del_host_task() run do_exit(0), which cannot report an exit status.
+
+Run exit() and exit_group() the same way del_host_task() runs
+do_exit(): mark the task with TIF_SCHED_JB and run the system call from
+jmp_buf_set(), so that the dying task jumps back to the host thread.
+lkl_syscall() then returns 0 to the host thread, which no longer has a
+host task; the CPU has already been handed over to the next task.
+
+A task may be switched out before it is dead, though: do_exit() can
+sleep or be preempted, e.g. by cond_resched() in might_sleep() while
+exit_task_work() releases the task's files, which happens for tasks that
+are not kernel threads because fput() defers the release to task work
+for them. Jumping back then would leave the task half-exited, on a stack
+that the host thread goes on to reuse, and the task would never become
+a zombie, so its parent's wait4() would block forever. Mark these jumps
+(here and in del_host_task()) with a new thread_info flag, jb_on_dead,
+and take them in __switch_to() only when the task is TASK_DEAD. Until
+then the host thread waits on its scheduling semaphore as usual, so that
+the task can be scheduled again to finish exiting.
+
+This lets applications that model processes with host tasks (e.g. via
+new_thread_group_leader) end them with an exit status that the parent
+can collect with wait4(). host0 keeps the previous behaviour.
+
+Add a boot test that exits a new thread group leader with a status and
+reaps it with wait4().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ arch/lkl/include/asm/thread_info.h |  1 +
+ arch/lkl/kernel/syscalls.c         | 37 +++++++++++++++++++
+ arch/lkl/kernel/threads.c          | 16 +++++++--
+ tools/lkl/tests/boot.c             | 58 ++++++++++++++++++++++++++++++
+ 4 files changed, 110 insertions(+), 2 deletions(-)
+
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index 1b23d96c7..1b9c79256 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -31,6 +31,7 @@ struct thread_info {
+ 	int preempt_count;
+ 	struct lkl_sem *sched_sem;
+ 	struct lkl_jmp_buf sched_jb;
++	bool jb_on_dead;	/* take sched_jb only once the task is dead */
+ 	bool dead;
+ 	lkl_thread_t tid;
+ 	struct task_struct *prev_sched;
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index cd4431ff2..66ce045bf 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -97,12 +97,42 @@ static void del_host_task(void *arg)
+ 
+ 	switch_to_host_task(task);
+ 	host_task_id--;
++	ti->jb_on_dead = true;
+ 	set_ti_thread_flag(ti, TIF_SCHED_JB);
+ 	lkl_ops->jmp_buf_set(&ti->sched_jb, exit_task);
+ }
+ 
+ static struct lkl_tls_key *task_key;
+ 
++/* The exit system call run by exit_task_with_status(), protected by the CPU */
++static long exit_no;
++static long *exit_params;
++
++static void exit_task_with_status(void)
++{
++	run_syscall(exit_no, exit_params);
++}
++
++/*
++ * Run exit() or exit_group() for a host task. As in del_host_task(), the
++ * dying task jumps back to the host thread when it is switched out for the
++ * last time, so the host thread returns from lkl_syscall() instead of
++ * blocking forever on the scheduling semaphore of a dead task. The host
++ * thread no longer has a host task afterwards.
++ */
++static void exit_host_task(struct task_struct *task, long no, long *params)
++{
++	struct thread_info *ti = task_thread_info(task);
++
++	lkl_ops->tls_set(task_key, NULL);
++	host_task_id--;
++	exit_no = no;
++	exit_params = params;
++	ti->jb_on_dead = true;
++	set_ti_thread_flag(ti, TIF_SCHED_JB);
++	lkl_ops->jmp_buf_set(&ti->sched_jb, exit_task_with_status);
++}
++
+ long lkl_syscall(long no, long *params)
+ {
+ 	struct task_struct *task = host0;
+@@ -124,6 +154,13 @@ long lkl_syscall(long no, long *params)
+ 
+ 	switch_to_host_task(task);
+ 
++	if ((no == __NR_exit || no == __NR_exit_group) && lkl_ops->tls_set &&
++	    task != host0) {
++		exit_host_task(task, no, params);
++		/* the CPU now belongs to another task, so no lkl_cpu_put() */
++		return 0;
++	}
++
+ 	ret = run_syscall(no, params);
+ 
+ 	if (no == __NR_reboot) {
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 84564d528..dee07a2e0 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -14,6 +14,7 @@ static int init_ti(struct thread_info *ti)
+ 		return -ENOMEM;
+ 
+ 	ti->dead = false;
++	ti->jb_on_dead = false;
+ 	ti->prev_sched = NULL;
+ 	ti->tid = 0;
+ 
+@@ -91,6 +92,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	struct thread_info *_next = task_thread_info(next);
+ 	unsigned long _prev_flags = _prev->flags;
+ 	struct lkl_jmp_buf _prev_jb;
++	bool jump = false;
+ 
+ 	_current_thread_info = task_thread_info(next);
+ 	_next->prev_sched = prev;
+@@ -99,14 +101,24 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	BUG_ON(!_next->tid);
+ 	lkl_cpu_change_owner(_next->tid);
+ 
+-	if (test_bit(TIF_SCHED_JB, &_prev_flags)) {
++	/*
++	 * A task that is exiting from jmp_buf_set() (see del_host_task()) may
++	 * be switched out before it is dead, e.g. when do_exit() sleeps or
++	 * calls cond_resched(). Jumping back to the host thread then would
++	 * leave the task half-exited, so wait for it to be scheduled again
++	 * as usual and jump only once it is dead.
++	 */
++	if (test_bit(TIF_SCHED_JB, &_prev_flags) &&
++	    (!_prev->jb_on_dead || READ_ONCE(prev->__state) == TASK_DEAD)) {
+ 		/* Atomic. Must be done before wakeup next */
+ 		clear_ti_thread_flag(_prev, TIF_SCHED_JB);
++		_prev->jb_on_dead = false;
+ 		_prev_jb = _prev->sched_jb;
++		jump = true;
+ 	}
+ 
+ 	lkl_ops->sem_up(_next->sched_sem);
+-	if (test_bit(TIF_SCHED_JB, &_prev_flags)) {
++	if (jump) {
+ 		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
+ 	} else {
+ 		lkl_ops->sem_down(_prev->sched_sem);
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index f7b7d4fa0..41f8d52ba 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -535,6 +535,63 @@ static int lkl_test_new_tgid_threads(void)
+ }
+ #endif
+ 
++struct lkl_test_exit {
++	long pid;
++	int exit_code;
++};
++
++static void thread_new_tgid_exit(void *arg)
++{
++	struct lkl_test_exit *t = (struct lkl_test_exit *)arg;
++
++	if (lkl_sys_new_thread_group_leader())
++		return;
++	t->pid = lkl_sys_getpid();
++	/* ends the host task; the host thread returns here without one */
++	lkl_sys_exit(t->exit_code);
++}
++
++static int lkl_test_new_tgid_exit(void)
++{
++	struct lkl_sigaction sa;
++	struct lkl_test_exit t = { .pid = -1, .exit_code = 7 };
++	int status = 0, ret = TEST_FAILURE;
++	lkl_thread_t tid;
++	long wpid;
++
++	/*
++	 * host0 ignores SIGCHLD so that exited host tasks are reaped
++	 * automatically; the default action keeps the zombie for wait4.
++	 */
++	memset(&sa, 0, sizeof(sa));
++	sa.lkl_sa_handler = LKL_SIG_DFL;
++	if (lkl_sys_rt_sigaction(LKL_SIGCHLD, &sa, NULL, sizeof(lkl_sigset_t))) {
++		lkl_test_logf("failed to set SIGCHLD to SIG_DFL\n");
++		return TEST_FAILURE;
++	}
++
++	tid = lkl_host_ops.thread_create(thread_new_tgid_exit, &t);
++	if (!tid || lkl_host_ops.thread_join(tid)) {
++		lkl_test_logf("failed to run thread\n");
++		goto out;
++	}
++
++	wpid = lkl_sys_wait4(t.pid, &status, 0, NULL);
++	if (t.pid <= 0 || wpid != t.pid || (status & 0x7f) ||
++	    ((status >> 8) & 0xff) != t.exit_code) {
++		lkl_test_logf("pid=%ld wait4=%ld status=%x\n", t.pid, wpid,
++			      status);
++		goto out;
++	}
++
++	lkl_test_logf("pid %ld exited with %d\n", t.pid, (status >> 8) & 0xff);
++	ret = TEST_SUCCESS;
++out:
++	sa.lkl_sa_handler = LKL_SIG_IGN;
++	lkl_sys_rt_sigaction(LKL_SIGCHLD, &sa, NULL, sizeof(lkl_sigset_t));
++	return ret;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -795,6 +852,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(many_syscall_threads),
+ 	LKL_TEST(new_tgid_threads),
+ #endif
++	LKL_TEST(new_tgid_exit),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

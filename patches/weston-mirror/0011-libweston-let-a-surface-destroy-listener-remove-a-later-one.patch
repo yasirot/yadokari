@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Wed, 25 Nov 2026 08:00:00 +0000
+Subject: [PATCH] libweston: let a surface destroy listener remove a later one
+
+weston_surface_destroy() emitted destroy_signal with wl_signal_emit(), which reads the next listener before it calls the current one. When the focused surface goes away, the shell's focus_state_surface_destroy() activates another surface, and weston_keyboard_set_focus() removes the seat's saved keyboard focus listener (added by notify_keyboard_focus_out()) from the same signal. If that listener came right after the shell's, it was still called, and the loop then followed its cleared link and crashed at address 0x8. yadokari's win32 backend calls notify_keyboard_focus_out() whenever Windows moves the focus to another application, so closing Firefox often crashed Weston. wl_signal_emit_mutable() (wayland 1.21) does not call listeners removed during the emission.
+---
+ libweston/compositor.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -2220,7 +2220,10 @@ weston_surface_destroy(struct weston_surface *surface)
+ 
+ 	assert(surface->resource == NULL);
+ 
+-	wl_signal_emit(&surface->destroy_signal, surface);
++	/* A listener may remove a later one: the shell activates another surface, and
++	 * weston_keyboard_set_focus() then removes the seat's saved keyboard focus
++	 * listener from this signal. wl_signal_emit() would still call it. */
++	wl_signal_emit_mutable(&surface->destroy_signal, surface);
+ 
+ 	assert(wl_list_empty(&surface->subsurface_list_pending));
+ 	assert(wl_list_empty(&surface->subsurface_list));
+--
+2.43.0

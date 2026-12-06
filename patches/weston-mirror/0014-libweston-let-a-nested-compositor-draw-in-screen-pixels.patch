@@ -1,0 +1,319 @@
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Subject: [PATCH] libweston: let a nested compositor draw in screen pixels
+
+Hyprland (Aquamarine's Wayland backend) does not look at any scale: it
+uses the configured size as its buffer size in pixels, and divides
+pointer coordinates by the buffer size. On a 150% monitor the backend
+then scales its buffer up by 1.5 (blurry), and the compositor's own
+scale makes everything bigger again.
+
+When the backend sets weston_surface.ydk_px_scale120 above 120:
+
+- xdg_toplevel.configure sends the size times scale120 / 120. The size is
+  first rounded down so that the pixels divide by the scale (an even size
+  for 150%): Hyprland takes a fractional scale only for such a size.
+  When the client chose a size (configure 0x0, Aquamarine's 1280x720)
+  that does not divide, a configure asks for the rounded-down size.
+- A committed buffer without a viewport, buffer scale or transform of
+  its own gets an implicit viewport of the buffer size divided by the
+  scale, so the surface keeps the logical size the shell asked for and
+  the backend can show the buffer 1:1.
+- wl_pointer enter and motion send surface coordinates in buffer pixels.
+- A change of the scale sends a configure (ydk_px_reconfigure, set for
+  xdg toplevels), as state_compare sees the scale of the last configure.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index 111fdd0..d9d4b4d 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -1413,6 +1413,18 @@ struct weston_surface {
+ 
+ 	void *backend_state;
+ 
++	/* yadokari: a client that draws in buffer pixels without knowing the
++	 * scale (a nested compositor). When the backend sets this above 120,
++	 * configure sizes are sent in pixels (logical * scale120 / 120), the
++	 * buffer gets an implicit viewport of the logical size, and pointer
++	 * coordinates are sent in buffer pixels. ydk_px_reconfigure (set by
++	 * libweston-desktop for xdg toplevels) sends a configure after a change.
++	 */
++	uint32_t ydk_px_scale120;
++	int32_t ydk_px_buffer_width, ydk_px_buffer_height; /* of the last attach */
++	bool ydk_px_applied;
++	void (*ydk_px_reconfigure)(struct weston_surface *surface);
++
+ 	struct wl_list views;
+ 
+ 	/*
+@@ -1697,6 +1709,41 @@ weston_compositor_set_default_pointer_grab(struct weston_compositor *compositor,
+ struct weston_surface *
+ weston_surface_create(struct weston_compositor *compositor);
+ 
++static inline uint32_t
++weston_surface_ydk_px_scale(const struct weston_surface *surface)
++{
++	return surface->ydk_px_scale120 > 120 ? surface->ydk_px_scale120 : 0;
++}
++
++static inline int32_t
++weston_surface_ydk_px_len(const struct weston_surface *surface, int32_t v)
++{
++	uint32_t k = weston_surface_ydk_px_scale(surface);
++
++	return k && v > 0 ? (int32_t)(((int64_t)v * k + 60) / 120) : v;
++}
++
++/* A logical length rounded down so that its pixels divide by the scale
++ * exactly (an even length for 150%). Nested compositors accept a fractional
++ * scale only when the pixel size divides by it. */
++static inline int32_t
++weston_surface_ydk_px_fit(const struct weston_surface *surface, int32_t v)
++{
++	uint32_t k = weston_surface_ydk_px_scale(surface);
++	uint32_t a = k, b = 120, q;
++
++	if (!k || v <= 0)
++		return v;
++	while (b) {
++		uint32_t t = a % b;
++
++		a = b;
++		b = t;
++	}
++	q = 120 / a;
++	return v >= (int32_t)q ? v - v % (int32_t)q : v;
++}
++
+ struct weston_view *
+ weston_view_create(struct weston_surface *surface);
+ 
+diff --git a/libweston-desktop/xdg-shell.c b/libweston-desktop/xdg-shell.c
+index 722fc90..99b55e7 100644
+--- a/libweston-desktop/xdg-shell.c
++++ b/libweston-desktop/xdg-shell.c
+@@ -119,8 +119,22 @@ struct weston_desktop_xdg_toplevel {
+ 		struct weston_desktop_xdg_toplevel_state state;
+ 		struct weston_size min_size, max_size;
+ 	} current;
++	uint32_t ydk_px_sent; /* weston_surface_ydk_px_scale of the last configure */
+ };
+ 
++static bool
++ydk_px_needs_fit(struct weston_desktop_xdg_toplevel *toplevel)
++{
++	struct weston_surface *s = toplevel->base.surface;
++
++	return weston_surface_ydk_px_scale(s) &&
++	       toplevel->pending.size.width == 0 &&
++	       toplevel->pending.size.height == 0 &&
++	       s->width > 0 && s->height > 0 &&
++	       (weston_surface_ydk_px_fit(s, s->width) != s->width ||
++		weston_surface_ydk_px_fit(s, s->height) != s->height);
++}
++
+ struct weston_desktop_xdg_popup {
+ 	struct weston_desktop_xdg_surface base;
+ 
+@@ -598,7 +612,20 @@ weston_desktop_xdg_toplevel_send_configure(struct weston_desktop_xdg_toplevel *t
+ 	struct wl_array states;
+ 
+ 	configure->state = toplevel->pending.state;
+-	configure->size = toplevel->pending.size;
++	configure->size.width =
++		weston_surface_ydk_px_fit(toplevel->base.surface,
++					  toplevel->pending.size.width);
++	configure->size.height =
++		weston_surface_ydk_px_fit(toplevel->base.surface,
++					  toplevel->pending.size.height);
++	if (ydk_px_needs_fit(toplevel)) {
++		configure->size.width =
++			weston_surface_ydk_px_fit(toplevel->base.surface,
++						  toplevel->base.surface->width);
++		configure->size.height =
++			weston_surface_ydk_px_fit(toplevel->base.surface,
++						  toplevel->base.surface->height);
++	}
+ 
+ 	wl_array_init(&states);
+ 	if (toplevel->pending.state.maximized) {
+@@ -618,9 +645,12 @@ weston_desktop_xdg_toplevel_send_configure(struct weston_desktop_xdg_toplevel *t
+ 		*s = XDG_TOPLEVEL_STATE_ACTIVATED;
+ 	}
+ 
++	toplevel->ydk_px_sent = weston_surface_ydk_px_scale(toplevel->base.surface);
+ 	xdg_toplevel_send_configure(toplevel->resource,
+-				    toplevel->pending.size.width,
+-				    toplevel->pending.size.height,
++				    weston_surface_ydk_px_len(toplevel->base.surface,
++							      configure->size.width),
++				    weston_surface_ydk_px_len(toplevel->base.surface,
++							      configure->size.height),
+ 				    &states);
+ 
+ 	wl_array_release(&states);
+@@ -693,6 +723,9 @@ weston_desktop_xdg_toplevel_committed(struct weston_desktop_xdg_toplevel *toplev
+ 	if (!wsurface->buffer_ref.buffer)
+ 		return;
+ 
++	if (ydk_px_needs_fit(toplevel))
++		weston_desktop_xdg_surface_schedule_configure(&toplevel->base);
++
+ 	struct weston_geometry geometry =
+ 		weston_desktop_surface_get_geometry(toplevel->base.desktop_surface);
+ 
+@@ -786,6 +819,7 @@ weston_desktop_xdg_toplevel_get_activated(struct weston_desktop_surface *dsurfac
+ static void
+ weston_desktop_xdg_toplevel_destroy(struct weston_desktop_xdg_toplevel *toplevel)
+ {
++	toplevel->base.surface->ydk_px_reconfigure = NULL;
+ 	if (toplevel->added)
+ 		weston_desktop_api_surface_removed(toplevel->base.desktop,
+ 						   toplevel->base.desktop_surface);
+@@ -1022,6 +1056,11 @@ weston_desktop_xdg_toplevel_state_compare(struct weston_desktop_xdg_toplevel *to
+ 	if (!toplevel->base.configured)
+ 		return false;
+ 
++	if (toplevel->ydk_px_sent != weston_surface_ydk_px_scale(toplevel->base.surface))
++		return false;
++	if (ydk_px_needs_fit(toplevel) && wl_list_empty(&toplevel->base.configure_list))
++		return false;
++
+ 	if (wl_list_empty(&toplevel->base.configure_list)) {
+ 		/* Last configure is actually the current state, just use it */
+ 		configured.state = toplevel->current.state;
+@@ -1045,8 +1084,10 @@ weston_desktop_xdg_toplevel_state_compare(struct weston_desktop_xdg_toplevel *to
+ 	if (toplevel->pending.state.resizing != configured.state.resizing)
+ 		return false;
+ 
+-	if (toplevel->pending.size.width == configured.size.width &&
+-	    toplevel->pending.size.height == configured.size.height)
++	if (weston_surface_ydk_px_fit(toplevel->base.surface,
++				      toplevel->pending.size.width) == configured.size.width &&
++	    weston_surface_ydk_px_fit(toplevel->base.surface,
++				      toplevel->pending.size.height) == configured.size.height)
+ 		return true;
+ 
+ 	if (toplevel->pending.size.width == 0 &&
+@@ -1091,6 +1132,18 @@ weston_desktop_xdg_surface_schedule_configure(struct weston_desktop_xdg_surface
+ 	}
+ }
+ 
++static void
++weston_desktop_xdg_toplevel_ydk_px_reconfigure(struct weston_surface *wsurface)
++{
++	struct weston_desktop_surface *dsurface =
++		weston_surface_get_desktop_surface(wsurface);
++	struct weston_desktop_xdg_surface *surface = dsurface ?
++		weston_desktop_surface_get_implementation_data(dsurface) : NULL;
++
++	if (surface && surface->role == WESTON_DESKTOP_XDG_SURFACE_ROLE_TOPLEVEL)
++		weston_desktop_xdg_surface_schedule_configure(surface);
++}
++
+ static void
+ weston_desktop_xdg_surface_protocol_get_toplevel(struct wl_client *wl_client,
+ 						 struct wl_resource *resource,
+@@ -1116,6 +1169,7 @@ weston_desktop_xdg_surface_protocol_get_toplevel(struct wl_client *wl_client,
+ 		return;
+ 
+ 	toplevel->base.role = WESTON_DESKTOP_XDG_SURFACE_ROLE_TOPLEVEL;
++	wsurface->ydk_px_reconfigure = weston_desktop_xdg_toplevel_ydk_px_reconfigure;
+ }
+ 
+ static void
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 3d48e7f..9fdd728 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -3661,6 +3661,31 @@ weston_surface_commit_state(struct weston_surface *surface,
+ 	assert(state->acquire_fence_fd == -1);
+ 	assert(state->buffer_release_ref.buffer_release == NULL);
+ 
++	/* The backend may drop buffer_ref once it has the contents, so the size
++	 * of the attached buffer is kept for the commits that attach nothing. */
++	if (state->newly_attached || surface->buffer_ref.buffer) {
++		surface->ydk_px_buffer_width = surface->buffer_ref.buffer ?
++			surface->buffer_ref.buffer->width : 0;
++		surface->ydk_px_buffer_height = surface->buffer_ref.buffer ?
++			surface->buffer_ref.buffer->height : 0;
++	}
++	surface->ydk_px_applied = false;
++	if (weston_surface_ydk_px_scale(surface) && surface->ydk_px_buffer_width > 0 &&
++	    surface->buffer_viewport.buffer.scale == 1 &&
++	    surface->buffer_viewport.buffer.transform == WL_OUTPUT_TRANSFORM_NORMAL &&
++	    surface->buffer_viewport.surface.width == -1 &&
++	    surface->buffer_viewport.buffer.src_width == wl_fixed_from_int(-1)) {
++		uint32_t k = weston_surface_ydk_px_scale(surface);
++		int32_t bw = surface->ydk_px_buffer_width;
++		int32_t bh = surface->ydk_px_buffer_height;
++
++		surface->buffer_viewport.surface.width =
++			MAX(1, (int32_t)(((int64_t)bw * 120 + k / 2) / k));
++		surface->buffer_viewport.surface.height =
++			MAX(1, (int32_t)(((int64_t)bh * 120 + k / 2) / k));
++		surface->ydk_px_applied = true;
++	}
++
+ 	weston_surface_build_buffer_matrix(surface,
+ 					   &surface->surface_to_buffer_matrix);
+ 	weston_matrix_invert(&surface->buffer_to_surface_matrix,
+diff --git a/libweston/input.c b/libweston/input.c
+index dfd1e07..dfbdbd3 100644
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -507,6 +507,18 @@ pointer_send_relative_motion(struct weston_pointer *pointer,
+ 	}
+ }
+ 
++static void
++ydk_px_coords(struct weston_surface *surface, wl_fixed_t *sx, wl_fixed_t *sy)
++{
++	if (!surface->ydk_px_applied || surface->width <= 0 || surface->height <= 0)
++		return;
++
++	*sx = wl_fixed_from_double(wl_fixed_to_double(*sx) *
++				   surface->ydk_px_buffer_width / surface->width);
++	*sy = wl_fixed_from_double(wl_fixed_to_double(*sy) *
++				   surface->ydk_px_buffer_height / surface->height);
++}
++
+ static void
+ pointer_send_motion(struct weston_pointer *pointer,
+ 		    const struct timespec *time,
+@@ -519,6 +531,9 @@ pointer_send_motion(struct weston_pointer *pointer,
+ 	if (!pointer->focus_client)
+ 		return;
+ 
++	if (pointer->focus)
++		ydk_px_coords(pointer->focus->surface, &sx, &sy);
++
+ 	resource_list = &pointer->focus_client->pointer_resources;
+ 	msecs = timespec_to_msec(time);
+ 	wl_resource_for_each(resource, resource_list) {
+@@ -1481,12 +1496,16 @@ weston_pointer_set_focus(struct weston_pointer *pointer,
+ 
+ 		pointer->focus_client = pointer_client;
+ 
++		/* pointer->sx stays in surface coordinates: convert a copy */
++		wl_fixed_t esx = sx, esy = sy;
++		ydk_px_coords(view->surface, &esx, &esy);
++
+ 		focus_resource_list = &pointer->focus_client->pointer_resources;
+ 		wl_resource_for_each(resource, focus_resource_list) {
+ 			wl_pointer_send_enter(resource,
+ 					      serial,
+ 					      view->surface->resource,
+-					      sx, sy);
++					      esx, esy);
+ 			pointer_send_frame(resource);
+ 		}
+ 
+@@ -2821,6 +2840,7 @@ seat_get_pointer(struct wl_client *client, struct wl_resource *resource,
+ 					      pointer->x,
+ 					      pointer->y,
+ 					      &sx, &sy);
++		ydk_px_coords(pointer->focus->surface, &sx, &sy);
+ 
+ 		wl_pointer_send_enter(cr,
+ 				      pointer->focus_serial,

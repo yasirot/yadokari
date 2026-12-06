@@ -1,0 +1,42 @@
+#!/bin/sh
+# 取り込んだディストリを yadokari で動くように整える (ydk-import と tools/image/mkrootfs-lkl.sh が使う)。
+#   ydk-fixup ルートのディレクトリ [ホスト名]
+# POSIX の sh だけで書く (mkrootfs-lkl.sh は busybox の sh で動かす)
+set -eu
+R=$1
+HOST=${2:-lkl}
+cd "$R"
+mkdir -p proc sys dev run tmp mnt root etc
+chmod 1777 tmp
+# /etc/resolv.conf は ydkd が起動のたびに Windows の DNS から作る (無いか、ydkd が作ったものだけを書き換える)。
+# systemd-resolved へのリンク (/run が起動のたびに空になるので先が無い) と、空のもの (ubuntu-base、Docker の
+# イメージ) は外して ydkd に作らせる
+if [ -L etc/resolv.conf ] || { [ -f etc/resolv.conf ] && [ ! -s etc/resolv.conf ]; }; then
+	rm -f etc/resolv.conf
+fi
+# ホスト名は取り込んだ名前にする (ubuntu-base には作ったマシンの名前が入っている)。リンクならたどらずに置き換える
+rm -f etc/hostname
+echo "$HOST" > etc/hostname
+[ -s etc/hosts ] || printf '127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n' > etc/hosts
+# root が無いと ydk で入れない (-u を省くと root)
+if ! grep -q '^root:' etc/passwd 2>/dev/null; then
+	echo 'root:x:0:0:root:/root:/bin/sh' >> etc/passwd
+	grep -q '^root:' etc/group 2>/dev/null || echo 'root:x:0:' >> etc/group
+fi
+# Debian 系の apt: パッケージキャッシュを MAP_SHARED で写して mremap で広げる既定は、LKL ではファイルの MAP_SHARED を
+# 書き戻さず共有の写像の mremap もできないので、読み込んで配列で持つ方式にする (internal/history/phase4.md の 4c)
+if [ -d etc/apt ]; then
+	mkdir -p etc/apt/apt.conf.d
+	printf 'APT::Cache-Fallback "true";\n' > etc/apt/apt.conf.d/90lkl
+fi
+# 時刻帯は JST (tzdata があれば)
+if [ -f usr/share/zoneinfo/Asia/Tokyo ] && [ ! -e etc/localtime ]; then
+	ln -sf /usr/share/zoneinfo/Asia/Tokyo etc/localtime
+fi
+# os-release は取り込んだもの (信用しない) なので、. で読まずに値だけを取り出す
+if [ -f etc/os-release ]; then
+	# 引用符と制御文字 (端末のエスケープ) は落とす
+	pretty=$(sed -n 's/^PRETTY_NAME=//p' etc/os-release | head -n 1 | tr -d "\"'" | tr -d '\000-\037\177')
+	[ -n "$pretty" ] || pretty=$(sed -n 's/^NAME=//p' etc/os-release | head -n 1 | tr -d "\"'" | tr -d '\000-\037\177')
+	echo "ディストリ: ${pretty:-不明}"
+fi

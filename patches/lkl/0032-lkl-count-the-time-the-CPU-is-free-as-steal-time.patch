@@ -1,0 +1,309 @@
+From 41566ca2f4f67f4c5da309bace0795a4d01c6c2c Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:24:37 +0900
+Subject: [PATCH 32/34] lkl: count the time the CPU is free as steal time
+
+While no host thread runs kernel code, the CPU of LKL is free, but the
+scheduler keeps a task as current: the host task whose system call
+returned, since lkl_cpu_put() does not switch away from it when no other
+task is runnable, or idle_host_task once the idle task has run. The tick
+keeps running and accounted every tick to that task, and the scheduler
+added the whole free time to its runtime. idle_host_task, a thread of
+host0, then seemed to use the CPU whenever the system was idle (12.0 of
+the first 12.4 seconds after boot), as did a host task of the host that
+stays current while it waits outside of the kernel, and the CPU looked
+busy all the time in /proc/stat.
+
+Report the free time with the steal clock of
+CONFIG_PARAVIRT_TIME_ACCOUNTING: the CPU records when it is given back and
+adds the time until it is taken again (by a system call or an interrupt).
+The scheduler then leaves it out of the clock of the tasks, and the tick
+accounts it as steal time instead of the system time of the current task.
+
+This needs the previous patch: once idle_host_task no longer consumed the
+runtime of the dl_server, the dl_server stayed enqueued and counted as a
+second runnable task.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Kconfig                          |  8 +++
+ arch/lkl/include/asm/cpu.h                |  1 +
+ arch/lkl/include/asm/paravirt.h           | 23 +++++++
+ arch/lkl/include/asm/paravirt_api_clock.h |  2 +
+ arch/lkl/kernel/cpu.c                     | 48 +++++++++++++-
+ arch/lkl/kernel/time.c                    |  3 +
+ tools/lkl/tests/boot.c                    | 80 +++++++++++++++++++++++
+ 7 files changed, 164 insertions(+), 1 deletion(-)
+ create mode 100644 arch/lkl/include/asm/paravirt.h
+ create mode 100644 arch/lkl/include/asm/paravirt_api_clock.h
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index b7431d5a7..4b9cfe21d 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -49,6 +49,14 @@ config ARCH_DMA_ADDR_T_64BIT
+ config PHYS_ADDR_T_64BIT
+ 	def_bool 64BIT
+ 
++# The steal clock is the time the CPU of LKL was free (arch/lkl/kernel/cpu.c)
++config PARAVIRT
++	def_bool y
++
++config PARAVIRT_TIME_ACCOUNTING
++	def_bool y
++	depends on PARAVIRT
++
+ config 64BIT
+ 	bool "64bit kernel"
+ 	default y if OUTPUT_FORMAT = "pe-x86-64"
+diff --git a/arch/lkl/include/asm/cpu.h b/arch/lkl/include/asm/cpu.h
+index dd2cd0fc2..f90e32093 100644
+--- a/arch/lkl/include/asm/cpu.h
++++ b/arch/lkl/include/asm/cpu.h
+@@ -9,5 +9,6 @@ void lkl_cpu_shutdown(void);
+ void lkl_cpu_wait_shutdown(void);
+ void lkl_cpu_change_owner(lkl_thread_t owner);
+ void lkl_cpu_set_irqs_pending(void);
++void lkl_cpu_steal_init(void);
+ 
+ #endif /* _ASM_LKL_CPU_H */
+diff --git a/arch/lkl/include/asm/paravirt.h b/arch/lkl/include/asm/paravirt.h
+new file mode 100644
+index 000000000..9e0822231
+--- /dev/null
++++ b/arch/lkl/include/asm/paravirt.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_PARAVIRT_H
++#define _ASM_LKL_PARAVIRT_H
++
++#include <linux/types.h>
++
++/*
++ * The steal clock of LKL is the time the CPU was free: no host thread was
++ * running kernel code, while the scheduler still had a task as current (see
++ * arch/lkl/kernel/cpu.c).
++ */
++struct static_key;
++extern struct static_key paravirt_steal_enabled;
++extern struct static_key paravirt_steal_rq_enabled;
++
++u64 lkl_cpu_steal_clock(void);
++
++static inline u64 paravirt_steal_clock(int cpu)
++{
++	return lkl_cpu_steal_clock();
++}
++
++#endif /* _ASM_LKL_PARAVIRT_H */
+diff --git a/arch/lkl/include/asm/paravirt_api_clock.h b/arch/lkl/include/asm/paravirt_api_clock.h
+new file mode 100644
+index 000000000..d25ca7ac5
+--- /dev/null
++++ b/arch/lkl/include/asm/paravirt_api_clock.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <asm/paravirt.h>
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 4afab4817..ce3bf672f 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -7,6 +7,8 @@
+ #include <asm/sched.h>
+ #include <asm/syscalls.h>
+ #include <linux/cpu.h>
++#include <linux/jump_label.h>
++#include <linux/sched/clock.h>
+ 
+ /*
+  * This structure is used to get access to the "LKL CPU" that allows us to run
+@@ -51,8 +53,50 @@ struct lkl_cpu {
+ 	struct lkl_sem *sem;
+ 	/* semaphore used for shutdown */
+ 	struct lkl_sem *shutdown_sem;
++	/* sched_clock() when the CPU was last given back, 0 while it is held */
++	u64 free_since;
++	/* time the CPU was free, see lkl_cpu_steal_clock() */
++	u64 free_total;
+ } cpu;
+ 
++struct static_key paravirt_steal_enabled;
++struct static_key paravirt_steal_rq_enabled;
++
++/*
++ * The time the CPU of LKL was free: no host thread was running kernel code.
++ * The scheduler keeps a task as current meanwhile: the host task whose system
++ * call returned (lkl_cpu_put() does not switch away from it when no other task
++ * is runnable), or idle_host_task once the idle task has run. That task does
++ * not run, so report the time as stolen: the scheduler then does not add it to
++ * the runtime of the task, and the tick does not account it to the task (it
++ * shows as steal time in /proc/stat). Without this, idle_host_task, or a host
++ * task outside of the kernel, seemed to use the CPU all the time it was idle.
++ * Called with the CPU held, when the CPU is not free.
++ */
++u64 lkl_cpu_steal_clock(void)
++{
++	return READ_ONCE(cpu.free_total);
++}
++
++/* the CPU is taken while free (called with cpu.lock held) */
++static void cpu_free_end(void)
++{
++	if (cpu.free_since) {
++		u64 now = sched_clock();
++
++		if (now > cpu.free_since)
++			WRITE_ONCE(cpu.free_total,
++				   cpu.free_total + now - cpu.free_since);
++		cpu.free_since = 0;
++	}
++}
++
++void lkl_cpu_steal_init(void)
++{
++	static_key_slow_inc(&paravirt_steal_enabled);
++	static_key_slow_inc(&paravirt_steal_rq_enabled);
++}
++
+ static int __cpu_try_get_lock(int n)
+ {
+ 	lkl_thread_t self;
+@@ -71,7 +115,8 @@ static int __cpu_try_get_lock(int n)
+ 		return 0;
+ 
+ 	cpu.owner = self;
+-	cpu.count++;
++	if (!cpu.count++)
++		cpu_free_end();
+ 
+ 	return 1;
+ }
+@@ -145,6 +190,7 @@ void lkl_cpu_put(void)
+ 	}
+ 
+ 	cpu.owner = 0;
++	cpu.free_since = sched_clock();
+ 
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+index 17d956fe6..0db868cff 100644
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -8,6 +8,7 @@
+ #include <linux/sched/clock.h>
+ #include <linux/delay.h>
+ #include <asm/host_ops.h>
++#include <asm/cpu.h>
+ 
+ 
+ static unsigned long long boot_time;
+@@ -139,5 +140,7 @@ void __init time_init(void)
+ 	clockevents_config_and_register(&clockevent, NSEC_PER_SEC, 1, ULONG_MAX);
+ 
+ 	boot_time = lkl_ops->time();
++	/* from now on, sched_clock() runs: count the time the CPU is free */
++	lkl_cpu_steal_init();
+ 	pr_info("lkl: time and timers initialized (irq%d)\n", timer_irq);
+ }
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index a4e32e46b..5577e776b 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -1323,6 +1323,85 @@ static int lkl_test_host_file(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++static int proc_read(const char *path, char *buf, int size)
++{
++	long fd = lkl_sys_open(path, LKL_O_RDONLY, 0), n;
++
++	if (fd < 0)
++		return fd;
++	n = lkl_sys_read(fd, buf, size - 1);
++	lkl_sys_close(fd);
++	buf[n > 0 ? n : 0] = 0;
++	return n;
++}
++
++/* field @field (1-based, as in proc(5)) of the stat file @path */
++static long long proc_stat_field(const char *path, int field)
++{
++	char buf[1024], *p;
++	int i;
++
++	if (proc_read(path, buf, sizeof(buf)) <= 0)
++		return -1;
++	p = strrchr(buf, ')');
++	if (!p)
++		return -1;
++	/* field 3 (the state) follows ") " */
++	for (i = 2; i < field && p; i++)
++		p = strchr(p + 1, ' ');
++	return p ? strtoll(p + 1, NULL, 10) : -1;
++}
++
++static void host_busy(unsigned long long ns)
++{
++	unsigned long long end = lkl_host_ops.time() + ns;
++
++	while (lkl_host_ops.time() < end)
++		;
++}
++
++/* busy (user + system + irq + softirq) and steal ticks of the CPU in /proc/stat */
++static int proc_cpu_ticks(long long *busy, long long *steal)
++{
++	char buf[256];
++	long long v[8];
++
++	if (proc_read("/proc/stat", buf, sizeof(buf)) <= 0 ||
++	    sscanf(buf, "cpu %lld %lld %lld %lld %lld %lld %lld %lld", &v[0],
++		   &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) != 8)
++		return -1;
++	*busy = v[0] + v[1] + v[2] + v[5] + v[6];
++	*steal = v[7];
++	return 0;
++}
++
++/*
++ * While the host thread of a host task runs host code, the CPU of LKL is free,
++ * but the scheduler keeps a task as current: the host task, or idle_host_task.
++ * The kernel must count that time as steal time, not as the CPU time of the
++ * system or of the task.
++ */
++static int lkl_test_host_task_steal(void)
++{
++	const char *path = "/proc/thread-self/stat";
++	long long before, after, busy0, busy1, steal0, steal1;
++
++	SHM_CHECK(lkl_mount_fs("proc") >= 0, 1);
++	SHM_CHECK(proc_cpu_ticks(&busy0, &steal0), 0);
++	before = proc_stat_field(path, 14) + proc_stat_field(path, 15);
++	host_busy(300 * 1000 * 1000);
++	after = proc_stat_field(path, 14) + proc_stat_field(path, 15);
++	SHM_CHECK(proc_cpu_ticks(&busy1, &steal1), 0);
++	lkl_test_logf("utime + stime: %lld -> %lld, busy %lld -> %lld, steal %lld -> %lld ticks\n",
++		      before, after, busy0, busy1, steal0, steal1);
++	SHM_CHECK(before >= 0, 1);
++	/* 300ms are 30 ticks; the system calls take far less than 100ms */
++	SHM_CHECK(after - before < 10, 1);
++	SHM_CHECK(busy1 - busy0 < 10, 1);
++	SHM_CHECK(steal1 - steal0 >= 20, 1);
++	return TEST_SUCCESS;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -1594,6 +1673,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(host_task_get_signal),
+ 	LKL_TEST(host_shm),
+ 	LKL_TEST(host_file),
++	LKL_TEST(host_task_steal),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

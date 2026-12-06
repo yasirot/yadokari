@@ -1,0 +1,211 @@
+diff --git a/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp b/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp
+index 8c33f66..ecebf4d 100644
+--- a/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp
+@@ -1,3 +1,4 @@
++#include <stdio.h>
+ /*
+  * Copyright © Microsoft Corporation
+  *
+@@ -30,6 +31,9 @@
+ #endif
+ 
+ #include "d3d12_pipeline_state.h"
++#include "util/log.h"
++#include "d3d12_ydk_native.h"
++#include <unistd.h>
+ #include "d3d12_compiler.h"
+ #include "d3d12_context.h"
+ #include "d3d12_screen.h"
+@@ -266,6 +270,42 @@ copy_input_attribs(const D3D12_INPUT_ELEMENT_DESC *ves_elements, D3D12_INPUT_ELE
+    }
+ }
+ 
++
++/* 調べもの (yadokari): 失敗したパイプラインを Windows のスレッド (CreateThread、スタック 8MB) で作り直す。そのスレッドには
++ * Linux の TLS (%fs) が無いので、スタック保護を切り、Windows の関数だけを呼ぶ */
++struct ydk_th {
++   ID3D12Device *dev;
++   D3D12_GRAPHICS_PIPELINE_STATE_DESC *d;
++   ID3D12PipelineState *pso;
++   HRESULT hr;
++};
++static __attribute__((ms_abi, no_stack_protector)) unsigned long
++ydk_th_fn(void *p)
++{
++   ydk_th *t = (ydk_th *)p;
++   t->hr = t->dev->CreateGraphicsPipelineState(t->d, IID_ID3D12PipelineState, (void **)&t->pso);
++   return 0;
++}
++typedef void *(YDK_MS *ydk_ct_fn)(void *, size_t, unsigned long(YDK_MS *)(void *), void *, uint32_t, uint32_t *);
++static HRESULT
++ydk_create_on_windows_thread(ID3D12Device *dev, D3D12_GRAPHICS_PIPELINE_STATE_DESC *d, ID3D12PipelineState **out)
++{
++   ydk_ct_fn ct = (ydk_ct_fn)ydk_native_proc("kernel32.dll!CreateThread");
++   if (!ct)
++      return E_NOTIMPL;
++   ydk_th t = {dev, d, NULL, E_FAIL};
++   void *h = ct(NULL, 8 << 20, ydk_th_fn, &t, 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */, NULL);
++   if (!h)
++      return E_HANDLE;
++   ydk_WaitForSingleObject(h, 0xffffffffu);
++   ydk_CloseHandle(h);
++   *out = t.pso;
++   return t.hr;
++}
++
++static unsigned ydk_pso_ok;
++static size_t ydk_pso_bytes;
++
+ static ID3D12PipelineState *
+ create_gfx_pipeline_state(struct d3d12_context *ctx)
+ {
+@@ -396,8 +436,102 @@ create_gfx_pipeline_state(struct d3d12_context *ctx)
+           &pso_desc
+       };
+ 
+-      if (FAILED(hr = screen->dev->CreatePipelineState(&pso_stream_desc,
+-                                                       IID_PPV_ARGS(&ret)))) {
++      hr = screen->dev->CreatePipelineState(&pso_stream_desc, IID_PPV_ARGS(&ret));
++      for (int yt = 1; FAILED(hr) && yt <= 3; yt++) {
++         usleep(20000);
++         HRESULT h2 = screen->dev->CreatePipelineState(&pso_stream_desc, IID_PPV_ARGS(&ret));
++         mesa_loge("yadokari: CreatePipelineState retry %d: 0x%08x -> 0x%08x", yt, (unsigned)hr, (unsigned)h2);
++         hr = h2;
++      }
++      if (FAILED(hr)) {
++         /* 調べもの (yadokari): 記述を 1 か所ずつ変えて作り直し、どれで通るかを見る */
++         D3D12_GRAPHICS_PIPELINE_STATE_DESC base = pso_desc.GraphicsDescV0();
++         const char *names[] = {"ds", "blend", "rast", "samplemask", "ibcut", "il", "gs", "ps"};
++         for (int v = 0; v < 8; v++) {
++            D3D12_GRAPHICS_PIPELINE_STATE_DESC t = base;
++            switch (v) {
++            case 0: t.DepthStencilState.DepthEnable = FALSE; t.DepthStencilState.StencilEnable = FALSE; t.DSVFormat = DXGI_FORMAT_UNKNOWN; break;
++            case 1: memset(&t.BlendState, 0, sizeof t.BlendState); t.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xf;
++                    for (int r = 0; r < 8; r++) { t.BlendState.RenderTarget[r].SrcBlend = t.BlendState.RenderTarget[r].SrcBlendAlpha = D3D12_BLEND_ONE;
++                       t.BlendState.RenderTarget[r].DestBlend = t.BlendState.RenderTarget[r].DestBlendAlpha = D3D12_BLEND_ZERO;
++                       t.BlendState.RenderTarget[r].BlendOp = t.BlendState.RenderTarget[r].BlendOpAlpha = D3D12_BLEND_OP_ADD;
++                       t.BlendState.RenderTarget[r].LogicOp = D3D12_LOGIC_OP_NOOP; } break;
++            case 2: memset(&t.RasterizerState, 0, sizeof t.RasterizerState); t.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++                    t.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; t.RasterizerState.DepthClipEnable = TRUE; break;
++            case 3: t.SampleMask = 0xffffffffu; break;
++            case 4: t.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED; break;
++            case 5: t.InputLayout.NumElements = 0; t.InputLayout.pInputElementDescs = NULL; break;
++            case 6: t.GS.pShaderBytecode = NULL; t.GS.BytecodeLength = 0; break;
++            case 7: t.PS.pShaderBytecode = NULL; t.PS.BytecodeLength = 0; break;
++            }
++            ID3D12PipelineState *vp = NULL;
++            HRESULT hv = screen->dev->CreateGraphicsPipelineState(&t, IID_ID3D12PipelineState, (void **)&vp);
++            mesa_loge("yadokari: 変えた %s: 0x%08x", names[v], (unsigned)hv);
++            if (vp)
++               vp->Release();
++         }
++         mesa_loge("yadokari: 元の記述 ds en %d st %d fmt %d blend0 %d/%d/%d/%d wm %x rast fill %d cull %d fcw %d bias %d clip %d ms %d aa %d cons %d forced %u samplemask %x ibcut %d topo %d il %u",
++                   base.DepthStencilState.DepthEnable, base.DepthStencilState.StencilEnable, base.DSVFormat,
++                   base.BlendState.RenderTarget[0].BlendEnable, base.BlendState.RenderTarget[0].SrcBlend, base.BlendState.RenderTarget[0].DestBlend,
++                   base.BlendState.RenderTarget[0].LogicOpEnable, base.BlendState.RenderTarget[0].RenderTargetWriteMask,
++                   base.RasterizerState.FillMode, base.RasterizerState.CullMode, base.RasterizerState.FrontCounterClockwise,
++                   base.RasterizerState.DepthBias, base.RasterizerState.DepthClipEnable, base.RasterizerState.MultisampleEnable,
++                   base.RasterizerState.AntialiasedLineEnable, base.RasterizerState.ConservativeRaster, base.RasterizerState.ForcedSampleCount,
++                   base.SampleMask, base.IBStripCutValue, base.PrimitiveTopologyType, base.InputLayout.NumElements);
++      }
++      if (FAILED(hr)) {
++         D3D12_GRAPHICS_PIPELINE_STATE_DESC wtd = pso_desc.GraphicsDescV0();
++         HRESULT hw = ydk_create_on_windows_thread(screen->dev, &wtd, &ret);
++         mesa_loge("yadokari: Windows のスレッドで作り直し: 0x%08x", (unsigned)hw);
++         if (SUCCEEDED(hw))
++            return ret;
++      }
++      if (FAILED(hr)) {
++         D3D12_GRAPHICS_PIPELINE_STATE_DESC v0try = pso_desc.GraphicsDescV0();
++         HRESULT h3 = screen->dev->CreateGraphicsPipelineState(&v0try, IID_PPV_ARGS(&ret));
++         mesa_loge("yadokari: V0 path: 0x%08x (stream size %zu)", (unsigned)h3, sizeof(pso_desc));
++         if (SUCCEEDED(h3))
++            return ret;
++      }
++      if (FAILED(hr)) {
++         static int ydk_n;
++         D3D12_GRAPHICS_PIPELINE_STATE_DESC d0 = pso_desc.GraphicsDescV0();
++         char fn[160];
++         int n = ydk_n++;
++         snprintf(fn, sizeof fn, "/data/local/tmp/pso/fail_%d_%d", (int)getpid(), n);
++         auto put = [&](const char *sfx, const void *data, size_t len) {
++            char f2[200];
++            snprintf(f2, sizeof f2, "%s_%s.bin", fn, sfx);
++            FILE *f = fopen(f2, "wb");
++            if (f) {
++               if (len)
++                  fwrite(data, 1, len, f);
++               fclose(f);
++            }
++         };
++         put("desc", &d0, sizeof d0);
++         put("vs", d0.VS.pShaderBytecode, d0.VS.BytecodeLength);
++         put("ps", d0.PS.pShaderBytecode, d0.PS.BytecodeLength);
++         put("gs", d0.GS.pShaderBytecode, d0.GS.BytecodeLength);
++         put("hs", d0.HS.pShaderBytecode, d0.HS.BytecodeLength);
++         put("ds", d0.DS.pShaderBytecode, d0.DS.BytecodeLength);
++         put("il", d0.InputLayout.pInputElementDescs, d0.InputLayout.NumElements * sizeof(D3D12_INPUT_ELEMENT_DESC));
++         char f3[200];
++         snprintf(f3, sizeof f3, "%s_info.txt", fn);
++         FILE *f = fopen(f3, "w");
++         if (f) {
++            fprintf(f, "rootsig %p\ndesc_size %zu\nso %u\ncached %zu\n", (void *)d0.pRootSignature, sizeof d0,
++                    d0.StreamOutput.NumEntries, (size_t)d0.CachedPSO.CachedBlobSizeInBytes);
++            for (unsigned i = 0; i < d0.InputLayout.NumElements; i++)
++               fprintf(f, "sem %u %s\n", i, d0.InputLayout.pInputElementDescs[i].SemanticName);
++            fclose(f);
++         }
++         mesa_loge("yadokari: dumped %s (成功したパイプライン %u 個、シェーダー %zu バイト)", fn, ydk_pso_ok, ydk_pso_bytes);
++         { D3D12_GRAPHICS_PIPELINE_STATE_DESC pp = pso_desc.GraphicsDescV0();
++           mesa_loge("yadokari: ポインタ VS %p+%zu PS %p+%zu GS %p+%zu IL %p rs %p", pp.VS.pShaderBytecode, (size_t)pp.VS.BytecodeLength,
++                     pp.PS.pShaderBytecode, (size_t)pp.PS.BytecodeLength, pp.GS.pShaderBytecode, (size_t)pp.GS.BytecodeLength,
++                     (void *)pp.InputLayout.pInputElementDescs, (void *)pp.pRootSignature); }
++         mesa_loge("yadokari: CreatePipelineState failed hr=0x%08x removed=0x%08x VS=%zu PS=%zu GS=%zu rt=%u ds=%d samples=%u", (unsigned)hr, (unsigned)screen->dev->GetDeviceRemovedReason(), (size_t)pso_desc.GraphicsDescV0().VS.BytecodeLength, (size_t)pso_desc.GraphicsDescV0().PS.BytecodeLength, (size_t)pso_desc.GraphicsDescV0().GS.BytecodeLength, (unsigned)pso_desc.GraphicsDescV0().NumRenderTargets, (int)pso_desc.GraphicsDescV0().DSVFormat, (unsigned)pso_desc.GraphicsDescV0().SampleDesc.Count);
+          std::_Exit(hr);
+          return NULL;
+       }
+@@ -406,11 +540,17 @@ create_gfx_pipeline_state(struct d3d12_context *ctx)
+       D3D12_GRAPHICS_PIPELINE_STATE_DESC v0desc = pso_desc.GraphicsDescV0();
+       if (FAILED(hr = screen->dev->CreateGraphicsPipelineState(&v0desc,
+                                                                IID_PPV_ARGS(&ret)))) {
++         mesa_loge("yadokari: CreatePipelineState failed hr=0x%08x removed=0x%08x VS=%zu PS=%zu GS=%zu rt=%u ds=%d samples=%u", (unsigned)hr, (unsigned)screen->dev->GetDeviceRemovedReason(), (size_t)pso_desc.GraphicsDescV0().VS.BytecodeLength, (size_t)pso_desc.GraphicsDescV0().PS.BytecodeLength, (size_t)pso_desc.GraphicsDescV0().GS.BytecodeLength, (unsigned)pso_desc.GraphicsDescV0().NumRenderTargets, (int)pso_desc.GraphicsDescV0().DSVFormat, (unsigned)pso_desc.GraphicsDescV0().SampleDesc.Count);
+          std::_Exit(hr);
+          return NULL;
+       }
+    }
+ 
++   {
++      D3D12_GRAPHICS_PIPELINE_STATE_DESC dd = pso_desc.GraphicsDescV0();
++      ydk_pso_ok++;
++      ydk_pso_bytes += dd.VS.BytecodeLength + dd.PS.BytecodeLength + dd.GS.BytecodeLength;
++   }
+    return ret;
+ }
+ 
+diff --git a/src/gallium/drivers/d3d12/d3d12_root_signature.cpp b/src/gallium/drivers/d3d12/d3d12_root_signature.cpp
+index 1013931..a430bc6 100644
+--- a/src/gallium/drivers/d3d12/d3d12_root_signature.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_root_signature.cpp
+@@ -1,3 +1,5 @@
++#include <stdio.h>
++#include <unistd.h>
+ /*
+  * Copyright © Microsoft Corporation
+  *
+@@ -237,6 +239,15 @@ create_root_signature(struct d3d12_context *ctx, struct d3d12_root_signature_key
+       debug_printf("CreateRootSignature failed\n");
+       return NULL;
+    }
++   {
++      char fn[128];
++      snprintf(fn, sizeof fn, "/data/local/tmp/pso/rs_%d_%p.bin", (int)getpid(), (void *)ret);
++      FILE *f = fopen(fn, "wb");
++      if (f) {
++         fwrite(sig->GetBufferPointer(), 1, sig->GetBufferSize(), f);
++         fclose(f);
++      }
++   }
+    return ret;
+ }
+ 

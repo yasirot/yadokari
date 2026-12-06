@@ -1,0 +1,30 @@
+egl/wayland: swrast: report buffer age 0 until a resize is applied
+
+dri2_wl_swrast_query_buffer_age() returns the drisw drawable's age, which
+drisw_allocate_textures() resets to 0 only when the drawable is next
+validated with the new size. A client that queries EGL_BUFFER_AGE_EXT
+right after wl_egl_window_resize() gets 1 while the next back buffer is a
+new texture with undefined contents. Firefox's WebRender then redraws
+only the damaged tiles and the rest shows whatever the GPU memory held
+(seen with d3d12 on yadokari and on WSLg, Mesa 25.2.8 and 26.0.8).
+
+Return 0 while the window size differs from the size the surface uses.
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -3062,6 +3062,16 @@
+    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surface);
+ 
+    assert(dri2_dpy->swrast);
++   /* wl_egl_window_resize() takes effect when the drawable is validated
++    * next (drisw_allocate_textures() then drops the textures and resets the
++    * age). Until then the drisw age still describes the old buffers, so a
++    * client that asks right after a resize would keep a back buffer whose
++    * contents are undefined.
++    */
++   if (dri2_surf->wl_win &&
++       (dri2_surf->base.Width != dri2_surf->wl_win->width ||
++        dri2_surf->base.Height != dri2_surf->wl_win->height))
++      return 0;
+    return driSWRastQueryBufferAge(dri2_surf->dri_drawable);
+ }
+ 

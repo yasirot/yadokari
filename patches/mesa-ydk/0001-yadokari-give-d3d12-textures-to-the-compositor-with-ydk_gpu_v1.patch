@@ -1,0 +1,767 @@
+yadokari: give d3d12 textures to the compositor with ydk_gpu_v1
+
+On yadokari (Linux on Windows) there is no DRM device, so EGL on Wayland
+uses the swrast path even with the d3d12 driver: every eglSwapBuffers
+waits for the GPU, maps the back buffer, copies it into a wl_shm buffer,
+and the compositor copies it again to the GPU.
+
+yadokari's Weston (win32-gpu-rail) offers ydk_gpu_v1
+(src/weston-win32/ydk-gpu-v1.xml in yadokari; tools/build/mesa-ydk.sh
+copies it to src/egl/wayland/). When the driver is d3d12 on the same GPU
+(LUID) as the compositor, the color buffers of a surface become shared
+D3D12 textures and the swap copies the GL back buffer into one on the
+GPU, waits on the release fence and signals the acquire fence, all
+through the gallium context. No CPU wait, no readback.
+
+- d3d12: PIPE_BIND_SHARED 2D color textures get a shared heap,
+  ALLOW_SIMULTANEOUS_ACCESS (uncompressed, decays to COMMON so D3D11
+  reads it without a transition) and stay resident. Non-Windows only.
+- d3d12: create_fence_win32 without a handle or a name creates a shared
+  timeline fence; fence_get_win32_handle is available on Linux too
+  (the shared handle is an fd).
+- dri frontend: dri_ydk_gpu_* (supported, texture and fence create and
+  destroy, swap).
+- EGL Wayland swrast: bind ydk_gpu_v1, use it when the LUID matches,
+  fall back to wl_shm when the compositor sends failed.
+  YDK_GPU_PRESENT=0 turns it off (badsize gives a wrong width, to test the fallback).
+diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
+index 15da921..fa21a31 100644
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -57,6 +57,10 @@ struct wl_shm;
+ struct wl_surface;
+ struct zwp_linux_dmabuf_v1;
+ struct zwp_linux_dmabuf_feedback_v1;
++struct ydk_gpu_v1;
++struct ydk_gpu_surface_v1;
++struct pipe_resource;
++struct pipe_fence_handle;
+ #endif
+ 
+ #include <GL/gl.h>
+@@ -287,6 +291,12 @@ struct dri2_egl_display {
+    char *device_name;
+    bool is_render_node;
+    clockid_t presentation_clock_id;
++   /* yadokari (win32-gpu-rail): swrast with d3d12 gives D3D12 textures to the compositor */
++   struct ydk_gpu_v1 *ydk_gpu;
++   uint64_t ydk_gpu_luid;     /* the compositor's GPU (LowPart | HighPart << 32) */
++   bool ydk_gpu_luid_known;
++   bool ydk_gpu_ok;           /* use it for new buffers */
++   bool ydk_gpu_failed;       /* the compositor could not open a texture */
+ #endif
+ 
+ #ifdef HAVE_ANDROID_PLATFORM
+@@ -334,6 +344,12 @@ struct dri2_egl_surface {
+    int format;
+    bool resized;
+    bool received_dmabuf_feedback;
++   /* yadokari (win32-gpu-rail): the color buffers are shared D3D12 textures (ydk_gpu_v1) */
++   bool ydk_gpu;
++   struct ydk_gpu_surface_v1 *ydk_surf;
++   struct pipe_fence_handle *ydk_acquire, *ydk_release;
++   int ydk_acquire_fd, ydk_release_fd;
++   uint64_t ydk_point;        /* the last value given with set_point */
+ #endif
+ 
+ #ifdef HAVE_DRM_PLATFORM
+@@ -351,6 +367,11 @@ struct dri2_egl_surface {
+       /* for swrast */
+       void *data;
+       int data_size;
++      /* for swrast with ydk_gpu_v1: the shared texture, its fd (kept open while the buffer lives) and
++       * the value it was last committed with (the compositor signals release with it) */
++      struct pipe_resource *ydk_tex;
++      int ydk_fd;
++      uint64_t ydk_point;
+ #endif
+ #ifdef HAVE_DRM_PLATFORM
+       struct gbm_bo *bo;
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+index e4b4b71..9f8f7b3 100644
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -30,6 +30,7 @@
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <inttypes.h>
+ #include <limits.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+@@ -57,6 +58,7 @@
+ #include <loader_wayland_helper.h>
+ 
+ #include "linux-dmabuf-unstable-v1-client-protocol.h"
++#include "ydk-gpu-v1-client-protocol.h"
+ #ifdef HAVE_BIND_WL_DISPLAY
+ #include "wayland-drm-client-protocol.h"
+ #endif
+@@ -317,6 +319,12 @@ static const struct wl_buffer_listener wl_buffer_listener = {
+    .release = wl_buffer_release,
+ };
+ 
++/* yadokari (win32-gpu-rail): color buffers as shared D3D12 textures (ydk_gpu_v1), below */
++static void ydk_gpu_free_buffer(struct dri2_egl_surface *dri2_surf, int i);
++static void ydk_gpu_surface_fini(struct dri2_egl_surface *dri2_surf);
++static bool ydk_gpu_allocate_buffer(struct dri2_egl_surface *dri2_surf, int i);
++static void ydk_gpu_surface_disable(struct dri2_egl_surface *dri2_surf);
++
+ static void
+ dri2_wl_formats_fini(struct dri2_wl_formats *formats)
+ {
+@@ -735,6 +743,10 @@ dri2_wl_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+    } else {
+       assert(dri2_dpy->wl_shm);
+       dri2_surf->format = dri2_wl_shm_format_from_visual_idx(visual_idx);
++      /* yadokari: shared D3D12 textures are B8G8R8A8 (ARGB8888 or XRGB8888 for the compositor) */
++      dri2_surf->ydk_gpu = dri2_dpy->ydk_gpu_ok &&
++                           (dri2_surf->format == WL_SHM_FORMAT_ARGB8888 ||
++                            dri2_surf->format == WL_SHM_FORMAT_XRGB8888);
+    }
+ 
+    if (dri2_surf->base.PresentOpaque) {
+@@ -895,7 +907,9 @@ dri2_wl_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+       if (dri2_surf->color_buffers[i].data)
+          munmap(dri2_surf->color_buffers[i].data,
+                 dri2_surf->color_buffers[i].data_size);
++      ydk_gpu_free_buffer(dri2_surf, i);
+    }
++   ydk_gpu_surface_fini(dri2_surf);
+ 
+    if (dri2_surf->throttle_callback)
+       wl_callback_destroy(dri2_surf->throttle_callback);
+@@ -955,6 +969,8 @@ dri2_wl_release_buffers(struct dri2_egl_surface *dri2_surf)
+       if (dri2_surf->color_buffers[i].data)
+          munmap(dri2_surf->color_buffers[i].data,
+                 dri2_surf->color_buffers[i].data_size);
++      /* The compositor keeps its own reference to the texture while the wl_buffer lives */
++      ydk_gpu_free_buffer(dri2_surf, i);
+ 
+       dri2_surf->color_buffers[i].dri_image = NULL;
+       dri2_surf->color_buffers[i].linear_copy = NULL;
+@@ -2761,6 +2777,19 @@ swrast_update_buffers(struct dri2_egl_surface *dri2_surf)
+             if (dri2_surf->back->wayland_buffer.buffer)
+                break;
+ 
++            if (dri2_surf->ydk_gpu) {
++               if (ydk_gpu_allocate_buffer(dri2_surf, i)) {
++                  wl_buffer_add_listener(dri2_surf->back->wayland_buffer.buffer,
++                                         &wl_buffer_listener, dri2_surf);
++                  break;
++               }
++               /* the compositor cannot take the texture: wl_shm from now on */
++               ydk_gpu_surface_disable(dri2_surf);
++               dri2_dpy->ydk_gpu_ok = false;
++               if (dri2_surf->back->wayland_buffer.buffer)
++                  break; /* (not reached: disable dropped the unlocked ones) */
++            }
++
+             if (!dri2_wl_swrast_allocate_buffer(
+                    dri2_surf, dri2_surf->format, dri2_surf->base.Width,
+                    dri2_surf->base.Height, &dri2_surf->back->data,
+@@ -2797,8 +2826,10 @@ swrast_update_buffers(struct dri2_egl_surface *dri2_surf)
+           dri2_surf->color_buffers[i].wayland_buffer.buffer &&
+           dri2_surf->color_buffers[i].age > BUFFER_TRIM_AGE_HYSTERESIS) {
+          loader_wayland_buffer_destroy(&dri2_surf->color_buffers[i].wayland_buffer);
+-         munmap(dri2_surf->color_buffers[i].data,
+-                dri2_surf->color_buffers[i].data_size);
++         if (dri2_surf->color_buffers[i].data)
++            munmap(dri2_surf->color_buffers[i].data,
++                   dri2_surf->color_buffers[i].data_size);
++         ydk_gpu_free_buffer(dri2_surf, i);
+          dri2_surf->color_buffers[i].data = NULL;
+          dri2_surf->color_buffers[i].age = 0;
+       }
+@@ -2920,6 +2951,9 @@ dri2_wl_swrast_put_image2(struct dri_drawable *draw, int op, int x, int y, int w
+    assert(copy_width <= stride);
+ 
+    dst = dri2_wl_swrast_get_backbuffer_data(dri2_surf);
++   /* yadokari: the back buffer is a shared D3D12 texture (no CPU memory). The swap does not come here */
++   if (!dst)
++      return;
+ 
+    dst += x_offset;
+    dst += y * dst_stride;
+@@ -2974,6 +3008,22 @@ dri2_wl_swrast_swap_buffers_with_damage(_EGLDisplay *disp, _EGLSurface *draw,
+       wl_surface_damage(dri2_surf->wayland_surface.wrapper, 0, 0, INT32_MAX,
+                         INT32_MAX);
+ 
++   /* yadokari (win32-gpu-rail): copy the back buffer into the shared texture on the GPU (whole buffer,
++    * the GL back buffer keeps its contents) and give the fence value with the commit. No readback */
++   if (dri2_surf->back->ydk_tex) {
++      uint64_t v = dri2_surf->ydk_point + 1;
++      if (dri_ydk_gpu_swap(dri2_surf->dri_drawable, dri2_surf->back->ydk_tex, dri2_surf->ydk_release,
++                           dri2_surf->back->ydk_point, dri2_surf->ydk_acquire, v)) {
++         dri2_surf->ydk_point = v;
++         dri2_surf->back->ydk_point = v;
++         ydk_gpu_surface_v1_set_point(dri2_surf->ydk_surf, (uint32_t)(v >> 32), (uint32_t)v);
++      }
++      dri2_surf->current = dri2_surf->back;
++      dri2_surf->back = NULL;
++      dri2_wl_swrast_commit_backbuffer(dri2_surf);
++      return EGL_TRUE;
++   }
++
+    /* guarantee full copy for partial update */
+    int w = n_rects == 1 ? (rects[2] - rects[0]) : 0;
+    int copy_width = dri2_wl_swrast_get_stride_for_format(dri2_surf->format, w);
+@@ -3031,6 +3081,156 @@ static const struct wl_shm_listener shm_listener = {
+    .format = shm_handle_format,
+ };
+ 
++/*
++ * yadokari (win32-gpu-rail): the compositor (yadokari's Weston) can take D3D12 textures (ydk_gpu_v1).
++ * With the d3d12 driver on the same GPU, the color buffers become shared textures and the swap copies the
++ * back buffer into one on the GPU, instead of reading it back to the CPU and copying it into wl_shm.
++ * Falls back to wl_shm when the compositor cannot open a texture. YDK_GPU_PRESENT=0 turns it off.
++ */
++static void
++ydk_gpu_handle_adapter(void *data, struct ydk_gpu_v1 *gpu, uint32_t luid_high, uint32_t luid_low)
++{
++   struct dri2_egl_display *dri2_dpy = data;
++   dri2_dpy->ydk_gpu_luid = (uint64_t)luid_high << 32 | luid_low;
++   dri2_dpy->ydk_gpu_luid_known = true;
++}
++
++static void
++ydk_gpu_handle_failed(void *data, struct ydk_gpu_v1 *gpu, struct wl_buffer *buffer)
++{
++   struct dri2_egl_display *dri2_dpy = data;
++   dri2_dpy->ydk_gpu_failed = true;
++   dri2_dpy->ydk_gpu_ok = false;
++}
++
++static const struct ydk_gpu_v1_listener ydk_gpu_listener = {
++   .adapter = ydk_gpu_handle_adapter,
++   .failed = ydk_gpu_handle_failed,
++};
++
++static void
++ydk_gpu_free_buffer(struct dri2_egl_surface *dri2_surf, int i)
++{
++   if (!dri2_surf->color_buffers[i].ydk_tex)
++      return;
++   dri_ydk_gpu_texture_destroy(dri2_surf->color_buffers[i].ydk_tex);
++   close(dri2_surf->color_buffers[i].ydk_fd);
++   dri2_surf->color_buffers[i].ydk_tex = NULL;
++   dri2_surf->color_buffers[i].ydk_fd = -1;
++   dri2_surf->color_buffers[i].ydk_point = 0;
++}
++
++static void
++ydk_gpu_surface_fini(struct dri2_egl_surface *dri2_surf)
++{
++   struct dri2_egl_display *dri2_dpy =
++      dri2_egl_display(dri2_surf->base.Resource.Display);
++   if (dri2_surf->ydk_surf)
++      ydk_gpu_surface_v1_destroy(dri2_surf->ydk_surf);
++   dri2_surf->ydk_surf = NULL;
++   if (dri2_surf->ydk_acquire) {
++      dri_ydk_gpu_fence_destroy(dri2_dpy->dri_screen_render_gpu, dri2_surf->ydk_acquire);
++      close(dri2_surf->ydk_acquire_fd);
++   }
++   if (dri2_surf->ydk_release) {
++      dri_ydk_gpu_fence_destroy(dri2_dpy->dri_screen_render_gpu, dri2_surf->ydk_release);
++      close(dri2_surf->ydk_release_fd);
++   }
++   dri2_surf->ydk_acquire = dri2_surf->ydk_release = NULL;
++}
++
++/* The fences of the surface (once). false if they cannot be made */
++static bool
++ydk_gpu_surface_init(struct dri2_egl_surface *dri2_surf)
++{
++   struct dri2_egl_display *dri2_dpy =
++      dri2_egl_display(dri2_surf->base.Resource.Display);
++   if (dri2_surf->ydk_surf)
++      return true;
++   int afd = -1, rfd = -1;
++   dri2_surf->ydk_acquire = dri_ydk_gpu_fence_create(dri2_dpy->dri_screen_render_gpu, &afd);
++   if (dri2_surf->ydk_acquire)
++      dri2_surf->ydk_acquire_fd = afd;
++   dri2_surf->ydk_release = dri_ydk_gpu_fence_create(dri2_dpy->dri_screen_render_gpu, &rfd);
++   if (dri2_surf->ydk_release)
++      dri2_surf->ydk_release_fd = rfd;
++   if (!dri2_surf->ydk_acquire || !dri2_surf->ydk_release) {
++      ydk_gpu_surface_fini(dri2_surf);
++      return false;
++   }
++   struct ydk_gpu_v1 *wrapper = wl_proxy_create_wrapper(dri2_dpy->ydk_gpu);
++   if (!wrapper) {
++      ydk_gpu_surface_fini(dri2_surf);
++      return false;
++   }
++   wl_proxy_set_queue((struct wl_proxy *)wrapper, dri2_surf->wl_queue);
++   dri2_surf->ydk_surf = ydk_gpu_v1_get_surface(wrapper, dri2_surf->wayland_surface.wrapper);
++   wl_proxy_wrapper_destroy(wrapper);
++   ydk_gpu_surface_v1_set_fences(dri2_surf->ydk_surf, afd, rfd);
++   dri2_surf->ydk_point = 0;
++   return true;
++}
++
++/* A shared texture as color buffer i. false if it cannot be made or the compositor cannot open it */
++static bool
++ydk_gpu_allocate_buffer(struct dri2_egl_surface *dri2_surf, int i)
++{
++   struct dri2_egl_display *dri2_dpy =
++      dri2_egl_display(dri2_surf->base.Resource.Display);
++   if (!ydk_gpu_surface_init(dri2_surf))
++      return false;
++   int fd = -1, w = dri2_surf->base.Width, h = dri2_surf->base.Height;
++   struct pipe_resource *tex = dri_ydk_gpu_texture_create(dri2_dpy->dri_screen_render_gpu, w, h, &fd);
++   if (!tex)
++      return false;
++   struct ydk_gpu_v1 *wrapper = wl_proxy_create_wrapper(dri2_dpy->ydk_gpu);
++   if (!wrapper) {
++      dri_ydk_gpu_texture_destroy(tex);
++      close(fd);
++      return false;
++   }
++   wl_proxy_set_queue((struct wl_proxy *)wrapper, dri2_surf->wl_queue);
++   /* YDK_GPU_PRESENT=badsize (for testing the fallback): give a wrong width so that the compositor sends failed */
++   const char *test = getenv("YDK_GPU_PRESENT");
++   int given_w = test && strcmp(test, "badsize") == 0 ? w + 1 : w;
++   dri2_surf->color_buffers[i].wayland_buffer.buffer =
++      ydk_gpu_v1_create_buffer(wrapper, fd, given_w, h,
++                               dri2_surf->base.PresentOpaque ? WL_SHM_FORMAT_XRGB8888 : dri2_surf->format);
++   wl_proxy_wrapper_destroy(wrapper);
++   dri2_surf->color_buffers[i].ydk_tex = tex;
++   dri2_surf->color_buffers[i].ydk_fd = fd;
++   dri2_surf->color_buffers[i].ydk_point = 0;
++   /* "failed" comes on the display queue */
++   if (roundtrip(dri2_dpy) < 0 || dri2_dpy->ydk_gpu_failed) {
++      loader_wayland_buffer_destroy(&dri2_surf->color_buffers[i].wayland_buffer);
++      dri2_surf->color_buffers[i].wayland_buffer.buffer = NULL;
++      ydk_gpu_free_buffer(dri2_surf, i);
++      return false;
++   }
++   return true;
++}
++
++/* Stop using shared textures for this surface (keeps the shm path working) */
++static void
++ydk_gpu_surface_disable(struct dri2_egl_surface *dri2_surf)
++{
++   for (int i = 0; i < ARRAY_SIZE(dri2_surf->color_buffers); i++) {
++      if (!dri2_surf->color_buffers[i].ydk_tex)
++         continue;
++      if (dri2_surf->color_buffers[i].wayland_buffer.buffer) {
++         if (dri2_surf->color_buffers[i].locked) {
++            dri2_surf->color_buffers[i].wl_release = true;
++         } else {
++            loader_wayland_buffer_destroy(&dri2_surf->color_buffers[i].wayland_buffer);
++            dri2_surf->color_buffers[i].wayland_buffer.buffer = NULL;
++         }
++      }
++      ydk_gpu_free_buffer(dri2_surf, i);
++   }
++   ydk_gpu_surface_fini(dri2_surf);
++   dri2_surf->ydk_gpu = false;
++}
++
+ static void
+ registry_handle_global_swrast(void *data, struct wl_registry *registry,
+                               uint32_t name, const char *interface,
+@@ -3041,6 +3241,10 @@ registry_handle_global_swrast(void *data, struct wl_registry *registry,
+    if (strcmp(interface, wl_shm_interface.name) == 0) {
+       dri2_dpy->wl_shm = wl_registry_bind(registry, name, &wl_shm_interface, 1);
+       wl_shm_add_listener(dri2_dpy->wl_shm, &shm_listener, dri2_dpy);
++   } else if (strcmp(interface, ydk_gpu_v1_interface.name) == 0 &&
++              (!getenv("YDK_GPU_PRESENT") || strcmp(getenv("YDK_GPU_PRESENT"), "0") != 0)) {
++      dri2_dpy->ydk_gpu = wl_registry_bind(registry, name, &ydk_gpu_v1_interface, 1);
++      ydk_gpu_v1_add_listener(dri2_dpy->ydk_gpu, &ydk_gpu_listener, dri2_dpy);
+    } else if (strcmp(interface, wp_presentation_interface.name) == 0) {
+       dri2_dpy->wp_presentation =
+          wl_registry_bind(registry, name, &wp_presentation_interface, 1);
+@@ -3141,6 +3345,15 @@ dri2_initialize_wayland_swrast(_EGLDisplay *disp)
+ 
+    dri2_setup_screen(disp);
+ 
++   /* yadokari (win32-gpu-rail): give shared D3D12 textures when the driver is d3d12 on the compositor's GPU */
++   if (dri2_dpy->ydk_gpu && !dri2_dpy->kopper && dri2_dpy->ydk_gpu_luid_known) {
++      uint64_t luid = 0;
++      dri2_dpy->ydk_gpu_ok = dri_ydk_gpu_supported(dri2_dpy->dri_screen_render_gpu, &luid) &&
++                             luid == dri2_dpy->ydk_gpu_luid;
++      _eglLog(_EGL_DEBUG, "ydk_gpu_v1: %s (driver GPU %016" PRIx64 ", compositor GPU %016" PRIx64 ")",
++              dri2_dpy->ydk_gpu_ok ? "giving D3D12 textures" : "not used", luid, dri2_dpy->ydk_gpu_luid);
++   }
++
+    dri2_wl_setup_swap_interval(disp);
+ 
+    dri2_wl_add_configs_for_visuals(disp);
+@@ -3189,6 +3402,8 @@ dri2_teardown_wayland(struct dri2_egl_display *dri2_dpy)
+       zwp_linux_dmabuf_v1_destroy(dri2_dpy->wl_dmabuf);
+    if (dri2_dpy->wl_shm)
+       wl_shm_destroy(dri2_dpy->wl_shm);
++   if (dri2_dpy->ydk_gpu)
++      ydk_gpu_v1_destroy(dri2_dpy->ydk_gpu);
+    if (dri2_dpy->wl_registry)
+       wl_registry_destroy(dri2_dpy->wl_registry);
+    if (dri2_dpy->wl_dpy_wrapper)
+diff --git a/src/egl/meson.build b/src/egl/meson.build
+index 66bb48d..ccb6ddc 100644
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -123,6 +123,19 @@ if with_dri
+     link_for_egl += libloader_wayland_helper
+     files_egl += files('drivers/dri2/platform_wayland.c')
+     files_egl += wp_files['linux-dmabuf-unstable-v1']
++    # yadokari (win32-gpu-rail): give D3D12 textures to the compositor (wayland/ydk-gpu-v1.xml)
++    files_egl += custom_target(
++      'ydk-gpu-v1-protocol.c',
++      input : 'wayland/ydk-gpu-v1.xml',
++      output : 'ydk-gpu-v1-protocol.c',
++      command : [prog_wl_scanner, wl_scanner_arg, '@INPUT@', '@OUTPUT@'],
++    )
++    files_egl += custom_target(
++      'ydk-gpu-v1-client-protocol.h',
++      input : 'wayland/ydk-gpu-v1.xml',
++      output : 'ydk-gpu-v1-client-protocol.h',
++      command : [prog_wl_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
++    )
+     if with_wayland_bind_display
+       files_egl += [wayland_drm_client_protocol_h]
+       link_for_egl += [libwayland_drm]
+diff --git a/src/gallium/drivers/d3d12/d3d12_fence.cpp b/src/gallium/drivers/d3d12/d3d12_fence.cpp
+index 9a4c021..9eb03fb 100644
+--- a/src/gallium/drivers/d3d12/d3d12_fence.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_fence.cpp
+@@ -88,6 +88,21 @@ fail:
+    return NULL;
+ }
+ 
++struct d3d12_fence *
++d3d12_create_shared_fence(struct d3d12_screen *screen)
++{
++   struct d3d12_fence *ret = CALLOC_STRUCT(d3d12_fence);
++   if (!ret)
++      return NULL;
++   if (FAILED(screen->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&ret->cmdqueue_fence)))) {
++      FREE(ret);
++      return NULL;
++   }
++   ret->type = PIPE_FD_TYPE_TIMELINE_SEMAPHORE_D3D12;
++   pipe_reference_init(&ret->reference, 1);
++   return ret;
++}
++
+ struct d3d12_fence *
+ d3d12_open_fence(struct d3d12_screen *screen, HANDLE handle, const void *name, pipe_fd_type type)
+ {
+diff --git a/src/gallium/drivers/d3d12/d3d12_fence.h b/src/gallium/drivers/d3d12/d3d12_fence.h
+index d6200cd..73c4c8f 100644
+--- a/src/gallium/drivers/d3d12/d3d12_fence.h
++++ b/src/gallium/drivers/d3d12/d3d12_fence.h
+@@ -110,6 +110,10 @@ d3d12_create_fence_raw(ID3D12Fence *d3d12_fence_obj, uint64_t fence_value);
+ struct d3d12_fence *
+ d3d12_open_fence(struct d3d12_screen *screen, HANDLE handle, const void *name, pipe_fd_type type);
+ 
++/* yadokari (win32-gpu-rail): a new timeline fence in a shared heap (another process opens it) */
++struct d3d12_fence *
++d3d12_create_shared_fence(struct d3d12_screen *screen);
++
+ void
+ d3d12_fence_reference(struct d3d12_fence **ptr, struct d3d12_fence *fence);
+ 
+diff --git a/src/gallium/drivers/d3d12/d3d12_resource.cpp b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+index 2d72f65..c4dffab 100644
+--- a/src/gallium/drivers/d3d12/d3d12_resource.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_resource.cpp
+@@ -270,6 +270,20 @@ init_texture(struct d3d12_screen *screen,
+       desc.Flags |= (D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY |
+                      D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+ 
++#ifndef _WIN32
++   /* yadokari (win32-gpu-rail): a 2D color texture that another process opens through the shared fd
++    * (resource_get_handle with WINSYS_HANDLE_TYPE_FD calls CreateSharedHandle). It needs a shared heap.
++    * Simultaneous access keeps it uncompressed and lets it decay to COMMON after each submission, so the
++    * other API (D3D11 in the compositor) can read it without a transition. It stays resident. */
++   const bool ydk_shared = (templ->bind & PIPE_BIND_SHARED) && !heap && templ->nr_samples <= 1 &&
++                           desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
++                           !(templ->bind & PIPE_BIND_DEPTH_STENCIL);
++   if (ydk_shared)
++      desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
++#else
++   const bool ydk_shared = false;
++#endif
++
+    const DXGI_FORMAT *format_cast_list = NULL;
+    uint32_t num_castable_formats = 0;
+ 
+@@ -351,6 +365,10 @@ init_texture(struct d3d12_screen *screen,
+          D3D12_HEAP_FLAGS heap_flags = screen->support_create_not_resident ?
+             D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT : D3D12_HEAP_FLAG_NONE;
+          init_residency = screen->support_create_not_resident ? d3d12_evicted : d3d12_resident;
++         if (ydk_shared) {
++            heap_flags = D3D12_HEAP_FLAG_SHARED;
++            init_residency = d3d12_permanently_resident;
++         }
+ 
+          hres = screen->dev10->CreateCommittedResource3(&heap_pris,
+                                                         heap_flags,
+@@ -379,6 +397,10 @@ init_texture(struct d3d12_screen *screen,
+          D3D12_HEAP_FLAGS heap_flags = screen->support_create_not_resident ?
+             D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT : D3D12_HEAP_FLAG_NONE;
+          init_residency = screen->support_create_not_resident ? d3d12_evicted : d3d12_resident;
++         if (ydk_shared) {
++            heap_flags = D3D12_HEAP_FLAG_SHARED;
++            init_residency = d3d12_permanently_resident;
++         }
+ 
+          hres = screen->dev->CreateCommittedResource(&heap_pris,
+                                                      heap_flags,
+diff --git a/src/gallium/drivers/d3d12/d3d12_screen.cpp b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+index 602e589..92811b7 100644
+--- a/src/gallium/drivers/d3d12/d3d12_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+@@ -1139,6 +1139,14 @@ static void
+ d3d12_create_fence_win32(struct pipe_screen *pscreen, struct pipe_fence_handle **pfence, void *handle, const void *name, enum pipe_fd_type type)
+ {
+    d3d12_fence_reference((struct d3d12_fence **)pfence, nullptr);
++#ifndef _WIN32
++   /* yadokari (win32-gpu-rail): without a handle or a name, make a new shared timeline fence that
++    * fence_get_win32_handle can export (the shared handle is an fd on Linux) */
++   if (type == PIPE_FD_TYPE_TIMELINE_SEMAPHORE_D3D12 && !handle && !name) {
++      *pfence = (struct pipe_fence_handle*) d3d12_create_shared_fence(d3d12_screen(pscreen));
++      return;
++   }
++#endif
+    if(type == PIPE_FD_TYPE_TIMELINE_SEMAPHORE_D3D12)
+       *pfence = (struct pipe_fence_handle*) d3d12_open_fence(d3d12_screen(pscreen), handle, name, type);
+ }
+@@ -1184,7 +1192,7 @@ d3d12_screen_get_fd(struct pipe_screen *pscreen)
+       return -1;
+ }
+ 
+-#ifdef _WIN32
++/* yadokari: also on Linux (WSL's D3D12 returns an fd as the shared handle) */
+ static void* d3d12_fence_get_win32_handle(struct pipe_screen *pscreen,
+                                           struct pipe_fence_handle *fence_handle,
+                                           uint64_t *fence_value)
+@@ -1202,7 +1210,6 @@ static void* d3d12_fence_get_win32_handle(struct pipe_screen *pscreen,
+ 
+    return (void*) shared_handle;
+ }
+-#endif
+ 
+ static void
+ d3d12_query_memory_info(struct pipe_screen *pscreen, struct pipe_memory_info *info)
+@@ -1284,9 +1291,7 @@ d3d12_init_screen_base(struct d3d12_screen *screen, struct sw_winsys *winsys, LU
+    screen->base.create_fence_win32 = d3d12_create_fence_win32;
+    screen->base.interop_query_device_info = d3d12_interop_query_device_info;
+    screen->base.interop_export_object = d3d12_interop_export_object;
+-#ifdef _WIN32
+    screen->base.fence_get_win32_handle = d3d12_fence_get_win32_handle;
+-#endif
+    screen->base.query_memory_info = d3d12_query_memory_info;
+ 
+    screen->d3d12_mod = util_dl_open(
+diff --git a/src/gallium/frontends/dri/dri_util.h b/src/gallium/frontends/dri/dri_util.h
+index c61178c..fc8f2eb 100644
+--- a/src/gallium/frontends/dri/dri_util.h
++++ b/src/gallium/frontends/dri/dri_util.h
+@@ -139,6 +139,25 @@ PUBLIC void
+ driSwapBuffers(struct dri_drawable *drawable);
+ PUBLIC void
+ driSwapBuffersWithDamage(struct dri_drawable *drawable, int nrects, const int *rects);
++
++/* yadokari (win32-gpu-rail): swrast with the d3d12 driver gives shared D3D12 textures to the
++ * compositor (Wayland ydk_gpu_v1) instead of reading the back buffer back (drisw.c) */
++struct pipe_resource;
++struct pipe_fence_handle;
++PUBLIC bool
++dri_ydk_gpu_supported(struct dri_screen *screen, uint64_t *luid);
++PUBLIC struct pipe_resource *
++dri_ydk_gpu_texture_create(struct dri_screen *screen, int width, int height, int *fd);
++PUBLIC void
++dri_ydk_gpu_texture_destroy(struct pipe_resource *res);
++PUBLIC struct pipe_fence_handle *
++dri_ydk_gpu_fence_create(struct dri_screen *screen, int *fd);
++PUBLIC void
++dri_ydk_gpu_fence_destroy(struct dri_screen *screen, struct pipe_fence_handle *fence);
++PUBLIC bool
++dri_ydk_gpu_swap(struct dri_drawable *drawable, struct pipe_resource *dst,
++                 struct pipe_fence_handle *release, uint64_t wait_value,
++                 struct pipe_fence_handle *acquire, uint64_t signal_value);
+ PUBLIC struct dri_context *
+ driCreateNewContext(struct dri_screen *screen, const struct dri_config *config, struct dri_context *shared, void *data);
+ PUBLIC int
+diff --git a/src/gallium/frontends/dri/drisw.c b/src/gallium/frontends/dri/drisw.c
+index 4359ca5..b50cd4e 100644
+--- a/src/gallium/frontends/dri/drisw.c
++++ b/src/gallium/frontends/dri/drisw.c
+@@ -35,6 +35,7 @@
+ #include "pipe/p_context.h"
+ #include "pipe-loader/pipe_loader.h"
+ #include "frontend/drisw_api.h"
++#include "frontend/winsys_handle.h"
+ #include "state_tracker/st_context.h"
+ 
+ #include "dri_screen.h"
+@@ -293,6 +294,153 @@ drisw_swap_buffers(struct dri_drawable *drawable)
+    drisw_swap_buffers_with_damage(drawable, 0, NULL);
+ }
+ 
++/*
++ * yadokari (win32-gpu-rail): give the back buffer to the compositor as a shared D3D12 texture instead of
++ * reading it back to the CPU (Wayland protocol ydk_gpu_v1, used by egl/drivers/dri2/platform_wayland.c).
++ * Only the d3d12 driver can do this. The texture and fences are created here so that all GPU work goes
++ * through the gallium context (the driver may use a threaded context).
++ */
++PUBLIC bool
++dri_ydk_gpu_supported(struct dri_screen *screen, uint64_t *luid)
++{
++   struct pipe_screen *p = screen->base.screen;
++   if (!p || !p->get_name || !p->get_device_luid || !p->create_fence_win32 || !p->fence_get_win32_handle ||
++       !p->resource_get_handle || !p->fence_reference)
++      return false;
++   const char *name = p->get_name(p);
++   if (!name || strncmp(name, "D3D12", 5) != 0)
++      return false;
++   char l[8] = {0};
++   p->get_device_luid(p, l);
++   memcpy(luid, l, sizeof(l)); /* LUID: LowPart then HighPart */
++   return true;
++}
++
++/* A shared B8G8R8A8 texture and its fd (from CreateSharedHandle). NULL on failure */
++PUBLIC struct pipe_resource *
++dri_ydk_gpu_texture_create(struct dri_screen *screen, int width, int height, int *fd)
++{
++   struct pipe_screen *p = screen->base.screen;
++   struct pipe_resource templ;
++   memset(&templ, 0, sizeof(templ));
++   templ.target = PIPE_TEXTURE_2D;
++   templ.format = PIPE_FORMAT_B8G8R8A8_UNORM;
++   templ.width0 = width;
++   templ.height0 = height;
++   templ.depth0 = 1;
++   templ.array_size = 1;
++   templ.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHARED;
++   struct pipe_resource *res = p->resource_create(p, &templ);
++   if (!res)
++      return NULL;
++   struct winsys_handle wh;
++   memset(&wh, 0, sizeof(wh));
++   wh.type = WINSYS_HANDLE_TYPE_FD;
++   if (!p->resource_get_handle(p, NULL, res, &wh, PIPE_HANDLE_USAGE_SHADER_WRITE)) {
++      pipe_resource_reference(&res, NULL);
++      return NULL;
++   }
++   *fd = (int)(intptr_t)wh.handle;
++   return res;
++}
++
++PUBLIC void
++dri_ydk_gpu_texture_destroy(struct pipe_resource *res)
++{
++   pipe_resource_reference(&res, NULL);
++}
++
++/* A new shared timeline fence and its fd. NULL on failure */
++PUBLIC struct pipe_fence_handle *
++dri_ydk_gpu_fence_create(struct dri_screen *screen, int *fd)
++{
++   struct pipe_screen *p = screen->base.screen;
++   struct pipe_fence_handle *fence = NULL;
++   p->create_fence_win32(p, &fence, NULL, NULL, PIPE_FD_TYPE_TIMELINE_SEMAPHORE_D3D12);
++   if (!fence)
++      return NULL;
++   uint64_t value = 0;
++   void *h = p->fence_get_win32_handle(p, fence, &value);
++   if (!h) {
++      p->fence_reference(p, &fence, NULL);
++      return NULL;
++   }
++   *fd = (int)(intptr_t)h;
++   return fence;
++}
++
++PUBLIC void
++dri_ydk_gpu_fence_destroy(struct dri_screen *screen, struct pipe_fence_handle *fence)
++{
++   struct pipe_screen *p = screen->base.screen;
++   p->fence_reference(p, &fence, NULL);
++}
++
++/*
++ * Swap: flush the rendering, wait on the GPU until the compositor released dst (release >= wait_value,
++ * skipped when wait_value is 0), copy the back buffer into dst on the GPU and signal acquire = signal_value.
++ * No CPU wait and no readback. The back buffer keeps its contents (buffer age 1).
++ */
++PUBLIC bool
++dri_ydk_gpu_swap(struct dri_drawable *drawable, struct pipe_resource *dst,
++                 struct pipe_fence_handle *release, uint64_t wait_value,
++                 struct pipe_fence_handle *acquire, uint64_t signal_value)
++{
++   struct dri_context *ctx = dri_get_current();
++   if (!ctx || !dst)
++      return false;
++
++   _mesa_glthread_finish(ctx->st->ctx);
++
++   struct pipe_resource *ptex = drawable->textures[ST_ATTACHMENT_BACK_LEFT];
++   if (!ptex)
++      return false;
++   struct pipe_context *pipe = ctx->st->pipe;
++
++   if (ctx->pp)
++      pp_run(ctx->pp, ptex, ptex, drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL]);
++   if (ctx->hud)
++      hud_run(ctx->hud, ctx->st->cso_context, ptex);
++
++   st_context_flush(ctx->st, ST_FLUSH_FRONT, NULL, NULL, NULL);
++
++   if (drawable->stvis.samples > 1) {
++      /* Resolve the back buffer. */
++      dri_pipe_blit(pipe, drawable->textures[ST_ATTACHMENT_BACK_LEFT],
++                    drawable->msaa_textures[ST_ATTACHMENT_BACK_LEFT]);
++   }
++
++   if (release && wait_value)
++      pipe->fence_server_sync(pipe, release, wait_value);
++
++   struct pipe_blit_info blit;
++   memset(&blit, 0, sizeof(blit));
++   blit.dst.resource = dst;
++   blit.dst.format = dst->format;
++   blit.src.resource = ptex;
++   blit.src.format = ptex->format;
++   unsigned w = MIN2(dst->width0, ptex->width0), h = MIN2(dst->height0, ptex->height0);
++   u_box_2d(0, 0, w, h, &blit.dst.box);
++   u_box_2d(0, 0, w, h, &blit.src.box);
++   blit.mask = PIPE_MASK_RGBA;
++   blit.filter = PIPE_TEX_FILTER_NEAREST;
++   pipe->blit(pipe, &blit);
++
++   if (acquire)
++      pipe->fence_server_signal(pipe, acquire, signal_value);
++   else
++      pipe->flush(pipe, NULL, 0);
++
++   /* Like drisw_copy_to_front: the next frame validates the drawable again and picks up a new window size
++    * (apps such as Firefox create the window at 1x1 and resize it) */
++   drisw_invalidate_drawable(drawable);
++   drawable->buffer_age = 1;
++
++   /* TODO: remove this if the framebuffer state doesn't change. */
++   st_context_invalidate_state(ctx->st, ST_INVALIDATE_FB_STATE);
++   return true;
++}
++
+ static void
+ drisw_copy_sub_buffer(struct dri_drawable *drawable, int x, int y,
+                       int w, int h)
+diff --git a/src/gallium/targets/dri/dri.sym.in b/src/gallium/targets/dri/dri.sym.in
+index e066734..488b339 100644
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -72,6 +72,7 @@
+ 		dri3*;
+ 		loader_dri3*;
+ 		dri_create_drawable;
++		dri_ydk_gpu_*;
+ 		@nouveau_drm_screen_create@
+ 		@radeon_drm_winsys_create@
+ 		@amdgpu_winsys_create@

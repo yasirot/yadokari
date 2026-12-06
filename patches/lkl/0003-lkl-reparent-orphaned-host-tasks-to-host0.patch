@@ -1,0 +1,152 @@
+From 96d4cd1bdbe994d45f93ff0b35ebbbb653b3bb64 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 13:07:45 +0900
+Subject: [PATCH 03/27] lkl: reparent orphaned host tasks to host0
+
+With host_task_clone(), host tasks can form process trees, and a host
+task may exit while it still has children. LKL clears
+init_pid_ns.child_reaper when host0 takes over the init task, so the
+reparenting in forget_original_parent() dereferences a NULL reaper and
+crashes as soon as such a host task exits.
+
+Make host0 a child subreaper instead of restoring child_reaper. Every
+host task is cloned from host0 and inherits has_child_subreaper, so
+orphans are reparented to host0, and since host0 ignores SIGCHLD they
+are reaped automatically once they exit. Nothing changes for host tasks
+created without host_task_clone(), whose parent is host0 already.
+
+Add a boot test where a fork-like host task exits before its own child
+and the child is checked to be reparented to host0. Without this change
+the test crashes in forget_original_parent().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/kernel/syscalls.c | 11 +++++
+ tools/lkl/tests/boot.c     | 82 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 93 insertions(+)
+
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 1bf56cfc0..16359394f 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -269,6 +269,17 @@ int syscalls_init(void)
+ 	// to remove the line of code below to let user-space handle SIGCHLD.
+ 	kernel_sigaction(SIGCHLD, SIG_IGN);
+ 
++	/*
++	 * Host tasks cloned with host_task_clone() can form process trees, so a
++	 * host task may exit before its children. LKL leaves
++	 * init_pid_ns.child_reaper NULL, which the reparenting of the orphans
++	 * would dereference. Make host0 a child subreaper instead: every host
++	 * task inherits has_child_subreaper from it, orphans are reparented to
++	 * host0, and since host0 ignores SIGCHLD they are reaped when they exit.
++	 */
++	current->signal->is_child_subreaper = 1;
++	current->signal->has_child_subreaper = 1;
++
+ 	if (lkl_ops->tls_alloc) {
+ 		task_key = lkl_ops->tls_alloc(del_host_task);
+ 		if (!task_key)
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index 4dfafeb39..8720fd07b 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -788,6 +788,87 @@ static int lkl_test_host_task_clone_errors(void)
+ 	return TEST_SUCCESS;
+ }
+ 
++struct lkl_test_orphan {
++	long parent;		/* host task the child is cloned from */
++	long child, grandchild;	/* as returned by host_task_clone */
++	long ppid_before;	/* parent of the grandchild before the child exits */
++	long ppid_after;	/* ... and after */
++	struct lkl_sem *cloned, *child_exited;
++	lkl_thread_t grandchild_thread;
++};
++
++static void orphan_grandchild(void *arg)
++{
++	struct lkl_test_orphan *t = (struct lkl_test_orphan *)arg;
++
++	t->grandchild = lkl_sys_host_task_clone(t->child, LKL_SIGCHLD);
++	if (t->grandchild > 0)
++		t->ppid_before = lkl_sys_getppid();
++	lkl_host_ops.sem_up(t->cloned);
++	if (t->grandchild <= 0)
++		return;
++
++	lkl_host_ops.sem_down(t->child_exited);
++	t->ppid_after = lkl_sys_getppid();
++	lkl_sys_exit(0);
++}
++
++static void orphan_child(void *arg)
++{
++	struct lkl_test_orphan *t = (struct lkl_test_orphan *)arg;
++
++	t->child = lkl_sys_host_task_clone(t->parent, LKL_SIGCHLD);
++	if (t->child <= 0)
++		return;
++
++	/* stay out of system calls while the grandchild is cloned from us */
++	t->grandchild_thread = lkl_host_ops.thread_create(orphan_grandchild, t);
++	if (t->grandchild_thread)
++		lkl_host_ops.sem_down(t->cloned);
++
++	/* exit while the grandchild is still alive, making it an orphan */
++	lkl_sys_exit(0);
++}
++
++static int lkl_test_host_task_clone_orphan(void)
++{
++	struct lkl_test_orphan t;
++	int ret = TEST_FAILURE;
++	lkl_thread_t tid;
++
++	memset(&t, 0, sizeof(t));
++	t.parent = lkl_sys_getpid();
++	t.cloned = lkl_host_ops.sem_alloc(0);
++	t.child_exited = lkl_host_ops.sem_alloc(0);
++
++	tid = lkl_host_ops.thread_create(orphan_child, &t);
++	if (!tid || lkl_host_ops.thread_join(tid)) {
++		lkl_test_logf("failed to run the child thread\n");
++		goto out;
++	}
++	if (t.child <= 0 || t.grandchild <= 0 || !t.grandchild_thread) {
++		lkl_test_logf("child=%ld grandchild=%ld\n", t.child, t.grandchild);
++		goto out;
++	}
++
++	/* the child has exited: the grandchild must now belong to host0 */
++	lkl_host_ops.sem_up(t.child_exited);
++	lkl_host_ops.thread_join(t.grandchild_thread);
++	if (t.ppid_before != t.child || t.ppid_after != t.parent) {
++		lkl_test_logf("grandchild ppid %ld -> %ld, child %ld, host0 %ld\n",
++			      t.ppid_before, t.ppid_after, t.child, t.parent);
++		goto out;
++	}
++
++	lkl_test_logf("grandchild %ld reparented from %ld to %ld\n",
++		      t.grandchild, t.ppid_before, t.ppid_after);
++	ret = TEST_SUCCESS;
++out:
++	lkl_host_ops.sem_free(t.cloned);
++	lkl_host_ops.sem_free(t.child_exited);
++	return ret;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -1052,6 +1133,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(host_task_clone_fork),
+ 	LKL_TEST(host_task_clone_thread),
+ 	LKL_TEST(host_task_clone_errors),
++	LKL_TEST(host_task_clone_orphan),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

@@ -1,0 +1,151 @@
+From f88ea3980e84ac2b8b6748330ea3b54a28f0e284 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sun, 15 Nov 2026 23:10:00 +0900
+Subject: [PATCH 18/27] lkl: tell the host when a signal becomes pending for a
+ host task
+
+A host task spends most of its time outside the kernel: its host thread
+runs application code and enters LKL only for system calls. A signal that
+becomes pending meanwhile (a timer, SIGCHLD, a signal sent by another task,
+a tty signal) sets TIF_SIGPENDING, but there is no one to wake up:
+signal_wake_up_state() wakes tasks that sleep in the kernel, and
+kick_process() is empty without SMP.
+The host had to poll every host task (host_task_get_signal or a zero
+timeout ppoll), which costs a trip through the LKL CPU lock per task and
+per period. With a browser that runs hundreds of threads, polling every
+10ms took most of a CPU core while the browser was idle.
+
+Add CONFIG_ARCH_HAS_SIGNAL_WAKE_UP: signal_wake_up_state() calls
+arch_signal_wake_up() after marking the task. LKL selects it and implements
+it with a new optional host operation, signal_wake_up(pid), called for host
+tasks only. The host can then make the host thread fetch the signal right
+away and stop polling.
+
+The operation is called with the signal lock held, possibly from interrupt
+context, so it must not block or call back into LKL. It is called whether
+or not wake_up_state() woke the task: a host task in the middle of a
+system call that does not sleep also needs to look again afterwards.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/Kconfig                         |  9 +++++++++
+ arch/lkl/Kconfig                     |  1 +
+ arch/lkl/include/uapi/asm/host_ops.h |  9 +++++++++
+ arch/lkl/kernel/threads.c            | 12 ++++++++++++
+ include/linux/sched/signal.h         |  5 +++++
+ kernel/signal.c                      |  1 +
+ 6 files changed, 37 insertions(+)
+
+diff --git a/arch/Kconfig b/arch/Kconfig
+index 61c079c69..0a96c14bb 100644
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -270,6 +270,15 @@ config TRACE_IRQFLAGS_NMI_SUPPORT
+ config HAVE_ARCH_TRACEHOOK
+ 	bool
+ 
++config ARCH_HAS_SIGNAL_WAKE_UP
++	bool
++	help
++	  The architecture provides arch_signal_wake_up(), which
++	  signal_wake_up_state() calls after it marks a task signal
++	  pending. LKL uses it to tell the host about host tasks that run
++	  application code outside the kernel and would not notice the
++	  signal until their next system call.
++
+ config HAVE_DMA_CONTIGUOUS
+ 	bool
+ 
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 99c427216..41a253048 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -3,6 +3,7 @@ config LKL
+ 	depends on !SMP && !COREDUMP && !SECCOMP && !UPROBES && !COMPAT && !USER_RETURN_NOTIFIER
+ 	select ARCH_THREAD_STACK_ALLOCATOR
+ 	select ARCH_HAS_TASK_CMDLINE
++	select ARCH_HAS_SIGNAL_WAKE_UP
+ 	select GENERIC_ATOMIC64
+ 	select GENERIC_HWEIGHT
+ 	select FLATMEM
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index fa5f20ed9..0d3b5b624 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -232,6 +232,13 @@ struct lkl_hostfs_ops;
+  * host's own calls), or 1 after storing the allowed range [*start, *end) (an
+  * empty range denies every user access). access_ok() and the string helpers
+  * check user pointers against it
++ *
++ * @signal_wake_up - optional; a signal became pending for the host task @pid
++ * (a thread id in the initial pid namespace). The host thread of the task
++ * may be running application code outside the kernel, where nothing else
++ * tells it; the host can then make it fetch the signal (host_task_get_signal)
++ * without polling. Called with the signal lock of the task held, possibly
++ * from interrupt context: it must not block or call back into LKL
+  */
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+@@ -302,6 +309,8 @@ struct lkl_host_operations {
+ 	int (*task_cmdline)(int pid, char *buf, int size);
+ 
+ 	int (*user_range)(unsigned long *start, unsigned long *end);
++
++	void (*signal_wake_up)(int pid);
+ };
+ 
+ /*
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 47842e4bf..5af5e4676 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -143,6 +143,18 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	return abs_prev;
+ }
+ 
++/*
++ * A signal became pending for @t (signal_wake_up_state()). A host task that
++ * is outside the kernel (its host thread runs application code) is not
++ * sleeping in the kernel, so waking it up does nothing: tell the host.
++ */
++void arch_signal_wake_up(struct task_struct *t)
++{
++	if (lkl_ops->signal_wake_up && test_tsk_thread_flag(t, TIF_HOST_THREAD) &&
++	    !(t->flags & PF_KTHREAD))
++		lkl_ops->signal_wake_up(task_pid_nr(t));
++}
++
+ int host_task_stub(void *unused)
+ {
+ 	return 0;
+diff --git a/include/linux/sched/signal.h b/include/linux/sched/signal.h
+index c8ed09ac2..f5d463e58 100644
+--- a/include/linux/sched/signal.h
++++ b/include/linux/sched/signal.h
+@@ -436,6 +436,11 @@ extern void recalc_sigpending(void);
+ extern void calculate_sigpending(void);
+ 
+ extern void signal_wake_up_state(struct task_struct *t, unsigned int state);
++#ifdef CONFIG_ARCH_HAS_SIGNAL_WAKE_UP
++void arch_signal_wake_up(struct task_struct *t);
++#else
++static inline void arch_signal_wake_up(struct task_struct *t) { }
++#endif
+ 
+ static inline void signal_wake_up(struct task_struct *t, bool fatal)
+ {
+diff --git a/kernel/signal.c b/kernel/signal.c
+index af4ba1dde..e3fb6f74b 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -771,6 +771,7 @@ void signal_wake_up_state(struct task_struct *t, unsigned int state)
+ 	 */
+ 	if (!wake_up_state(t, state | TASK_INTERRUPTIBLE))
+ 		kick_process(t);
++	arch_signal_wake_up(t);
+ }
+ 
+ /*
+-- 
+2.53.0
+

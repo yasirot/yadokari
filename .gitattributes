@@ -1,0 +1,22 @@
+# WSL2 / MSYS2 の bash で実行するスクリプトは LF で持つ
+*.sh text eol=lf
+*.py text eol=lf
+*.gdb text eol=lf
+tools/build/lkl-cc text eol=lf
+tools/build/mingw-as text eol=lf
+# システムディストリに入れる台本 (拡張子なし)
+tools/image/system/* text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.md text eol=lf
+LKL_COMMIT text eol=lf
+# LTP の runtest の形の一覧 (LKL の中の bash の run.sh が読む)
+tests/ltp/regress text eol=lf
+# 外部のカーネルモジュールの kbuild の Makefile (tests/kmod)
+tests/kmod/**/Makefile text eol=lf
+# 上流に出すパッチはバイト列をそのまま保つ (改行を変えると当たらなくなる)
+*.patch -text
+*.ps1 text eol=crlf
+tools/dist/etc-ydk.conf text eol=lf
+# weston-mirror に写して WSL2 で使う (src/weston-win32)
+meson.build text eol=lf

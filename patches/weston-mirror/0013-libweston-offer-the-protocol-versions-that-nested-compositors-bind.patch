@@ -1,0 +1,161 @@
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Subject: [PATCH] libweston: offer the protocol versions that nested compositors bind
+
+Hyprland (Aquamarine's Wayland backend) and other nested compositors bind
+wl_compositor 6, wl_seat 9 and xdg_wm_base 6 without looking at the
+version the compositor offers, so a lower version is a protocol error.
+
+- wl_surface v5: offset, the pending offset like attach's x and y.
+  wl_compositor is offered up to 6 (v6 only adds events).
+- wl_pointer v8 replaces axis_discrete with axis_value120: send that to
+  v8 clients. wl_seat is offered up to 9 (v9 only adds an event).
+- xdg_wm_base 6: accept the positioner requests of v3 (reactive and the
+  parent's size and configure are not used), and answer
+  xdg_popup.reposition with repositioned and a configure at the same
+  position. v4 to v6 only add events and states.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/libweston-desktop/xdg-shell.c b/libweston-desktop/xdg-shell.c
+index 4a9eb97..722fc90 100644
+--- a/libweston-desktop/xdg-shell.c
++++ b/libweston-desktop/xdg-shell.c
+@@ -44,7 +44,7 @@
+  * implements the older unstable xdg shell v6 protocol.
+  ************************************************************************************/
+ 
+-#define WD_XDG_SHELL_PROTOCOL_VERSION 1
++#define WD_XDG_SHELL_PROTOCOL_VERSION 6
+ 
+ static const char *weston_desktop_xdg_toplevel_role = "xdg_toplevel";
+ static const char *weston_desktop_xdg_popup_role = "xdg_popup";
+@@ -310,6 +310,26 @@ weston_desktop_xdg_positioner_destroy(struct wl_resource *resource)
+ 	free(positioner);
+ }
+ 
++static void
++weston_desktop_xdg_positioner_protocol_set_reactive(struct wl_client *wl_client,
++						    struct wl_resource *resource)
++{
++}
++
++static void
++weston_desktop_xdg_positioner_protocol_set_parent_size(struct wl_client *wl_client,
++						       struct wl_resource *resource,
++						       int32_t width, int32_t height)
++{
++}
++
++static void
++weston_desktop_xdg_positioner_protocol_set_parent_configure(struct wl_client *wl_client,
++							    struct wl_resource *resource,
++							    uint32_t serial)
++{
++}
++
+ static const struct xdg_positioner_interface weston_desktop_xdg_positioner_implementation = {
+ 	.destroy                   = weston_desktop_destroy_request,
+ 	.set_size                  = weston_desktop_xdg_positioner_protocol_set_size,
+@@ -318,6 +338,9 @@ static const struct xdg_positioner_interface weston_desktop_xdg_positioner_imple
+ 	.set_gravity               = weston_desktop_xdg_positioner_protocol_set_gravity,
+ 	.set_constraint_adjustment = weston_desktop_xdg_positioner_protocol_set_constraint_adjustment,
+ 	.set_offset                = weston_desktop_xdg_positioner_protocol_set_offset,
++	.set_reactive              = weston_desktop_xdg_positioner_protocol_set_reactive,
++	.set_parent_size           = weston_desktop_xdg_positioner_protocol_set_parent_size,
++	.set_parent_configure      = weston_desktop_xdg_positioner_protocol_set_parent_configure,
+ };
+ 
+ static void
+@@ -929,9 +952,26 @@ weston_desktop_xdg_popup_resource_destroy(struct wl_resource *resource)
+ 		weston_desktop_surface_resource_destroy(resource);
+ }
+ 
++/* The position is kept: send repositioned and a new configure, which the client waits for */
++static void
++weston_desktop_xdg_popup_protocol_reposition(struct wl_client *wl_client,
++					     struct wl_resource *resource,
++					     struct wl_resource *positioner_resource,
++					     uint32_t token)
++{
++	struct weston_desktop_surface *dsurface =
++		wl_resource_get_user_data(resource);
++	struct weston_desktop_xdg_popup *popup =
++		weston_desktop_surface_get_implementation_data(dsurface);
++
++	xdg_popup_send_repositioned(resource, token);
++	weston_desktop_xdg_surface_schedule_configure(&popup->base);
++}
++
+ static const struct xdg_popup_interface weston_desktop_xdg_popup_implementation = {
+ 	.destroy             = weston_desktop_destroy_request,
+ 	.grab                = weston_desktop_xdg_popup_protocol_grab,
++	.reposition          = weston_desktop_xdg_popup_protocol_reposition,
+ };
+ 
+ static void
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 0b8d76b..3d48e7f 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -3869,6 +3869,16 @@ surface_set_buffer_scale(struct wl_client *client,
+ 	surface->pending.buffer_viewport.changed = 1;
+ }
+ 
++static void
++surface_offset(struct wl_client *client, struct wl_resource *resource,
++	       int32_t sx, int32_t sy)
++{
++	struct weston_surface *surface = wl_resource_get_user_data(resource);
++
++	surface->pending.sx = sx;
++	surface->pending.sy = sy;
++}
++
+ static const struct wl_surface_interface surface_interface = {
+ 	surface_destroy,
+ 	surface_attach,
+@@ -3879,7 +3889,8 @@ static const struct wl_surface_interface surface_interface = {
+ 	surface_commit,
+ 	surface_set_buffer_transform,
+ 	surface_set_buffer_scale,
+-	surface_damage_buffer
++	surface_damage_buffer,
++	surface_offset,
+ };
+ 
+ static void
+@@ -7491,7 +7502,8 @@ weston_compositor_create(struct wl_display *display,
+ 
+ 	ec->content_protection = NULL;
+ 
+-	if (!wl_global_create(ec->wl_display, &wl_compositor_interface, 4,
++	if (!wl_global_create(ec->wl_display, &wl_compositor_interface,
++			      MIN(wl_compositor_interface.version, 6),
+ 			      ec, compositor_bind))
+ 		goto fail;
+ 
+diff --git a/libweston/input.c b/libweston/input.c
+index 3ed1ca4..dfd1e07 100644
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -663,6 +663,11 @@ weston_pointer_send_axis(struct weston_pointer *pointer,
+ 	msecs = timespec_to_msec(time);
+ 	wl_resource_for_each(resource, resource_list) {
+ 		if (event->has_discrete &&
++		    wl_resource_get_version(resource) >=
++		    WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
++			wl_pointer_send_axis_value120(resource, event->axis,
++						      event->discrete * 120);
++		else if (event->has_discrete &&
+ 		    wl_resource_get_version(resource) >=
+ 		    WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
+ 			wl_pointer_send_axis_discrete(resource, event->axis,
+@@ -3426,7 +3431,7 @@ weston_seat_init(struct weston_seat *seat, struct weston_compositor *ec,
+ 	wl_signal_init(&seat->updated_caps_signal);
+ 
+ 	seat->global = wl_global_create(ec->wl_display, &wl_seat_interface,
+-					MIN(wl_seat_interface.version, 7),
++					MIN(wl_seat_interface.version, 9),
+ 					seat, bind_seat);
+ 
+ 	seat->compositor = ec;

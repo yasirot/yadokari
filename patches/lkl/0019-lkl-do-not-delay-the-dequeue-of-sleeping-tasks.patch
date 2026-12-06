@@ -1,0 +1,60 @@
+From bcfe0be481503f4af8fde96f9a828b8cf828875d Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 14:00:00 +0900
+Subject: [PATCH 19/27] lkl: do not delay the dequeue of sleeping tasks
+
+lkl_cpu_put() switches away from a host task that releases the CPU when
+another task is runnable (!single_task_running()). With DELAY_DEQUEUE, a
+task that is not eligible when it sleeps stays queued, so rq->nr_running
+counts it although it cannot run.
+
+idle_host_task is the current task whenever the CPU is idle, and keeps
+accruing runtime then, since its host thread sleeps without switching
+away. When a host thread enters the kernel, switch_to_host_task() puts
+idle_host_task to sleep, usually with negative lag, and its dequeue is
+delayed. When the system call is done, lkl_cpu_put() sees two runnable
+tasks and switches away from the host task; the scheduler picks and
+dequeues the delayed idle_host_task, then switches to the idle task,
+which wakes idle_host_task again. Every system call then costs three
+context switches and two hand-overs of the CPU between host threads.
+
+A process that calls getppid() in a loop goes through this after a few
+tens of milliseconds: the time per call grows from about 0.9us to about
+5.5us with one voluntary context switch per call, and four to 32 such
+processes reach 160,000 to 210,000 calls per second in total instead of
+320,000 to 590,000. The run queue shows idle_host_task in the D state,
+not eligible, and still in the tree.
+
+Disable DELAY_DEQUEUE by default for LKL. It can still be changed in
+debugfs (sched/features).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ kernel/sched/features.h | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 290874079..7a6d4b66a 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -46,7 +46,17 @@ SCHED_FEAT(CACHE_HOT_BUDDY, true)
+  *
+  * DELAY_ZERO clips the lag on dequeue (or wakeup) to 0.
+  */
++#ifdef CONFIG_LKL
++/*
++ * LKL: a delayed task keeps rq->nr_running above one, and lkl_cpu_put() then
++ * switches away from a host task after every system call. idle_host_task is
++ * the current task while the CPU is idle, so it is often not eligible when a
++ * host thread enters the kernel and puts it to sleep.
++ */
++SCHED_FEAT(DELAY_DEQUEUE, false)
++#else
+ SCHED_FEAT(DELAY_DEQUEUE, true)
++#endif
+ SCHED_FEAT(DELAY_ZERO, true)
+ 
+ /*
+-- 
+2.53.0
+

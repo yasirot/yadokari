@@ -1,0 +1,187 @@
+From 942cfa939e7ed1c7dd372b7c03cfa21704dc1d74 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 01:08:01 +0900
+Subject: [PATCH 09/27] lkl: support namespaces for host tasks
+
+Containers (runc and the like) create processes in new namespaces with
+clone(CLONE_NEW*) and look at the ids that a task sees in its own pid
+namespace. Host tasks are created with host_task_clone(), which did not
+accept the CLONE_NEW* flags, and which returned the thread id as seen
+from the new task: in a new pid namespace, that is 1, which the
+application cannot use to refer to the task later (host_task_clone()
+looks the task to clone up in the initial pid namespace).
+
+Let host_task_clone() take the CLONE_NEW* flags, which kernel_clone()
+handles as for clone(), and return the thread id of the new task in the
+initial pid namespace. Add host_task_pid() to translate such an id to the
+thread id or thread group id that the calling task sees (to return the
+right ids to the application, e.g. the child of fork() as seen by its
+parent), or to the thread group id in the initial pid namespace.
+
+host_task_ptrace() also takes the new child of a traced task by its id in
+the initial pid namespace.
+---
+ arch/lkl/include/asm/unistd.h      |  1 +
+ arch/lkl/include/uapi/asm/unistd.h |  1 +
+ arch/lkl/kernel/ptrace.c           |  5 +--
+ arch/lkl/kernel/syscalls.c         | 57 +++++++++++++++++++++++++++---
+ 4 files changed, 58 insertions(+), 6 deletions(-)
+
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index 1aa83e17a..7e921d060 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -5,6 +5,7 @@ __SYSCALL(__NR_new_thread_group_leader, sys_new_thread_group_leader)
+ __SYSCALL(__NR_host_task_clone, sys_host_task_clone)
+ __SYSCALL(__NR_host_task_get_signal, sys_host_task_get_signal)
+ __SYSCALL(__NR_host_task_ptrace, sys_host_task_ptrace)
++__SYSCALL(__NR_host_task_pid, sys_host_task_pid)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index 9083ede7c..e975a723c 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -19,3 +19,4 @@
+ #define __NR_host_task_clone		(__NR_arch_specific_syscall + 2)
+ #define __NR_host_task_get_signal	(__NR_arch_specific_syscall + 3)
+ #define __NR_host_task_ptrace		(__NR_arch_specific_syscall + 4)
++#define __NR_host_task_pid		(__NR_arch_specific_syscall + 5)
+diff --git a/arch/lkl/kernel/ptrace.c b/arch/lkl/kernel/ptrace.c
+index 6d95b018b..e852a7e8d 100644
+--- a/arch/lkl/kernel/ptrace.c
++++ b/arch/lkl/kernel/ptrace.c
+@@ -160,7 +160,7 @@ static struct task_struct *get_child(pid_t tid)
+ 	struct task_struct *child;
+ 
+ 	rcu_read_lock();
+-	child = find_task_by_vpid(tid);
++	child = find_task_by_pid_ns(tid, &init_pid_ns);
+ 	if (child)
+ 		get_task_struct(child);
+ 	rcu_read_unlock();
+@@ -233,7 +233,8 @@ static int child_event(int op)
+  * @op: LKL_PTRACE_*
+  * @arg: for LKL_PTRACE_REPORT_ENTRY / EXIT, the registers (see above); for
+  * LKL_PTRACE_REPORT_EXEC, the thread id before the execve(); for the
+- * ATTACH_ / REPORT_ FORK / VFORK / CLONE operations, the new child
++ * ATTACH_ / REPORT_ FORK / VFORK / CLONE operations, the new child (its
++ * thread id in the initial pid namespace, as host_task_clone() returns)
+  *
+  * The application calls it around the system calls of a task when told to
+  * (LKL_PTRACE_SYSCALL), after a successful execve() that it did itself
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 6840f6691..7483a67b1 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -3,6 +3,7 @@
+ #include <linux/sched.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/signal.h>
++#include <linux/pid_namespace.h>
+ #include <linux/interrupt.h>
+ #include <linux/jhash.h>
+ #include <linux/slab.h>
+@@ -29,6 +30,8 @@ asmlinkage long sys_host_task_ptrace(int op, unsigned long arg);
+ 
+ static asmlinkage long sys_host_task_get_signal(siginfo_t __user *info);
+ 
++static asmlinkage long sys_host_task_pid(pid_t tid, int kind);
++
+ typedef long (*syscall_handler_t)(long arg1, ...);
+ 
+ #undef __SYSCALL
+@@ -65,7 +68,10 @@ static long run_syscall(long no, long *params)
+ 
+ /* Flags that may be passed to the host_task_clone system call. */
+ #define HOST_TASK_CLONE_FLAGS (CLONE_FS | CLONE_FILES | CLONE_SIGHAND |	\
+-			       CLONE_THREAD | CLONE_PARENT | CSIGNAL)
++			       CLONE_THREAD | CLONE_PARENT | CSIGNAL |	\
++			       CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |	\
++			       CLONE_NEWPID | CLONE_NEWNET |		\
++			       CLONE_NEWCGROUP | CLONE_NEWUSER)
+ 
+ static int host_task_id;
+ static struct task_struct *host0;
+@@ -88,8 +94,12 @@ static int new_host_task(struct task_struct **task, struct task_struct *from,
+ 	if (pid < 0)
+ 		return pid;
+ 
++	/*
++	 * kernel_thread() returns the pid in the pid namespace of @from (the
++	 * current task), which need not be the initial one.
++	 */
+ 	rcu_read_lock();
+-	*task = find_task_by_pid_ns(pid, &init_pid_ns);
++	*task = find_task_by_vpid(pid);
+ 	rcu_read_unlock();
+ 
+ 	/*
+@@ -440,7 +450,8 @@ SYSCALL_DEFINE0(new_thread_group_leader)
+  *
+  * @pid: the host task to clone (its thread id), or 0 for host0
+  * @flags: a combination of CLONE_FS, CLONE_FILES, CLONE_SIGHAND,
+- * CLONE_THREAD and CLONE_PARENT, and the exit signal in the low byte
++ * CLONE_THREAD and CLONE_PARENT, and the exit signal in the low byte; the
++ * CLONE_NEW* flags put the new task in new namespaces as clone() does
+  *
+  * Must be the first system call made from a host thread; the host task is
+  * created by lkl_syscall() and this handler only runs in the new task. This
+@@ -456,6 +467,10 @@ SYSCALL_DEFINE0(new_thread_group_leader)
+  * The host thread of @pid must not be inside a system call while the clone
+  * is made, since the calling host thread briefly runs as @pid.
+  *
++ * Thread ids are those of the initial pid namespace, both for @pid and for
++ * the result, since tasks may be in different pid namespaces; see
++ * host_task_pid() for the ids that a task sees.
++ *
+  * Returns the thread id of the new task, -EBUSY if the calling host thread
+  * already has a host task, -ESRCH if @pid does not exist, or -EINVAL if @pid
+  * is not a host task or @flags is not supported.
+@@ -463,7 +478,41 @@ SYSCALL_DEFINE0(new_thread_group_leader)
+ SYSCALL_DEFINE2(host_task_clone, pid_t, pid, unsigned long, flags)
+ {
+ 	// The new task has been created in lkl_syscall routine.
+-	return task_pid_vnr(current);
++	return task_pid_nr(current);
++}
++
++/**
++ * host_task_pid - translate the id of a task for the calling task
++ *
++ * @tid: the thread id of a task in the initial pid namespace (as returned by
++ * host_task_clone())
++ * @kind: 0 for its thread id and 1 for its thread group id as seen from the
++ * pid namespace of the calling task, 2 for its thread group id in the
++ * initial pid namespace
++ *
++ * Returns the id, 0 if the task is not visible from the calling task, or
++ * -ESRCH if it does not exist.
++ */
++SYSCALL_DEFINE2(host_task_pid, pid_t, tid, int, kind)
++{
++	struct pid_namespace *ns = task_active_pid_ns(current);
++	struct task_struct *task;
++	pid_t ret;
++
++	rcu_read_lock();
++	task = find_task_by_pid_ns(tid, &init_pid_ns);
++	if (!task)
++		ret = -ESRCH;
++	else if (kind == 0)
++		ret = task_pid_nr_ns(task, ns);
++	else if (kind == 1)
++		ret = task_tgid_nr_ns(task, ns);
++	else if (kind == 2)
++		ret = task_tgid_nr(task);
++	else
++		ret = -EINVAL;
++	rcu_read_unlock();
++	return ret;
+ }
+ 
+ /*
+-- 
+2.53.0
+

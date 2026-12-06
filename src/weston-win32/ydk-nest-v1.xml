@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="ydk_nest_v1">
+  <copyright>
+    Copyright © 2026 yasirot and the yadokari contributors
+    SPDX-License-Identifier: MIT
+  </copyright>
+
+  <interface name="ydk_nest_v1" version="1">
+    <description summary="Windows features for the windows of a nested compositor">
+      This protocol exists only on yadokari (Linux on Windows), with the win32-rail mode of Weston, which
+      shows each toplevel surface as a Windows window and attaches the Windows IME to the window of a surface
+      whose client enables text-input-v3.
+
+      A nested compositor (Hyprland) shows its whole output in one surface of Weston. It neither uses
+      text-input-v3 nor draws window decorations. A helper process that is the parent or a child of that
+      compositor's process (ydk-nest) asks here for those Windows features on behalf of the compositor, the
+      "related client": the Wayland client of Weston whose process is the parent or a child of the caller's.
+      If there is no related client, the error no_related_client is posted.
+    </description>
+
+    <enum name="error">
+      <entry name="no_related_client" value="0" summary="no client is the parent or a child of the caller"/>
+    </enum>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="get_input">
+      <description summary="the Windows IME for the surfaces of the related client">
+        See ydk_ime_input_v1.
+      </description>
+      <arg name="id" type="new_id" interface="ydk_ime_input_v1"/>
+      <arg name="seat" type="object" interface="wl_seat"/>
+    </request>
+
+    <request name="set_frame">
+      <description summary="give the toplevel windows of the related client a Windows frame">
+        The Windows windows of the related client's toplevel surfaces get a title bar with the minimize,
+        and close buttons, and can be moved with it. Closing sends xdg_toplevel.close and the closed event.
+      </description>
+    </request>
+
+    <event name="closed">
+      <description summary="the user closed a framed window of the related client">
+        The helper should end the nested compositor, which may keep running without an output.
+      </description>
+    </event>
+  </interface>
+
+  <interface name="ydk_ime_input_v1" version="1">
+    <description summary="text input for the surfaces of the related client">
+      The requests and the events are those of zwp_text_input_v3 without the surface arguments: enter and
+      leave tell that a surface of the related client gains or loses the keyboard focus. While it is enabled
+      and such a surface has the focus, the Windows IME is attached to that window, and the composition and
+      the committed text come here instead of going to the surface's client. The cursor rectangle is in the
+      coordinates of the focused surface. The serial of done is the number of commit requests.
+    </description>
+
+    <request name="destroy" type="destructor"/>
+    <request name="enable"/>
+    <request name="disable"/>
+    <request name="set_content_type">
+      <arg name="hint" type="uint"/>
+      <arg name="purpose" type="uint"/>
+    </request>
+    <request name="set_cursor_rectangle">
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+    <request name="commit"/>
+
+    <event name="enter"/>
+    <event name="leave"/>
+    <event name="preedit_string">
+      <arg name="text" type="string" allow-null="true"/>
+      <arg name="cursor_begin" type="int"/>
+      <arg name="cursor_end" type="int"/>
+    </event>
+    <event name="commit_string">
+      <arg name="text" type="string" allow-null="true"/>
+    </event>
+    <event name="done">
+      <arg name="serial" type="uint"/>
+    </event>
+  </interface>
+</protocol>

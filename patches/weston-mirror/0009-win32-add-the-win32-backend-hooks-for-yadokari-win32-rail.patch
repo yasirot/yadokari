@@ -1,0 +1,154 @@
+From dc53ecfb7011055e9da2e72eb3d2a3d8b2ad5c8c Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 13:44:28 +0900
+Subject: [PATCH] win32: add the win32 backend hooks for yadokari win32-rail
+
+Register WESTON_BACKEND_WIN32 (win32-backend.so) and its meson option, load it from
+weston's main, and let the backend run the main loop instead of wl_display_run(): the
+backend owns Windows windows, whose messages arrive on the thread that created them, so
+the main thread waits on Windows messages instead of epoll. SIGTERM and SIGUSR2 also
+tell the backend to stop. The backend sources are copied from yadokari's src/weston-win32.
+---
+ compositor/main.c             | 41 ++++++++++++++++++++++++++++++++++-
+ include/libweston/libweston.h |  1 +
+ libweston/compositor.c        |  1 +
+ libweston/meson.build         |  1 +
+ meson_options.txt             |  6 +++++
+ 5 files changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/compositor/main.c b/compositor/main.c
+index cc03a89..c62d650 100644
+--- a/compositor/main.c
++++ b/compositor/main.c
+@@ -60,6 +60,7 @@
+ #include <libweston/backend-rdp.h>
+ #include <libweston/backend-fbdev.h>
+ #include <libweston/backend-x11.h>
++#include <libweston/backend-win32.h>
+ #include <libweston/backend-wayland.h>
+ #include <libweston/windowed-output-api.h>
+ #include <libweston/weston-log.h>
+@@ -758,12 +759,18 @@ usage(int error_code)
+ 	exit(error_code);
+ }
+ 
++/* win32-backend.so の待ちの回し (wl_display_run の代わり)。終わらせるときにも知らせる */
++static const struct weston_win32_run_api *wet_win32_run;
++static struct weston_compositor *wet_win32_compositor;
++
+ static int on_term_signal(int signal_number, void *data)
+ {
+ 	struct wl_display *display = data;
+ 
+ 	weston_log("caught signal %d\n", signal_number);
+ 	wl_display_terminate(display);
++	if (wet_win32_run)
++		wet_win32_run->terminate(wet_win32_compositor);
+ 
+ 	return 1;
+ }
+@@ -3198,10 +3205,36 @@ load_wayland_backend(struct weston_compositor *c,
+ }
+ 
+ 
++static int
++win32_backend_output_configure(struct weston_output *output)
++{
++	/* 大きさと位置はバックエンドが決める (Windows の仮想スクリーン全体) */
++	weston_output_set_scale(output, 1);
++	weston_output_set_transform(output, WL_OUTPUT_TRANSFORM_NORMAL);
++	return 0;
++}
++
++static int
++load_win32_backend(struct weston_compositor *c,
++		   int *argc, char **argv, struct weston_config *wc)
++{
++	struct weston_win32_backend_config config = {{ 0, }};
++
++	config.base.struct_version = WESTON_WIN32_BACKEND_CONFIG_VERSION;
++	config.base.struct_size = sizeof(struct weston_win32_backend_config);
++
++	wet_set_simple_head_configurator(c, win32_backend_output_configure);
++
++	return weston_compositor_load_backend(c, WESTON_BACKEND_WIN32,
++					      &config.base);
++}
++
+ static int
+ load_backend(struct weston_compositor *compositor, const char *backend,
+ 	     int *argc, char **argv, struct weston_config *config)
+ {
++	if (strstr(backend, "win32-backend.so"))
++		return load_win32_backend(compositor, argc, argv, config);
+ 	if (strstr(backend, "headless-backend.so"))
+ 		return load_headless_backend(compositor, argc, argv, config);
+ 	else if (strstr(backend, "rdp-backend.so"))
+@@ -3613,7 +3646,13 @@ wet_main(int argc, char *argv[])
+ 	/* Until RDP connection is established, keep compositor sleep state */
+ 	weston_compositor_sleep(wet.compositor);
+ 
+-	wl_display_run(display);
++	wet_win32_run = weston_win32_get_run_api(wet.compositor);
++	wet_win32_compositor = wet.compositor;
++	if (wet_win32_run)
++		wet_win32_run->run(wet.compositor);
++	else
++		wl_display_run(display);
++	wet_win32_run = NULL;
+ 
+ 	/* Allow for setting return exit code after
+ 	* wl_display_run returns normally. This is
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index 745f378..111fdd0 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -1799,6 +1799,7 @@ enum weston_compositor_backend {
+ 	WESTON_BACKEND_RDP,
+ 	WESTON_BACKEND_WAYLAND,
+ 	WESTON_BACKEND_X11,
++	WESTON_BACKEND_WIN32,
+ };
+ 
+ int
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index c3e4bd7..4e6cbf2 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -7968,6 +7968,7 @@ static const char * const backend_map[] = {
+ 	[WESTON_BACKEND_RDP] =		"rdp-backend.so",
+ 	[WESTON_BACKEND_WAYLAND] =	"wayland-backend.so",
+ 	[WESTON_BACKEND_X11] =		"x11-backend.so",
++	[WESTON_BACKEND_WIN32] =	"win32-backend.so",
+ };
+ 
+ /** Load a backend into a weston_compositor
+diff --git a/libweston/meson.build b/libweston/meson.build
+index 08d23ec..9e6b644 100644
+--- a/libweston/meson.build
++++ b/libweston/meson.build
+@@ -240,3 +240,4 @@ subdir('backend-headless')
+ subdir('backend-rdp')
+ subdir('backend-wayland')
+ subdir('backend-x11')
++subdir('backend-win32')
+diff --git a/meson_options.txt b/meson_options.txt
+index 250d655..b49853c 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -14,6 +14,12 @@ option(
+ 	value: true,
+ 	description: 'DRM/KMS backend support for VA-API screencasting'
+ )
++option(
++	'backend-win32',
++	type: 'boolean',
++	value: false,
++	description: 'Weston backend: win32 (yadokari win32-rail, Windows windows from a Linux process in yadokari)'
++)
+ option(
+ 	'backend-headless',
+ 	type: 'boolean',
+-- 
+2.53.0
+

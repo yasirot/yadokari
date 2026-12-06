@@ -1,0 +1,34 @@
+From 0c2d939b602d34592c11e701c7f7c8dbfe2f3165 Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Sat, 14 Nov 2026 21:12:34 +0900
+Subject: [PATCH] rdprail: re-map the window surface when only the client scale
+ changes
+
+When a window moves to a monitor with a different scale (fractional HiDPI), the client size changes but the buffer size does not. The surface stays mapped to the old target size, so the client shows a cropped or padded picture until the application redraws with a new buffer size. Recreate the surface so it is mapped to the new target size.
+---
+ libweston/backend-rdp/rdprail.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/libweston/backend-rdp/rdprail.c b/libweston/backend-rdp/rdprail.c
+index 995ea93..ce46823 100644
+--- a/libweston/backend-rdp/rdprail.c
++++ b/libweston/backend-rdp/rdprail.c
+@@ -2452,6 +2452,15 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 						  window_state_order.showState);
+ 			}
+ 
++			/* Only the client size changed (the window moved to a monitor with a different
++			   scale): the surface is still mapped to the old target size, and it is re-mapped
++			   only when the buffer size changes, so the client crops or pads the old picture.
++			   Recreate the surface to map it to the new target size. */
++			if (rail_state->pos.width == newPos.width &&
++			    rail_state->pos.height == newPos.height &&
++			    rail_state->clientPos.width && rail_state->clientPos.height)
++				rail_state->forceRecreateSurface = true;
++
+ 			rail_state->pos.width = newPos.width;
+ 			rail_state->pos.height = newPos.height;
+ 			rail_state->clientPos.width = newClientPos.width;
+-- 
+2.53.0
+

@@ -1,0 +1,63 @@
+gbm/dri: serialize map and unmap on the shared context
+
+gbm_dri_bo_map and gbm_dri_bo_unmap use one context per gbm device
+(dri->context) for every caller, and only its creation takes dri->mutex.
+A gbm device shared by threads, such as minigbm's gbm_mesa backend in
+Android's graphics allocator service (one binder thread per allocation
+request, and it maps each new buffer to learn the map stride), then
+drives one pipe_context from several threads at once.
+
+With d3d12, mapping a texture copies it to a staging buffer on the
+context's batch and waits for the batch's fence
+(d3d12_transfer_map -> d3d12_flush_cmdlist_and_wait). Two threads
+mapping at the same time race on the batches, and one of them waited
+forever in d3d12_fence_finish for a fence that was never signaled;
+SurfaceFlinger then blocked in IAllocator::allocate and system_server's
+watchdog killed the system.
+
+Hold dri->mutex across the map and the unmap (with its flush).
+
+diff --git a/src/gbm/backends/dri/gbm_dri.c b/src/gbm/backends/dri/gbm_dri.c
+--- a/src/gbm/backends/dri/gbm_dri.c
++++ b/src/gbm/backends/dri/gbm_dri.c
+@@ -1063,12 +1063,14 @@
+                                              &error, NULL);
+    }
+    assert(dri->context);
+-   mtx_unlock(&dri->mutex);
+ 
+-   /* GBM flags and DRI flags are the same, so just pass them on */
+-   return dri2_map_image(dri->context, bo->image, x, y,
+-                               width, height, flags, (int *)stride,
+-                               map_data);
++   /* GBM flags and DRI flags are the same, so just pass them on. The context
++    * is shared by every thread that uses this device, so keep the lock */
++   void *ret = dri2_map_image(dri->context, bo->image, x, y,
++                              width, height, flags, (int *)stride,
++                              map_data);
++   mtx_unlock(&dri->mutex);
++   return ret;
+ }
+ 
+ static void
+@@ -1084,8 +1086,11 @@
+       return;
+    }
+ 
+-   if (!dri->context)
++   mtx_lock(&dri->mutex);
++   if (!dri->context) {
++      mtx_unlock(&dri->mutex);
+       return;
++   }
+ 
+    dri2_unmap_image(dri->context, bo->image, map_data);
+ 
+@@ -1095,6 +1100,7 @@
+     * mechanism, we need to flush here.
+     */
+    dri_flush(dri->context, NULL, __DRI2_FLUSH_CONTEXT, 0);
++   mtx_unlock(&dri->mutex);
+ }
+ 
+ 

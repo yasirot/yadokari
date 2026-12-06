@@ -1,0 +1,486 @@
+From eb7b8566261e8043cdcc275dfbb3b522c02a9025 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 00:05:21 +0900
+Subject: [PATCH 08/27] lkl: support ptrace of host tasks
+
+The generic ptrace code handles attaching, the stops and their reporting
+to the tracer, signal interception and detaching, but arch_ptrace() of
+LKL rejected every request, and the events that the kernel reports on its
+own system call, exec and fork paths never happen for host tasks: they do
+not enter the kernel through a system call path that reports to the
+tracer, their registers and memory belong to the application, and an
+application that runs programs on host tasks does execve() and fork()
+itself (host tasks are created with CLONE_UNTRACED).
+
+Add the host_task_ptrace() system call for the application to report
+these events: the entry and exit of a system call with its registers
+(when the task is to report system calls, i.e. after PTRACE_SYSCALL), a
+successful execve() (PTRACE_EVENT_EXEC, or SIGTRAP for a legacy tracer)
+and a new child made with host_task_clone(), which is auto-attached as
+fork() does with PTRACE_O_TRACEFORK and the like. The call stops the task
+as needed and returns the state the application needs: whether system
+calls are to be reported, whether the task is traced and whether a fatal
+signal is pending.
+
+arch_ptrace() now gets the registers (a struct user_regs_struct of the
+application's architecture, which the kernel does not look into) from the
+report, with PTRACE_GETREGS / SETREGS / GETFPREGS / SETFPREGS of x86-64,
+PTRACE_GETREGSET / SETREGSET (NT_PRSTATUS, NT_PRFPREG) and PTRACE_PEEKUSR
+/ POKEUSR, and the application memory for PTRACE_PEEK* / POKE* from the
+new optional host operation ptrace_access. Other requests go to
+ptrace_request().
+---
+ arch/lkl/include/asm/ptrace.h        |   8 +-
+ arch/lkl/include/asm/thread_info.h   |   1 +
+ arch/lkl/include/asm/unistd.h        |   1 +
+ arch/lkl/include/uapi/asm/host_ops.h |  31 +++
+ arch/lkl/include/uapi/asm/unistd.h   |   1 +
+ arch/lkl/kernel/Makefile             |   2 +-
+ arch/lkl/kernel/ptrace.c             | 292 +++++++++++++++++++++++++++
+ arch/lkl/kernel/syscalls.c           |   2 +
+ arch/lkl/kernel/threads.c            |   1 +
+ 9 files changed, 332 insertions(+), 7 deletions(-)
+ create mode 100644 arch/lkl/kernel/ptrace.c
+
+diff --git a/arch/lkl/include/asm/ptrace.h b/arch/lkl/include/asm/ptrace.h
+index 9d9b70c41..3bad21148 100644
+--- a/arch/lkl/include/asm/ptrace.h
++++ b/arch/lkl/include/asm/ptrace.h
+@@ -11,12 +11,8 @@ struct task_struct;
+ #define instruction_pointer(regs) 0
+ #define user_stack_pointer(regs) 0
+ 
+-static inline long arch_ptrace(struct task_struct *child,
+-			       long request, unsigned long addr,
+-			       unsigned long data)
+-{
+-	return -EINVAL;
+-}
++long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
++		 unsigned long data);
+ 
+ static inline void ptrace_disable(struct task_struct *child)
+ {
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index e774530d9..cd7a44f2b 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -37,6 +37,7 @@ struct thread_info {
+ 	lkl_thread_t tid;
+ 	struct task_struct *prev_sched;
+ 	unsigned long stackend;
++	void *ptrace_regs;	/* registers while reporting a syscall stop */
+ };
+ 
+ #define INIT_THREAD_INFO(tsk)				\
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index 675e51ac3..1aa83e17a 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -4,6 +4,7 @@ __SYSCALL(__NR_virtio_mmio_device_add, sys_virtio_mmio_device_add)
+ __SYSCALL(__NR_new_thread_group_leader, sys_new_thread_group_leader)
+ __SYSCALL(__NR_host_task_clone, sys_host_task_clone)
+ __SYSCALL(__NR_host_task_get_signal, sys_host_task_get_signal)
++__SYSCALL(__NR_host_task_ptrace, sys_host_task_ptrace)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 71634b22a..c11928981 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -214,6 +214,10 @@ struct lkl_hostfs_ops;
+  *
+  * @hostfs_ops - optional; access directories of the host with the hostfs
+  * file system (see struct lkl_hostfs_ops)
++ *
++ * @ptrace_access - optional; read (@write == 0) or write @len bytes at @addr
++ * of the application memory of the process @pid (a thread group id), for
++ * PTRACE_PEEKDATA and the like; returns the number of bytes or -EIO
+  */
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+@@ -277,8 +281,35 @@ struct lkl_host_operations {
+ 
+ 	struct lkl_hostsock_ops *hostsock_ops;
+ 	struct lkl_hostfs_ops *hostfs_ops;
++
++	int (*ptrace_access)(int pid, unsigned long addr, void *buf,
++			     unsigned long len, int write);
+ };
+ 
++/*
++ * Operations of the host_task_ptrace() system call, see
++ * arch/lkl/kernel/ptrace.c
++ */
++#define LKL_PTRACE_REPORT_ENTRY	1
++#define LKL_PTRACE_REPORT_EXIT	2
++#define LKL_PTRACE_REPORT_EXEC	3
++#define LKL_PTRACE_REPORT_FORK	4
++#define LKL_PTRACE_REPORT_VFORK	5
++#define LKL_PTRACE_REPORT_CLONE	6
++#define LKL_PTRACE_QUERY	7
++#define LKL_PTRACE_ATTACH_FORK	8
++#define LKL_PTRACE_ATTACH_VFORK	9
++#define LKL_PTRACE_ATTACH_CLONE	10
++
++/* bits of the result of host_task_ptrace() */
++#define LKL_PTRACE_SYSCALL	1	/* report the system calls */
++#define LKL_PTRACE_TRACED	2	/* the task is traced */
++#define LKL_PTRACE_FATAL	4	/* a fatal signal is pending */
++#define LKL_PTRACE_ATTACHED	8	/* LKL_PTRACE_ATTACH_*: the child is traced */
++
++/* size of the register set (struct user_regs_struct of the application) */
++#define LKL_PTRACE_REGS_SIZE	216
++
+ /**
+  * lkl_init - initializes LKL
+  *
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index b098eadb7..9083ede7c 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -18,3 +18,4 @@
+ #define __NR_new_thread_group_leader	(__NR_arch_specific_syscall + 1)
+ #define __NR_host_task_clone		(__NR_arch_specific_syscall + 2)
+ #define __NR_host_task_get_signal	(__NR_arch_specific_syscall + 3)
++#define __NR_host_task_ptrace		(__NR_arch_specific_syscall + 4)
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 78453127b..ec0160404 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -4,7 +4,7 @@ extra-y += vmlinux-fuzzing-postlink.lds
+ KASAN_SANITIZE_init.o := n
+ KASAN_SANITIZE_stacktrace.o := n
+ 
+-obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o \
++obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o ptrace.o \
+ 	syscalls_32.o cpu.o init.o stacktrace.o
+ obj-$(CONFIG_NET) += hostsock.o
+ obj-$(CONFIG_HOSTFS) += hostfs_ops.o
+diff --git a/arch/lkl/kernel/ptrace.c b/arch/lkl/kernel/ptrace.c
+new file mode 100644
+index 000000000..6d95b018b
+--- /dev/null
++++ b/arch/lkl/kernel/ptrace.c
+@@ -0,0 +1,292 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ptrace for host tasks.
++ *
++ * The generic ptrace code handles attaching, the stops and their reporting
++ * to the tracer (wait4()), signal interception (get_signal(), see
++ * host_task_get_signal()), options and detaching. What LKL lacks is what
++ * happens outside of the kernel: host tasks do not enter the kernel through
++ * a system call path that reports to the tracer, their registers and memory
++ * belong to the application, and their execve() and fork() may be done by
++ * the application. host_task_ptrace() lets the application report these
++ * events, and arch_ptrace() gets the registers from the report and the
++ * memory from the host (lkl_host_ops.ptrace_access).
++ *
++ * The registers are a struct user_regs_struct of the application's
++ * architecture (LKL_PTRACE_REGS_SIZE bytes) that the kernel does not look
++ * into; they are only valid while the task reports a system call stop, and
++ * the tracer may change them (e.g. to skip the system call).
++ */
++#include <linux/ptrace.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/uaccess.h>
++#include <linux/uio.h>
++#include <linux/elf.h>
++#include <linux/syscalls.h>
++#include <asm/host_ops.h>
++
++/* the register requests of x86-64, the architecture of the applications */
++#define PTRACE_GETREGS_X86	12
++#define PTRACE_SETREGS_X86	13
++#define PTRACE_GETFPREGS_X86	14
++#define PTRACE_SETFPREGS_X86	15
++
++#define REGS_SIZE	LKL_PTRACE_REGS_SIZE
++#define FPREGS_SIZE	512
++#define USER_SIZE	1024	/* PTRACE_PEEKUSR/POKEUSR beyond the registers */
++#define ORIG_AX		(15 * 8)
++
++static void get_regs(struct task_struct *child, void *buf)
++{
++	void *regs = task_thread_info(child)->ptrace_regs;
++
++	if (regs) {
++		memcpy(buf, regs, REGS_SIZE);
++	} else {
++		memset(buf, 0, REGS_SIZE);
++		*(unsigned long *)(buf + ORIG_AX) = -1;
++	}
++}
++
++static int access_mem(struct task_struct *child, unsigned long addr,
++		      void *buf, unsigned long len, int write)
++{
++	if (!lkl_ops->ptrace_access)
++		return -EIO;
++	return lkl_ops->ptrace_access(task_tgid_nr(child), addr, buf, len,
++				      write);
++}
++
++static long regset(struct task_struct *child, long request, unsigned long type,
++		   struct iovec __user *uiov)
++{
++	void *regs = task_thread_info(child)->ptrace_regs;
++	char buf[REGS_SIZE];
++	struct iovec iov;
++	size_t n;
++
++	if (copy_from_user(&iov, uiov, sizeof(iov)))
++		return -EFAULT;
++	switch (type) {
++	case NT_PRSTATUS:
++		n = min_t(size_t, iov.iov_len, REGS_SIZE);
++		if (request == PTRACE_GETREGSET) {
++			get_regs(child, buf);
++			if (copy_to_user(iov.iov_base, buf, n))
++				return -EFAULT;
++		} else {
++			if (!regs)
++				return -EIO;
++			if (copy_from_user(regs, iov.iov_base, n))
++				return -EFAULT;
++		}
++		break;
++	case NT_PRFPREG:
++		n = min_t(size_t, iov.iov_len, FPREGS_SIZE);
++		if (request == PTRACE_GETREGSET && clear_user(iov.iov_base, n))
++			return -EFAULT;
++		break;
++	default:
++		return -EINVAL;
++	}
++	iov.iov_len = n;
++	return copy_to_user(uiov, &iov, sizeof(iov)) ? -EFAULT : 0;
++}
++
++long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
++		 unsigned long data)
++{
++	void *regs = task_thread_info(child)->ptrace_regs;
++	char buf[REGS_SIZE];
++	unsigned long word;
++
++	switch (request) {
++	case PTRACE_PEEKTEXT:
++	case PTRACE_PEEKDATA:
++		if (access_mem(child, addr, &word, sizeof(word), 0) !=
++		    sizeof(word))
++			return -EIO;
++		return put_user(word, (unsigned long __user *)data);
++	case PTRACE_POKETEXT:
++	case PTRACE_POKEDATA:
++		if (access_mem(child, addr, &data, sizeof(data), 1) !=
++		    sizeof(data))
++			return -EIO;
++		return 0;
++	case PTRACE_PEEKUSR:
++		if ((addr & 7) || addr >= USER_SIZE)
++			return -EIO;
++		word = 0;
++		if (addr < REGS_SIZE) {
++			get_regs(child, buf);
++			memcpy(&word, buf + addr, sizeof(word));
++		}
++		return put_user(word, (unsigned long __user *)data);
++	case PTRACE_POKEUSR:
++		if ((addr & 7) || addr >= USER_SIZE)
++			return -EIO;
++		if (addr < REGS_SIZE) {
++			if (!regs)
++				return -EIO;
++			memcpy(regs + addr, &data, sizeof(data));
++		}
++		return 0;
++	case PTRACE_GETREGS_X86:
++		get_regs(child, buf);
++		return copy_to_user((void __user *)data, buf, REGS_SIZE) ?
++			-EFAULT : 0;
++	case PTRACE_SETREGS_X86:
++		if (!regs)
++			return -EIO;
++		return copy_from_user(regs, (void __user *)data, REGS_SIZE) ?
++			-EFAULT : 0;
++	case PTRACE_GETFPREGS_X86:
++		return clear_user((void __user *)data, FPREGS_SIZE) ?
++			-EFAULT : 0;
++	case PTRACE_SETFPREGS_X86:
++		return 0;
++	case PTRACE_GETREGSET:
++	case PTRACE_SETREGSET:
++		return regset(child, request, addr,
++			      (struct iovec __user *)data);
++	}
++	return ptrace_request(child, request, addr, data);
++}
++
++static struct task_struct *get_child(pid_t tid)
++{
++	struct task_struct *child;
++
++	rcu_read_lock();
++	child = find_task_by_vpid(tid);
++	if (child)
++		get_task_struct(child);
++	rcu_read_unlock();
++	return child;
++}
++
++/*
++ * Auto-attach a new child of a traced task as fork() does with
++ * PTRACE_O_TRACEFORK and the like (host tasks are created untraced). The
++ * child stops as soon as it handles its signals (SIGSTOP, or the trap of
++ * PTRACE_SEIZE). Returns whether the child was attached.
++ */
++static bool attach_child(int event, pid_t tid)
++{
++	struct task_struct *child;
++	bool attached = false;
++
++	if (!ptrace_event_enabled(current, event))
++		return false;
++	child = get_child(tid);
++	if (!child)
++		return false;
++
++	write_lock_irq(&tasklist_lock);
++	if (!child->ptrace && current->ptrace && !(child->flags & PF_EXITING)) {
++		child->ptrace = current->ptrace;
++		__ptrace_link(child, current->parent, current->ptracer_cred);
++		spin_lock(&child->sighand->siglock);
++		if (child->ptrace & PT_SEIZED)
++			task_set_jobctl_pending(child, JOBCTL_TRAP_STOP);
++		else
++			sigaddset(&child->pending.signal, SIGSTOP);
++		signal_wake_up(child, 0);
++		spin_unlock(&child->sighand->siglock);
++		attached = true;
++	}
++	write_unlock_irq(&tasklist_lock);
++	put_task_struct(child);
++	return attached;
++}
++
++/* stop the parent for the event of a new child */
++static void report_child(int event, pid_t tid)
++{
++	struct task_struct *child = get_child(tid);
++
++	if (!child)
++		return;
++	ptrace_event_pid(event, task_pid(child));
++	put_task_struct(child);
++}
++
++static int child_event(int op)
++{
++	switch (op) {
++	case LKL_PTRACE_ATTACH_FORK:
++	case LKL_PTRACE_REPORT_FORK:
++		return PTRACE_EVENT_FORK;
++	case LKL_PTRACE_ATTACH_VFORK:
++	case LKL_PTRACE_REPORT_VFORK:
++		return PTRACE_EVENT_VFORK;
++	default:
++		return PTRACE_EVENT_CLONE;
++	}
++}
++
++/**
++ * host_task_ptrace - report a ptrace event of the calling host task
++ *
++ * @op: LKL_PTRACE_*
++ * @arg: for LKL_PTRACE_REPORT_ENTRY / EXIT, the registers (see above); for
++ * LKL_PTRACE_REPORT_EXEC, the thread id before the execve(); for the
++ * ATTACH_ / REPORT_ FORK / VFORK / CLONE operations, the new child
++ *
++ * The application calls it around the system calls of a task when told to
++ * (LKL_PTRACE_SYSCALL), after a successful execve() that it did itself
++ * (PTRACE_EVENT_EXEC, or SIGTRAP for a legacy tracer), and after it made a
++ * new child with host_task_clone(): first LKL_PTRACE_ATTACH_*, which
++ * attaches the child if the tracer asked for it (LKL_PTRACE_ATTACHED; the
++ * host thread of the child should then handle its signals, which stops it,
++ * before the child runs), then LKL_PTRACE_REPORT_*, which stops the parent
++ * for the event. The call stops the task for the tracer as needed and
++ * returns once it is resumed. LKL_PTRACE_QUERY reports nothing.
++ *
++ * Returns the LKL_PTRACE_* bits of the task after the call: whether its
++ * system calls are to be reported (PTRACE_SYSCALL), whether it is traced,
++ * and whether a fatal signal is pending (the system call is then to be
++ * skipped).
++ */
++SYSCALL_DEFINE2(host_task_ptrace, int, op, unsigned long, arg)
++{
++	struct thread_info *ti = current_thread_info();
++	bool attached = false;
++	int fatal = 0;
++
++	switch (op) {
++	case LKL_PTRACE_REPORT_ENTRY:
++	case LKL_PTRACE_REPORT_EXIT:
++		if (!test_thread_flag(TIF_SYSCALL_TRACE))
++			break;
++		ti->ptrace_regs = (void *)arg;
++		fatal = ptrace_report_syscall(op == LKL_PTRACE_REPORT_ENTRY ?
++					      PTRACE_EVENTMSG_SYSCALL_ENTRY :
++					      PTRACE_EVENTMSG_SYSCALL_EXIT);
++		ti->ptrace_regs = NULL;
++		break;
++	case LKL_PTRACE_REPORT_EXEC:
++		ptrace_event(PTRACE_EVENT_EXEC, arg);
++		break;
++	case LKL_PTRACE_ATTACH_FORK:
++	case LKL_PTRACE_ATTACH_VFORK:
++	case LKL_PTRACE_ATTACH_CLONE:
++		attached = attach_child(child_event(op), arg);
++		break;
++	case LKL_PTRACE_REPORT_FORK:
++	case LKL_PTRACE_REPORT_VFORK:
++	case LKL_PTRACE_REPORT_CLONE:
++		report_child(child_event(op), arg);
++		break;
++	case LKL_PTRACE_QUERY:
++		break;
++	default:
++		return -EINVAL;
++	}
++	return (test_thread_flag(TIF_SYSCALL_TRACE) ? LKL_PTRACE_SYSCALL : 0) |
++	       (current->ptrace ? LKL_PTRACE_TRACED : 0) |
++	       (fatal || fatal_signal_pending(current) ? LKL_PTRACE_FATAL : 0) |
++	       (attached ? LKL_PTRACE_ATTACHED : 0);
++}
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index c5529490f..6840f6691 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -24,6 +24,8 @@ static asmlinkage long sys_virtio_mmio_device_add(long base, long size,
+ static asmlinkage long sys_new_thread_group_leader(void);
+ 
+ static asmlinkage long sys_host_task_clone(pid_t pid, unsigned long flags);
++/* arch/lkl/kernel/ptrace.c */
++asmlinkage long sys_host_task_ptrace(int op, unsigned long arg);
+ 
+ static asmlinkage long sys_host_task_get_signal(siginfo_t __user *info);
+ 
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index c219bbe2e..47842e4bf 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -18,6 +18,7 @@ static int init_ti(struct thread_info *ti)
+ 	ti->jb_arg = NULL;
+ 	ti->prev_sched = NULL;
+ 	ti->tid = 0;
++	ti->ptrace_regs = NULL;
+ 
+ 	return 0;
+ }
+-- 
+2.53.0
+

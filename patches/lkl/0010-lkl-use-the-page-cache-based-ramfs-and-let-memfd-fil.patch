@@ -1,0 +1,263 @@
+From 57644e4b5f919b1ba815016dd7e22d3164335be1 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 01:56:54 +0900
+Subject: [PATCH 10/27] lkl: use the page cache based ramfs, and let memfd
+ files be sealed
+
+Without an MMU, ramfs (and tmpfs and the files of memfd_create() and
+SysV shared memory, which are ramfs then) keeps the data of a file in
+physically contiguous pages for shared mmap(), allocating them when the
+file grows from size zero. That fails with -EFBIG beyond MAX_PAGE_ORDER
+(4MB) and even for size zero: memfd_create() fails with -EFBIG since
+shmem_file_setup() expands to the initial size, where get_order(0) is out
+of range.
+
+LKL does not map files in the kernel (an application that runs programs
+on LKL maps them itself), so it does not need contiguous file data. Build
+the ramfs file operations of the MMU case for LKL (without
+get_unmapped_area, which needs an MMU): memfd_create() works and files
+can grow to any size.
+
+Without CONFIG_SHMEM, the files of memfd_create() are ramfs files of tiny
+shmem, and memfd_file_seals_ptr() only knows shmem and hugetlbfs files:
+F_ADD_SEALS and F_GET_SEALS failed with -EINVAL. Applications that seal
+their shared memory stop there (Firefox crashes when it cannot seal its
+IPC shared memory).
+
+Keep the seals of the files of shm_mnt in i_private, which tiny shmem and
+ramfs do not use, starting with F_SEAL_SEAL as shmem does so that only
+memfd_create(MFD_ALLOW_SEALING) files can be sealed. Enforce them in the
+ramfs file operations as shmem does: writes fail with F_SEAL_WRITE and
+F_SEAL_FUTURE_WRITE, writes past the end with F_SEAL_GROW (cut at the
+start of the page that holds the end, as shmem refuses each page that the
+write takes past the end), and size changes with F_SEAL_SHRINK and
+F_SEAL_GROW. Shared writable mappings are not checked here: LKL does not
+map files itself, the application that maps them checks F_GET_SEALS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ fs/ramfs/Makefile        |  2 ++
+ fs/ramfs/file-mmu.c      | 76 ++++++++++++++++++++++++++++++++++++++--
+ include/linux/ramfs.h    |  2 +-
+ include/linux/shmem_fs.h |  5 +++
+ mm/memfd.c               |  3 +-
+ mm/shmem.c               | 25 ++++++++++++-
+ 6 files changed, 108 insertions(+), 5 deletions(-)
+
+diff --git a/fs/ramfs/Makefile b/fs/ramfs/Makefile
+index d1198adb5..640bbb1d8 100644
+--- a/fs/ramfs/Makefile
++++ b/fs/ramfs/Makefile
+@@ -7,4 +7,6 @@ obj-y += ramfs.o
+ 
+ file-mmu-y := file-nommu.o
+ file-mmu-$(CONFIG_MMU) := file-mmu.o
++# LKL maps files in the host, not in the kernel: no contiguous data needed
++file-mmu-$(CONFIG_LKL) := file-mmu.o
+ ramfs-objs += inode.o $(file-mmu-y)
+diff --git a/fs/ramfs/file-mmu.c b/fs/ramfs/file-mmu.c
+index b45c7edc3..580bc0d3e 100644
+--- a/fs/ramfs/file-mmu.c
++++ b/fs/ramfs/file-mmu.c
+@@ -28,28 +28,100 @@
+ #include <linux/mm.h>
+ #include <linux/ramfs.h>
+ #include <linux/sched.h>
++#include <linux/fcntl.h>
++#include <linux/shmem_fs.h>
++#include <linux/uio.h>
+ 
+ #include "internal.h"
+ 
++#ifdef CONFIG_MMU
+ static unsigned long ramfs_mmu_get_unmapped_area(struct file *file,
+ 		unsigned long addr, unsigned long len, unsigned long pgoff,
+ 		unsigned long flags)
+ {
+ 	return mm_get_unmapped_area(current->mm, file, addr, len, pgoff, flags);
+ }
++#endif
++
++#ifdef CONFIG_SHMEM
++#define ramfs_file_write_iter	generic_file_write_iter
++#define ramfs_file_setattr	simple_setattr
++#else
++/*
++ * Without CONFIG_SHMEM, the files of memfd_create() are ramfs files that can
++ * be sealed (shmem_tiny_seals()). Enforce the seals as shmem does: no writes
++ * with F_SEAL_WRITE or F_SEAL_FUTURE_WRITE, no writes past the end with
++ * F_SEAL_GROW, no size changes against F_SEAL_SHRINK and F_SEAL_GROW. Seals
++ * are added under the inode lock, which the checks hold too.
++ */
++static ssize_t ramfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
++{
++	struct inode *inode = file_inode(iocb->ki_filp);
++	unsigned int *seals = shmem_tiny_seals(inode);
++	ssize_t ret;
++
++	if (!seals)
++		return generic_file_write_iter(iocb, from);
++
++	inode_lock(inode);
++	ret = generic_write_checks(iocb, from);
++	if (ret > 0 && (*seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
++		ret = -EPERM;
++	if (ret > 0 && (*seals & F_SEAL_GROW) &&
++	    iocb->ki_pos + ret > i_size_read(inode)) {
++		/*
++		 * shmem_write_begin() refuses each page that the write takes
++		 * past the end: stop at the start of the page that holds the
++		 * end, fail if nothing is left
++		 */
++		loff_t stop = round_down(i_size_read(inode), PAGE_SIZE);
++
++		if (iocb->ki_pos >= stop) {
++			ret = -EPERM;
++		} else {
++			ret = stop - iocb->ki_pos;
++			iov_iter_truncate(from, ret);
++		}
++	}
++	if (ret > 0)
++		ret = __generic_file_write_iter(iocb, from);
++	inode_unlock(inode);
++	if (ret > 0)
++		ret = generic_write_sync(iocb, ret);
++	return ret;
++}
++
++static int ramfs_file_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
++			      struct iattr *attr)
++{
++	struct inode *inode = d_inode(dentry);
++	unsigned int *seals = shmem_tiny_seals(inode);
++
++	if (seals && (attr->ia_valid & ATTR_SIZE)) {
++		loff_t oldsize = i_size_read(inode);
++
++		if ((attr->ia_size < oldsize && (*seals & F_SEAL_SHRINK)) ||
++		    (attr->ia_size > oldsize && (*seals & F_SEAL_GROW)))
++			return -EPERM;
++	}
++	return simple_setattr(idmap, dentry, attr);
++}
++#endif
+ 
+ const struct file_operations ramfs_file_operations = {
+ 	.read_iter	= generic_file_read_iter,
+-	.write_iter	= generic_file_write_iter,
++	.write_iter	= ramfs_file_write_iter,
+ 	.mmap		= generic_file_mmap,
+ 	.fsync		= noop_fsync,
+ 	.splice_read	= filemap_splice_read,
+ 	.splice_write	= iter_file_splice_write,
+ 	.llseek		= generic_file_llseek,
++#ifdef CONFIG_MMU
+ 	.get_unmapped_area	= ramfs_mmu_get_unmapped_area,
++#endif
+ };
+ 
+ const struct inode_operations ramfs_file_inode_operations = {
+-	.setattr	= simple_setattr,
++	.setattr	= ramfs_file_setattr,
+ 	.getattr	= simple_getattr,
+ };
+diff --git a/include/linux/ramfs.h b/include/linux/ramfs.h
+index d506dc63d..353ad7869 100644
+--- a/include/linux/ramfs.h
++++ b/include/linux/ramfs.h
+@@ -9,7 +9,7 @@ struct inode *ramfs_get_inode(struct super_block *sb, const struct inode *dir,
+ extern int ramfs_init_fs_context(struct fs_context *fc);
+ extern void ramfs_kill_sb(struct super_block *sb);
+ 
+-#ifdef CONFIG_MMU
++#if defined(CONFIG_MMU) || defined(CONFIG_LKL)
+ static inline int
+ ramfs_nommu_expand_for_mapping(struct inode *inode, size_t newsize)
+ {
+diff --git a/include/linux/shmem_fs.h b/include/linux/shmem_fs.h
+index 515a9a6a3..a69b03fd1 100644
+--- a/include/linux/shmem_fs.h
++++ b/include/linux/shmem_fs.h
+@@ -98,11 +98,16 @@ extern unsigned long shmem_get_unmapped_area(struct file *, unsigned long addr,
+ extern int shmem_lock(struct file *file, int lock, struct ucounts *ucounts);
+ #ifdef CONFIG_SHMEM
+ bool shmem_mapping(struct address_space *mapping);
++static inline unsigned int *shmem_tiny_seals(struct inode *inode)
++{
++	return NULL;
++}
+ #else
+ static inline bool shmem_mapping(struct address_space *mapping)
+ {
+ 	return false;
+ }
++unsigned int *shmem_tiny_seals(struct inode *inode);
+ #endif /* CONFIG_SHMEM */
+ extern void shmem_unlock_mapping(struct address_space *mapping);
+ extern struct page *shmem_read_mapping_page_gfp(struct address_space *mapping,
+diff --git a/mm/memfd.c b/mm/memfd.c
+index c17c3ea70..55781d42e 100644
+--- a/mm/memfd.c
++++ b/mm/memfd.c
+@@ -180,7 +180,8 @@ static unsigned int *memfd_file_seals_ptr(struct file *file)
+ 		return &HUGETLBFS_I(file_inode(file))->seals;
+ #endif
+ 
+-	return NULL;
++	/* tiny shmem (ramfs): NULL for the files that are not on shm_mnt */
++	return shmem_tiny_seals(file_inode(file));
+ }
+ 
+ #define F_ALL_SEALS (F_SEAL_SEAL | \
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 568bb290b..cf07de16e 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -5132,6 +5132,8 @@ struct kobj_attribute thpsize_shmem_enabled_attr =
+ 
+ #else /* !CONFIG_SHMEM */
+ 
++#include <linux/fcntl.h>
++
+ /*
+  * tiny-shmem: simple shmemfs and tmpfs using ramfs code
+  *
+@@ -5192,12 +5194,33 @@ EXPORT_SYMBOL_GPL(shmem_truncate_range);
+ #define shmem_acct_size(flags, size)		0
+ #define shmem_unacct_size(flags, size)		do {} while (0)
+ 
++/*
++ * The memfd seals of the files of shm_mnt (memfd_create() and SysV shared
++ * memory). Tiny shmem has no shmem_inode_info: keep them in i_private, which
++ * ramfs does not use. Only accessed through this pointer.
++ */
++unsigned int *shmem_tiny_seals(struct inode *inode)
++{
++	BUILD_BUG_ON(sizeof(inode->i_private) < sizeof(unsigned int));
++	if (!shm_mnt || inode->i_sb != shm_mnt->mnt_sb)
++		return NULL;
++	return (unsigned int *)&inode->i_private;
++}
++
+ static inline struct inode *shmem_get_inode(struct mnt_idmap *idmap,
+ 				struct super_block *sb, struct inode *dir,
+ 				umode_t mode, dev_t dev, unsigned long flags)
+ {
+ 	struct inode *inode = ramfs_get_inode(sb, dir, mode, dev);
+-	return inode ? inode : ERR_PTR(-ENOSPC);
++	unsigned int *seals;
++
++	if (!inode)
++		return ERR_PTR(-ENOSPC);
++	/* like shmem: no seals can be added unless memfd_create() allows it */
++	seals = shmem_tiny_seals(inode);
++	if (seals)
++		*seals = F_SEAL_SEAL;
++	return inode;
+ }
+ 
+ #endif /* CONFIG_SHMEM */
+-- 
+2.53.0
+

@@ -1,0 +1,35 @@
+d3d12: reference the current bo of a sampler view on every use in a batch
+
+d3d12_batch_reference_sampler_view() referenced the view's resource only
+the first time the view was used in a batch. A buffer's storage can be
+replaced while the view stays bound (d3d12_replace_buffer_storage, e.g.
+when a PBO is re-specified or invalidated), and fill_srv_descriptors()
+then points the descriptor at the new bo. Later draws in the same batch
+read that bo, but the batch never took a reference on it, so the next
+replacement frees it while the batch has not run yet.
+
+Firefox's WebRender uploads images through PBOs that it re-specifies
+many times per frame, and st uploads from a PBO by sampling it as a
+texture buffer. The GPU then read freed memory: image cache entries
+showed other images, picture cache tiles showed other processes' window
+contents, and the device was removed (seen with Intel, AMD and NVIDIA
+on WSLg and on yadokari with Mesa 25.2.8; main has the same code).
+
+Reference the resource on every use; d3d12_batch_reference_resource()
+is a hash lookup when the bo is already referenced.
+--- a/src/gallium/drivers/d3d12/d3d12_batch.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_batch.cpp
+@@ -404,9 +404,11 @@
+    if (!entry) {
+       entry = _mesa_set_add(batch->sampler_views, sv);
+       pipe_reference(NULL, &sv->base.reference);
+-
+-      d3d12_batch_reference_resource(batch, d3d12_resource(sv->base.texture), false);
+    }
++   /* The view's buffer storage may have been replaced since its first use in this batch
++    * (d3d12_replace_buffer_storage). Keep the bo it points at now alive too.
++    */
++   d3d12_batch_reference_resource(batch, d3d12_resource(sv->base.texture), false);
+ }
+ 
+ void

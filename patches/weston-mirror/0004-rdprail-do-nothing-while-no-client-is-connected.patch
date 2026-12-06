@@ -1,0 +1,105 @@
+From 9b76cc8cf0c214d7be5bf580a1c4df8aa09efd86 Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Sat, 14 Nov 2026 12:57:11 +0000
+Subject: [PATCH] rdprail: do nothing while no client is connected
+
+After the RDP client disconnects, b->rdp_peer is NULL until the next client connects, but window updates, cursor updates, output repaints and z order changes still dereferenced it. Opening a window while no client was connected crashed Weston, and all applications with it. Skip them when no client is connected; windows are sent again when a client connects.
+---
+ libweston/backend-rdp/rdprail.c | 32 ++++++++++++++++++++++++++------
+ 1 file changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/libweston/backend-rdp/rdprail.c b/libweston/backend-rdp/rdprail.c
+index 1aa073e..93c02e9 100644
+--- a/libweston/backend-rdp/rdprail.c
++++ b/libweston/backend-rdp/rdprail.c
+@@ -1517,11 +1517,15 @@ rdp_rail_create_cursor(struct weston_surface *surface)
+ {
+ 	struct weston_compositor *compositor = surface->compositor;
+ 	struct rdp_backend *b = to_rdp_backend(compositor);
+-	RdpPeerContext *peer_ctx = (RdpPeerContext *)b->rdp_peer->context;
++	RdpPeerContext *peer_ctx = b->rdp_peer ? (RdpPeerContext *)b->rdp_peer->context : NULL;
+ 	struct weston_surface_rail_state *rail_state = surface->backend_state;
+ 
+ 	assert_compositor_thread(b);
+ 
++	/* not connected (the client went away): nothing to send */
++	if (!peer_ctx)
++		return -1;
++
+ 	rail_state->clientPos.width = 0; /* triggers force update on next update. */
+ 	rail_state->clientPos.height = 0;
+ 	pixman_region32_init_rect(&rail_state->damage, 0, 0,
+@@ -1544,8 +1548,8 @@ rdp_rail_update_cursor(struct weston_surface *surface)
+ 	struct weston_compositor *compositor = surface->compositor;
+ 	struct weston_surface_rail_state *rail_state = surface->backend_state;
+ 	struct rdp_backend *b = to_rdp_backend(compositor);
+-	RdpPeerContext *peer_ctx = (RdpPeerContext *)b->rdp_peer->context;
+-	rdpUpdate *update = b->rdp_peer->context->update;
++	RdpPeerContext *peer_ctx = b->rdp_peer ? (RdpPeerContext *)b->rdp_peer->context : NULL;
++	rdpUpdate *update = peer_ctx ? b->rdp_peer->context->update : NULL;
+ 	BOOL isCursorResized = FALSE;
+ 	BOOL isCursorHidden = FALSE;
+ 	BOOL isCursorDamanged = FALSE;
+@@ -1555,6 +1559,10 @@ rdp_rail_update_cursor(struct weston_surface *surface)
+ 	int content_buffer_height;
+ 
+ 	assert_compositor_thread(b);
++
++	/* not connected (the client went away): nothing to send */
++	if (!peer_ctx)
++		return 0;
+ 	assert(rail_state);
+ 
+ 	weston_surface_get_content_size(surface,
+@@ -2183,7 +2191,7 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 	int numViews;
+ 	struct weston_view *view;
+ 	uint32_t window_id;
+-	RdpPeerContext *peer_ctx = (RdpPeerContext *)b->rdp_peer->context;
++	RdpPeerContext *peer_ctx = b->rdp_peer ? (RdpPeerContext *)b->rdp_peer->context : NULL;
+ 	uint32_t new_surface_id = 0;
+ 	uint32_t old_surface_id = 0;
+ 	RAIL_UNICODE_STRING rail_window_title_string = { 0, NULL };
+@@ -2193,6 +2201,10 @@ rdp_rail_update_window(struct weston_surface *surface,
+ 
+ 	assert_compositor_thread(b);
+ 
++	/* not connected (the client went away): nothing to send */
++	if (!peer_ctx)
++		return 0;
++
+ 	if (!rail_state || rail_state->error)
+ 		return 0;
+ 
+@@ -3379,7 +3391,11 @@ rdp_rail_output_repaint(struct weston_output *output,
+ {
+ 	struct weston_compositor *ec = output->compositor;
+ 	struct rdp_backend *b = to_rdp_backend(ec);
+-	RdpPeerContext *peer_ctx = (RdpPeerContext *)b->rdp_peer->context;
++	RdpPeerContext *peer_ctx = b->rdp_peer ? (RdpPeerContext *)b->rdp_peer->context : NULL;
++
++	/* not connected (the client went away): nothing to send */
++	if (!peer_ctx)
++		return;
+ 
+ 	if (peer_ctx->isAcknowledgedSuspended ||
+ 	    ((peer_ctx->currentFrameId - peer_ctx->acknowledgedFrameId) < 2)) {
+@@ -3830,10 +3846,14 @@ static void
+ rdp_rail_notify_window_zorder_change(struct weston_compositor *compositor)
+ {
+ 	struct rdp_backend *b = to_rdp_backend(compositor);
+-	RdpPeerContext *peer_ctx = (RdpPeerContext *)b->rdp_peer->context;
++	RdpPeerContext *peer_ctx = b->rdp_peer ? (RdpPeerContext *)b->rdp_peer->context : NULL;
+ 
+ 	assert_compositor_thread(b);
+ 
++	/* not connected (the client went away): nothing to send */
++	if (!peer_ctx)
++		return;
++
+ 	/* z order will be sent to client at next repaint */
+ 	peer_ctx->is_window_zorder_dirty = true;
+ }
+-- 
+2.43.0
+

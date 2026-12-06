@@ -1,0 +1,1358 @@
+From c814d06d1a83d829cf3e82f3c0570d3d7b0676ca Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 17:31:36 +0900
+Subject: [PATCH 06/27] lkl: add host sockets (pass AF_INET / AF_INET6 through
+ to the host)
+
+Applications running on LKL that serve or use the network usually want
+the host's network: a server should be reachable on the host's ports,
+and clients should reach what the host can reach, without setting up a
+virtual network device, addresses and routes, and without forwarding
+ports between two TCP/IP stacks.
+
+Add optional host operations (struct lkl_hostsock_ops) and a socket
+family that implements AF_INET and AF_INET6 sockets with them. When the
+host provides the operations, the PF_INET and PF_INET6 families are taken
+over from the kernel's TCP/IP stack at late_initcall; the stack itself
+stays (loopback, netlink, sysctls).
+
+Everything defined by the socket layer stays in the kernel: file
+descriptors and their sharing across fork(), O_NONBLOCK, poll(),
+select() and epoll (including EPOLLET), SO_RCVTIMEO / SO_SNDTIMEO,
+SOL_SOCKET options as seen by getsockopt(), SIGPIPE. The host operations
+never block: when one would block, the socket is armed for the event and
+the host triggers an interrupt once the event is ready; the interrupt
+handler wakes up the socket's wait queue. Addresses, option names, flags
+and errors are passed in the Linux ABI and translated by the host.
+
+The user's memory is the host's memory, so a send() / recv() / read() /
+write() (or a sendmsg() / recvmsg() with one iovec) passes the user's
+buffer to the host as it is, without copying it through a kernel buffer
+or allocating one: without an MMU such a buffer is physically contiguous
+(kvmalloc() falls back to kmalloc()), and order-3 and order-4
+allocations for every call fail once the page cache has filled and
+fragmented the kernel's small memory. Copies that are still needed
+(several iovecs, kernel buffers) use chunks of at most 16 KiB for
+streams.
+
+Networks that exist only inside the kernel, like the bridge that
+connects containers with their own network namespace (Docker's docker0)
+or a TUN device, cannot be reached through the host. A TCP or UDP socket
+that has not been bound, connected, listened on or sent from through the
+host is replaced with a socket of the kernel's TCP/IP stack when it
+connects to an IPv4 address that the kernel routes to one of its
+interfaces directly (no gateway, not the loopback), when it binds to or
+connects to one of the kernel's own addresses (an address assigned to an
+interface of the kernel other than the loopback; the host's own
+addresses may be on the kernel's loopback, so that AI_ADDRCONFIG finds
+them, and stay with the host), and at the first sendto() of a UDP socket
+to such a network. The struct socket stays, so the file, its flags and
+the waiters of poll and epoll are kept; the SOL_SOCKET options that the
+kernel keeps for host sockets are carried over. UDP-Lite sockets, which
+the host (Windows) does not have, are always made with the kernel's
+stack; they reach the kernel's own addresses only.
+
+Follow the kernel where the host behaves differently:
+
+- the interface, route and ARP ioctls (SIOCGIFADDR, SIOCGIFNETMASK,
+  SIOCSIFADDR, SIOCADDRT, ...) are about the kernel's network, so they
+  go to inet_ioctl() / inet6_ioctl() as for the kernel's own sockets;
+  the others still end up in dev_ioctl();
+- SOCK_RAW fails with EPERM, as the host gives no raw access, except
+  protocol 0, which matches no raw protocol and fails with
+  EPROTONOSUPPORT, also for root, as inet_create() looks the protocol up
+  first;
+- binding a TCP or UDP socket to a port below ip_unprivileged_port_start
+  requires CAP_NET_BIND_SERVICE in the user namespace of the network
+  namespace (EACCES), as __inet_bind() and __inet6_bind() do, once the
+  address is known to be of the socket's family and long enough;
+- recvmsg() with MSG_OOB fails with EINVAL instead of waiting when the
+  host has no urgent data, as tcp_recv_urg() does, and MSG_ERRQUEUE
+  fails with EAGAIN at once (the host gives no error queue), as
+  inet_recv_error() does for an empty one;
+- the socket's own shutdown is kept in sk_shutdown and reported as
+  tcp_poll() and datagram_poll() do (EPOLLIN | EPOLLRDNORM |
+  EPOLLRDHUP, and EPOLLHUP once both directions are shut down), the
+  waiters are woken up, and a stream shut down for reading reads the end
+  of the file as tcp_recvmsg() does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/uapi/asm/host_ops.h |   69 ++
+ arch/lkl/kernel/Makefile             |    1 +
+ arch/lkl/kernel/hostsock.c           | 1132 ++++++++++++++++++++++++++
+ net/ipv4/af_inet.c                   |    2 +-
+ net/ipv6/af_inet6.c                  |    2 +-
+ 5 files changed, 1072 insertions(+), 2 deletions(-)
+ create mode 100644 arch/lkl/kernel/hostsock.c
+
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 673a05951..da4099aae 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -63,6 +63,70 @@ enum lkl_prot {
+ 	LKL_PROT_EXEC = 4,
+ };
+ 
++/**
++ * lkl_hostsock_ops - host socket operations
++ *
++ * If provided, AF_INET and AF_INET6 sockets are not handled by the kernel's
++ * TCP/IP stack but passed through to sockets of the host, so that
++ * applications running on LKL communicate through the host's network stack
++ * (e.g. a server running on LKL can be reached on the host's ports).
++ *
++ * Addresses (struct sockaddr_in / sockaddr_in6), option levels and names,
++ * message flags and error numbers are in the Linux ABI; the host translates
++ * them. Errors are returned as negative Linux error numbers. None of the
++ * operations may block: host sockets are non-blocking and the kernel waits
++ * for them with @arm and the interrupt given to @init.
++ *
++ * @init - called once with the interrupt to trigger when armed events fire
++ * @socket - create a socket (type without SOCK_NONBLOCK / SOCK_CLOEXEC);
++ * returns a handle (> 0). SOCK_DGRAM with IPPROTO_ICMP / IPPROTO_ICMPV6 is
++ * an ICMP echo socket as in Linux ("ping" sockets): @send takes an echo
++ * request (ICMP header and data), @recv returns the reply; the host may
++ * refuse it with -EPROTONOSUPPORT
++ * @close - close the socket
++ * @bind - as bind(2)
++ * @connect - as connect(2) on a non-blocking socket (-EINPROGRESS, -EALREADY)
++ * @listen - as listen(2)
++ * @accept - returns the handle of a new connection or -EAGAIN
++ * @send - as sendto(2); @addr may be NULL
++ * @recv - as recvfrom(2), with MSG_DONTWAIT if the caller will not wait; @flags
++ * is updated with MSG_TRUNC if a datagram was truncated; @addr may be NULL, otherwise @alen is updated
++ * @shutdown - as shutdown(2)
++ * @getname - local (@peer == 0) or peer address; returns its length
++ * @setsockopt - as setsockopt(2)
++ * @getsockopt - as getsockopt(2); @len is updated
++ * @ioctl - SIOCINQ, SIOCOUTQ and SIOCATMARK
++ * @poll - current state of the socket as EPOLL* bits
++ * @arm - report once, through the interrupt, when any of @events (EPOLLIN,
++ * EPOLLOUT) is ready or an error or hangup occurs; @cookie identifies the
++ * socket in @get_event
++ * @get_event - dequeue a fired notification; returns 0 if there is none
++ * @recv_ttl - optional; the TTL (hop limit) of the datagram last returned by
++ * @recv, or -1 if unknown (for the IP_RECVTTL / IPV6_RECVHOPLIMIT messages)
++ */
++struct lkl_hostsock_ops {
++	int (*init)(int irq);
++	long (*socket)(int family, int type, int protocol);
++	void (*close)(long h);
++	int (*bind)(long h, const void *addr, int len);
++	int (*connect)(long h, const void *addr, int len);
++	int (*listen)(long h, int backlog);
++	long (*accept)(long h);
++	long (*send)(long h, const void *buf, unsigned long len, int flags,
++		     const void *addr, int alen);
++	long (*recv)(long h, void *buf, unsigned long len, int *flags,
++		     void *addr, int *alen);
++	int (*shutdown)(long h, int how);
++	int (*getname)(long h, void *addr, int len, int peer);
++	int (*setsockopt)(long h, int level, int opt, const void *val, int len);
++	int (*getsockopt)(long h, int level, int opt, void *val, int *len);
++	int (*ioctl)(long h, unsigned int cmd, int *arg);
++	unsigned int (*poll)(long h);
++	void (*arm)(long h, unsigned int events, unsigned int cookie);
++	int (*get_event)(unsigned int *cookie, unsigned int *events);
++	int (*recv_ttl)(long h);
++};
++
+ /**
+  * lkl_host_operations - host operations used by the Linux kernel
+  *
+@@ -141,6 +205,9 @@ enum lkl_prot {
+  * @munmap - unmap previously mapped memory
+  *
+  * @pci_ops - pointer to PCI host operations
++ *
++ * @hostsock_ops - optional; pass AF_INET / AF_INET6 sockets through to the
++ * host (see struct lkl_hostsock_ops)
+  */
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+@@ -201,6 +268,8 @@ struct lkl_host_operations {
+ 				enum lkl_prot prot);
+ 
+ 	struct lkl_dev_pci_ops *pci_ops;
++
++	struct lkl_hostsock_ops *hostsock_ops;
+ };
+ 
+ /**
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 80a557a92..92a8c4a5e 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -6,3 +6,4 @@ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o \
+ 	syscalls_32.o cpu.o init.o stacktrace.o
++obj-$(CONFIG_NET) += hostsock.o
+diff --git a/arch/lkl/kernel/hostsock.c b/arch/lkl/kernel/hostsock.c
+new file mode 100644
+index 000000000..971f9a6ea
+--- /dev/null
++++ b/arch/lkl/kernel/hostsock.c
+@@ -0,0 +1,1132 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Host sockets: pass AF_INET / AF_INET6 sockets through to the host.
++ *
++ * If the host provides lkl_host_ops.hostsock_ops, the PF_INET and PF_INET6
++ * families are replaced by this one: each socket that an application
++ * creates in the initial network namespace is backed by a non-blocking
++ * socket of the host, and the kernel's TCP/IP stack is not used for it. The
++ * kernel's own sockets and the sockets of other network namespaces (e.g.
++ * containers with their own network) still use the kernel's TCP/IP stack,
++ * as does the kernel itself (e.g. the loopback addresses reported through
++ * netlink).
++ *
++ * Everything that is defined by the socket layer stays in the kernel: file
++ * descriptors and their sharing across fork(), O_NONBLOCK, poll / select /
++ * epoll, SO_RCVTIMEO / SO_SNDTIMEO, SIGPIPE. Blocking operations wait on the
++ * socket's wait queue: when the host operation would block, the socket is
++ * armed for the event and the host triggers an interrupt once it is ready;
++ * the handler wakes up the waiters (and epoll).
++ */
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/net.h>
++#include <linux/socket.h>
++#include <linux/in.h>
++#include <linux/in6.h>
++#include <linux/poll.h>
++#include <linux/idr.h>
++#include <linux/interrupt.h>
++#include <linux/slab.h>
++#include <linux/mm.h>
++#include <linux/uio.h>
++#include <linux/sockios.h>
++#include <linux/sched/signal.h>
++#include <linux/inetdevice.h>
++#include <net/sock.h>
++#include <net/inet_common.h>
++#include <net/ip.h>
++#include <net/ipv6.h>
++#include <net/route.h>
++#include <net/tcp_states.h>
++#include <asm/host_ops.h>
++#include <asm/irq.h>
++#include <asm/ioctls.h>
++
++/* the largest chunk handed to the host at once (a whole datagram fits) */
++#define HS_CHUNK	(64 << 10)
++/*
++ * The largest chunk of a stream copied through a kernel buffer. Without an
++ * MMU, the buffer is physically contiguous (kvmalloc() is kmalloc()), and the
++ * kernel's memory is small and fragmented by the page cache: stay below
++ * PAGE_ALLOC_COSTLY_ORDER.
++ */
++#define HS_STREAM_CHUNK	(16 << 10)
++
++/*
++ * The user's buffer when it is a single one (send(), recv(), read(), write(),
++ * a sendmsg() / recvmsg() with one iovec): the user's memory is the host's
++ * memory, so the host uses it directly, without a copy through a kernel
++ * buffer. NULL for anything else (several iovecs, kernel buffers).
++ */
++static void *hs_ubuf(struct iov_iter *it, size_t n)
++{
++	void __user *p;
++
++	if (!iter_is_ubuf(it))
++		return NULL;
++	p = it->ubuf + it->iov_offset;
++	if (!access_ok(p, n))
++		return ERR_PTR(-EFAULT);
++	return (__force void *)p;
++}
++
++struct hostsock {
++	struct sock sk;		/* must be first */
++	long h;			/* host handle */
++	unsigned int id;	/* cookie for the host notifications */
++	unsigned int seq;	/* incremented by every notification */
++	bool recvttl;		/* IP_RECVTTL / IPV6_RECVHOPLIMIT */
++	/*
++	 * the host socket has been bound, connected, listened on or sent
++	 * from: it is no longer replaced by a socket of the kernel's TCP/IP
++	 * stack on bind() and sendmsg() (see hs_to_kernel())
++	 */
++	bool used;
++	/*
++	 * int options of SOL_IP and SOL_IPV6 set on the host socket, and the
++	 * address it is bound to: hs_to_kernel() carries them over (dnsmasq
++	 * sets IP_PKTINFO and binds before SO_BINDTODEVICE)
++	 */
++	struct {
++		int level, name, val;
++	} opts[8];
++	int nopts;
++	struct sockaddr_storage bound;
++	int boundlen;
++};
++
++static struct lkl_hostsock_ops *hops;
++static DEFINE_SPINLOCK(hs_lock);
++static DEFINE_IDR(hs_idr);
++
++static struct proto hs_proto = {
++	.name = "HOSTSOCK",
++	.owner = THIS_MODULE,
++	.obj_size = sizeof(struct hostsock),
++};
++
++static inline struct hostsock *hs_sk(struct sock *sk)
++{
++	return (struct hostsock *)sk;
++}
++
++static irqreturn_t hs_interrupt(int irq, void *dev_id)
++{
++	unsigned int cookie, events;
++	struct hostsock *hs;
++
++	while (hops->get_event(&cookie, &events)) {
++		spin_lock(&hs_lock);
++		hs = idr_find(&hs_idr, cookie);
++		if (hs) {
++			WRITE_ONCE(hs->seq, hs->seq + 1);
++			wake_up_interruptible_poll(sk_sleep(&hs->sk), events);
++		}
++		spin_unlock(&hs_lock);
++	}
++	return IRQ_HANDLED;
++}
++
++/*
++ * Arm the socket for @events and wait until a notification arrives (@seq was
++ * read before the host operation that would have blocked), a signal is
++ * pending or *timeo expires. The arming also covers non-blocking callers that
++ * wait with edge-triggered epoll afterwards.
++ */
++static int hs_wait(struct hostsock *hs, unsigned int events, unsigned int seq,
++		   long *timeo)
++{
++	long t;
++
++	hops->arm(hs->h, events, hs->id);
++	if (!*timeo)
++		return -EAGAIN;
++	t = wait_event_interruptible_timeout(*sk_sleep(&hs->sk),
++					     READ_ONCE(hs->seq) != seq, *timeo);
++	if (t < 0)
++		return sock_intr_errno(*timeo);
++	if (!t && READ_ONCE(hs->seq) == seq)
++		return -EAGAIN;
++	*timeo = t ? t : 1;
++	return 0;
++}
++
++/*
++ * Edge-triggered epoll reports new data on every arrival, even if the
++ * application did not read until EAGAIN (nginx stops reading after a short
++ * read when EPOLLRDHUP is available). epoll keeps an entry on the wait queue,
++ * so while there is one, arm the socket again after a successful operation;
++ * if the socket is still ready, the notification only causes an extra wakeup.
++ */
++static void hs_rearm(struct hostsock *hs, unsigned int events)
++{
++	/*
++	 * No barrier needed: LKL runs one task at a time under its CPU lock,
++	 * so epoll cannot add its entry concurrently.
++	 */
++	if (waitqueue_active(sk_sleep(&hs->sk)))
++		hops->arm(hs->h, events, hs->id);
++}
++
++/* move the host's pending error (SO_ERROR) to the socket */
++static int hs_fetch_error(struct hostsock *hs)
++{
++	int err = 0, len = sizeof(err);
++
++	if (!hops->getsockopt(hs->h, SOL_SOCKET, SO_ERROR, &err, &len) &&
++	    err > 0)
++		WRITE_ONCE(hs->sk.sk_err, err);
++	return err > 0 ? err : 0;
++}
++
++static int hs_add(struct hostsock *hs)
++{
++	unsigned long flags;
++	int id;
++
++	idr_preload(GFP_KERNEL);
++	spin_lock_irqsave(&hs_lock, flags);
++	id = idr_alloc_cyclic(&hs_idr, hs, 1, INT_MAX, GFP_NOWAIT);
++	spin_unlock_irqrestore(&hs_lock, flags);
++	idr_preload_end();
++	if (id < 0)
++		return id;
++	hs->id = id;
++	return 0;
++}
++
++static void hs_del(struct hostsock *hs)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&hs_lock, flags);
++	idr_remove(&hs_idr, hs->id);
++	spin_unlock_irqrestore(&hs_lock, flags);
++}
++
++static const struct proto_ops hs_ops4, hs_ops6;
++
++/* set up the struct sock of a new socket backed by host handle @h */
++static int hs_init_sock(struct net *net, struct socket *sock, int family,
++			int protocol, long h, int kern)
++{
++	struct sock *sk;
++	struct hostsock *hs;
++	int err;
++
++	sk = sk_alloc(net, family, GFP_KERNEL, &hs_proto, kern);
++	if (!sk)
++		return -ENOMEM;
++	sock_init_data(sock, sk);
++	sk->sk_protocol = protocol;
++	/* SOL_SOCKET options are kept by the kernel and also passed to the host */
++	set_bit(SOCK_CUSTOM_SOCKOPT, &sock->flags);
++	hs = hs_sk(sk);
++	hs->h = h;
++	err = hs_add(hs);
++	if (err) {
++		sock_orphan(sk);
++		sock->sk = NULL;
++		sk_free(sk);
++		return err;
++	}
++	return 0;
++}
++
++/* the families of the kernel's TCP/IP stack (net/ipv4/af_inet.c, af_inet6.c) */
++extern const struct net_proto_family inet_family_ops;
++#if IS_ENABLED(CONFIG_IPV6)
++extern const struct net_proto_family inet6_family_ops;
++#endif
++
++static int hs_create(struct net *net, struct socket *sock, int protocol,
++		     int kern, int family)
++{
++	long h;
++	int err;
++
++	/*
++	 * The kernel's sockets and other network namespaces: TCP/IP of LKL. So
++	 * are the protocols that the kernel has and the host does not (UDP-Lite),
++	 * which then reach the kernel's own (loopback) addresses only.
++	 */
++	if (kern || !net_eq(net, &init_net) ||
++	    (sock->type == SOCK_DGRAM && protocol == IPPROTO_UDPLITE)) {
++		if (family == PF_INET)
++			return inet_family_ops.create(net, sock, protocol, kern);
++#if IS_ENABLED(CONFIG_IPV6)
++		return inet6_family_ops.create(net, sock, protocol, kern);
++#else
++		return -EAFNOSUPPORT;
++#endif
++	}
++
++	switch (sock->type) {
++	case SOCK_STREAM:
++		if (!protocol)
++			protocol = IPPROTO_TCP;
++		if (protocol != IPPROTO_TCP)
++			return -EPROTONOSUPPORT;
++		break;
++	case SOCK_DGRAM:
++		if (!protocol)
++			protocol = IPPROTO_UDP;
++		/* ICMP echo ("ping") sockets, if the host can send echo requests */
++		if (protocol != IPPROTO_UDP &&
++		    protocol != (family == PF_INET ? IPPROTO_ICMP : IPPROTO_ICMPV6))
++			return -EPROTONOSUPPORT;
++		break;
++	case SOCK_RAW:
++		/*
++		 * The host gives no raw access; ping falls back to ICMP
++		 * sockets. As inet_create() does, protocol 0 matches no raw
++		 * protocol, before any permission check.
++		 */
++		return protocol ? -EPERM : -EPROTONOSUPPORT;
++	default:
++		return -ESOCKTNOSUPPORT;
++	}
++	h = hops->socket(family, sock->type, protocol);
++	if (h < 0)
++		return h;
++	sock->ops = family == PF_INET ? &hs_ops4 : &hs_ops6;
++	sock->state = SS_UNCONNECTED;
++	err = hs_init_sock(net, sock, family, protocol, h, kern);
++	if (err)
++		hops->close(h);
++	return err;
++}
++
++static int hs_create4(struct net *net, struct socket *sock, int protocol,
++		      int kern)
++{
++	return hs_create(net, sock, protocol, kern, PF_INET);
++}
++
++static int hs_create6(struct net *net, struct socket *sock, int protocol,
++		      int kern)
++{
++	return hs_create(net, sock, protocol, kern, PF_INET6);
++}
++
++static int hs_release(struct socket *sock)
++{
++	struct sock *sk = sock->sk;
++	struct hostsock *hs;
++
++	if (!sk)
++		return 0;
++	hs = hs_sk(sk);
++	hs_del(hs);
++	hops->close(hs->h);
++	sock_orphan(sk);
++	sock->sk = NULL;
++	sock_put(sk);
++	return 0;
++}
++
++/*
++ * The IPv4 address of a TCP or UDP socket's sockaddr, or 0 (INADDR_ANY, also
++ * for anything else) if there is none to look at: the loopback, multicast and
++ * broadcast addresses and the zero network always stay with the host.
++ */
++static __be32 hs_inet_addr(struct sock *sk, struct sockaddr *addr, int len)
++{
++	struct sockaddr_in *sin = (struct sockaddr_in *)addr;
++	__be32 a;
++
++	if (sk->sk_family != PF_INET || len < sizeof(*sin) ||
++	    sin->sin_family != AF_INET)
++		return 0;
++	a = sin->sin_addr.s_addr;
++	if (ipv4_is_loopback(a) || ipv4_is_multicast(a) ||
++	    ipv4_is_lbcast(a) || ipv4_is_zeronet(a))
++		return 0;
++	return a;
++}
++
++/*
++ * Whether an IPv4 address is one of the kernel's own, on an interface other
++ * than the loopback: the address of a TUN device, or of a container bridge
++ * (e.g. 172.17.0.1 on Docker's docker0). The host does not have these. The
++ * host's own addresses may be on the kernel's loopback interface (so that
++ * getaddrinfo()'s AI_ADDRCONFIG finds them); those stay with the host.
++ */
++static bool hs_kernel_addr(struct net *net, __be32 a)
++{
++	struct net_device *dev;
++	bool own;
++
++	rcu_read_lock();
++	dev = __ip_dev_find(net, a, false);
++	own = dev && !(dev->flags & IFF_LOOPBACK);
++	rcu_read_unlock();
++	return own;
++}
++
++/*
++ * Whether an IPv4 destination is on a network of the kernel itself: one of
++ * the kernel's own addresses (hs_kernel_addr()), or an address that the kernel
++ * routes to an interface directly, without a gateway, and the interface is not
++ * the loopback. These are the bridges of containers (e.g. Docker's docker0)
++ * and TUN devices, which exist only inside the kernel: the host cannot reach
++ * them. Everything else (the loopback, the networks behind the default route,
++ * no route at all) stays with the host.
++ */
++static bool hs_kernel_dest(struct sock *sk, struct sockaddr *addr, int len)
++{
++	struct rtable *rt;
++	bool local;
++	__be32 dst;
++
++	dst = hs_inet_addr(sk, addr, len);
++	if (!dst)
++		return false;
++	if (hs_kernel_addr(sock_net(sk), dst))
++		return true;
++	rt = ip_route_output(sock_net(sk), dst, 0, 0, 0, RT_SCOPE_UNIVERSE);
++	if (IS_ERR(rt))
++		return false;
++	local = rt->rt_type == RTN_UNICAST && !rt->rt_uses_gateway &&
++		!(rt->dst.dev->flags & IFF_LOOPBACK);
++	ip_rt_put(rt);
++	return local;
++}
++
++/*
++ * Turn a host socket that has not been used yet into a socket of the kernel's
++ * TCP/IP stack. The struct socket (and so the file, its flags and the waiters
++ * of poll and epoll, which wait on sock->wq) stays; only the struct sock and
++ * the operations are replaced. The SOL_SOCKET options that the kernel keeps
++ * and the int options of SOL_IP / SOL_IPV6 set on the host are carried over.
++ */
++static int hs_to_kernel(struct socket *sock)
++{
++	struct sock *old = sock->sk, *sk;
++	struct hostsock *hs = hs_sk(old);
++	const struct proto_ops *ops = sock->ops;
++	const struct net_proto_family *fam = &inet_family_ops;
++	int err, i, v;
++
++#if IS_ENABLED(CONFIG_IPV6)
++	if (old->sk_family == PF_INET6)
++		fam = &inet6_family_ops;
++#endif
++	sock->sk = NULL;
++	err = fam->create(sock_net(old), sock, old->sk_protocol, 0);
++	if (err) {
++		sock->sk = old;
++		sock->ops = ops;
++		return err;
++	}
++	sk = sock->sk;
++	sk->sk_reuse = old->sk_reuse;
++	sk->sk_reuseport = old->sk_reuseport;
++	sk->sk_rcvtimeo = old->sk_rcvtimeo;
++	sk->sk_sndtimeo = old->sk_sndtimeo;
++	sk->sk_mark = old->sk_mark;
++	sk->sk_bound_dev_if = old->sk_bound_dev_if;
++	if (sock_flag(old, SOCK_BROADCAST))
++		sock_set_flag(sk, SOCK_BROADCAST);
++	clear_bit(SOCK_CUSTOM_SOCKOPT, &sock->flags);
++	for (i = 0; i < hs->nopts; i++) {
++		v = hs->opts[i].val;
++		sock->ops->setsockopt(sock, hs->opts[i].level, hs->opts[i].name,
++				      KERNEL_SOCKPTR(&v), sizeof(v));
++	}
++
++	hs_del(hs);
++	hops->close(hs->h);
++	sock_orphan(old);
++	sock_put(old);
++	return 0;
++}
++
++static bool hs_tcp_udp(struct sock *sk)
++{
++	return sk->sk_protocol == IPPROTO_TCP || sk->sk_protocol == IPPROTO_UDP;
++}
++
++/* whether ifindex is an interface of the kernel other than the loopback */
++static bool hs_kernel_ifindex(struct net *net, int idx)
++{
++	struct net_device *dev;
++	bool ret;
++
++	if (!idx)
++		return false;
++	rcu_read_lock();
++	dev = dev_get_by_index_rcu(net, idx);
++	ret = dev && !(dev->flags & IFF_LOOPBACK);
++	rcu_read_unlock();
++	return ret;
++}
++
++/*
++ * Whether a socket is bound to an interface of the kernel other than the
++ * loopback (SO_BINDTODEVICE): the host does not have that interface.
++ */
++static bool hs_kernel_dev(struct sock *sk)
++{
++	return hs_kernel_ifindex(sock_net(sk), READ_ONCE(sk->sk_bound_dev_if));
++}
++
++/*
++ * Whether an IPv6 address is a link-local address on an interface of the
++ * kernel (fe80::...%waydroid0: dnsmasq listens on the link-local addresses of
++ * its interface)
++ */
++static bool hs_kernel_ll6(struct sock *sk, struct sockaddr *addr, int len)
++{
++#if IS_ENABLED(CONFIG_IPV6)
++	struct sockaddr_in6 *a = (struct sockaddr_in6 *)addr;
++
++	return sk->sk_family == PF_INET6 && len >= sizeof(*a) &&
++	       addr->sa_family == AF_INET6 &&
++	       (ipv6_addr_type(&a->sin6_addr) & IPV6_ADDR_LINKLOCAL) &&
++	       hs_kernel_ifindex(sock_net(sk), a->sin6_scope_id);
++#else
++	return false;
++#endif
++}
++
++/*
++ * A TCP or UDP socket that is not connected (or listening) and is bound to an
++ * interface of the kernel becomes a socket of the kernel's TCP/IP stack, bound
++ * again to the address the host socket had (a DHCP server binds 0.0.0.0:67,
++ * then SO_BINDTODEVICE to the bridge of its containers: dnsmasq of LXC and
++ * Waydroid).
++ */
++static int hs_to_kernel_dev(struct socket *sock)
++{
++	struct sock *sk = sock->sk;
++	struct hostsock *hs = hs_sk(sk);
++	struct sockaddr_storage a;
++	int len = hs->boundlen, err;
++
++	if (!hs_tcp_udp(sk) || !hs_kernel_dev(sk) ||
++	    sock->state != SS_UNCONNECTED || sk->sk_state == TCP_LISTEN)
++		return 0;
++	memcpy(&a, &hs->bound, sizeof(a));
++	err = hs_to_kernel(sock);
++	if (err || !len)
++		return err;
++	return sock->ops->bind(sock, (struct sockaddr *)&a, len);
++}
++
++/*
++ * The port of a sockaddr of the socket's family that is long enough to bind
++ * with, or 0.
++ */
++static unsigned short hs_bind_port(struct sock *sk, struct sockaddr *addr,
++				   int len)
++{
++	if (sk->sk_family == PF_INET && len >= sizeof(struct sockaddr_in) &&
++	    addr->sa_family == AF_INET)
++		return ntohs(((struct sockaddr_in *)addr)->sin_port);
++	if (sk->sk_family == PF_INET6 &&
++	    len >= offsetof(struct sockaddr_in6, sin6_scope_id) &&
++	    addr->sa_family == AF_INET6)
++		return ntohs(((struct sockaddr_in6 *)addr)->sin6_port);
++	return 0;
++}
++
++/*
++ * A fresh TCP or UDP socket that binds to one of the kernel's own addresses (a
++ * TUN device, a container bridge) becomes a socket of the kernel's TCP/IP
++ * stack: the host cannot bind there. Everything else is bound on the host.
++ */
++static int hs_bind(struct socket *sock, struct sockaddr *addr, int len)
++{
++	struct sock *sk = sock->sk;
++	struct hostsock *hs = hs_sk(sk);
++	unsigned short port;
++	__be32 a;
++	int err;
++
++	if (!hs->used && hs_tcp_udp(sk)) {
++		a = hs_inet_addr(sk, addr, len);
++		if ((a && hs_kernel_addr(sock_net(sk), a)) || hs_kernel_dev(sk) ||
++		    hs_kernel_ll6(sk, addr, len)) {
++			err = hs_to_kernel(sock);
++			if (err)
++				return err;
++			return sock->ops->bind(sock, addr, len);
++		}
++	}
++	/*
++	 * The host lets anybody bind to any port. As __inet_bind() and
++	 * __inet6_bind() do for TCP and UDP, a port below
++	 * ip_unprivileged_port_start needs CAP_NET_BIND_SERVICE (ICMP sockets
++	 * bind an identifier, which needs nothing).
++	 */
++	port = hs_tcp_udp(sk) ? hs_bind_port(sk, addr, len) : 0;
++	if (port && inet_port_requires_bind_service(sock_net(sk), port) &&
++	    !ns_capable(sock_net(sk)->user_ns, CAP_NET_BIND_SERVICE))
++		return -EACCES;
++	err = hops->bind(hs->h, addr, len);
++	if (!err) {
++		hs->used = true;
++		hs->boundlen = min_t(int, len, sizeof(hs->bound));
++		memcpy(&hs->bound, addr, hs->boundlen);
++	}
++	return err;
++}
++
++static int hs_connect(struct socket *sock, struct sockaddr *addr, int len,
++		      int flags)
++{
++	struct sock *sk = sock->sk;
++	struct hostsock *hs = hs_sk(sk);
++	long timeo;
++	int err;
++
++	/*
++	 * A fresh socket that connects to a network of the kernel (a container
++	 * behind a bridge, e.g. Docker's userland proxy for "-p") becomes a
++	 * socket of the kernel's TCP/IP stack.
++	 */
++	if (sock->state == SS_UNCONNECTED && sk->sk_state != TCP_LISTEN &&
++	    hs_kernel_dest(sk, addr, len)) {
++		err = hs_to_kernel(sock);
++		if (err)
++			return err;
++		return sock->ops->connect(sock, addr, len, flags);
++	}
++
++	hs->used = true;
++	err = hops->connect(hs->h, addr, len);
++	if (sk->sk_type != SOCK_STREAM)
++		return err;
++	if (!err) {
++		sock->state = SS_CONNECTED;
++		return 0;
++	}
++	if (err == -EISCONN)
++		sock->state = SS_CONNECTED;
++	if (err != -EINPROGRESS && err != -EALREADY)
++		return err;
++	sock->state = SS_CONNECTING;
++	if (flags & O_NONBLOCK) {
++		/* for epoll (also edge-triggered) and poll */
++		hops->arm(hs->h, EPOLLOUT, hs->id);
++		return err;
++	}
++	timeo = sock_sndtimeo(sk, 0);
++	for (;;) {
++		unsigned int seq = READ_ONCE(hs->seq);
++
++		if (hops->poll(hs->h) & (EPOLLOUT | EPOLLERR | EPOLLHUP))
++			break;
++		err = hs_wait(hs, EPOLLOUT, seq, &timeo);
++		if (err == -EAGAIN)
++			return -EINPROGRESS;
++		if (err)
++			return err;
++	}
++	err = hs_fetch_error(hs);
++	if (err) {
++		xchg(&sk->sk_err, 0);
++		sock->state = SS_UNCONNECTED;
++		return -err;
++	}
++	sock->state = SS_CONNECTED;
++	return 0;
++}
++
++static int hs_listen(struct socket *sock, int backlog)
++{
++	struct sock *sk = sock->sk;
++	int err;
++
++	if (sk->sk_type != SOCK_STREAM)
++		return -EOPNOTSUPP;
++	hs_sk(sk)->used = true;
++	err = hops->listen(hs_sk(sk)->h, backlog);
++	if (!err) {
++		sk->sk_state = TCP_LISTEN;
++		sk->sk_max_ack_backlog = backlog;
++	}
++	return err;
++}
++
++static int hs_accept(struct socket *sock, struct socket *newsock,
++		     struct proto_accept_arg *arg)
++{
++	struct sock *sk = sock->sk;
++	struct hostsock *hs = hs_sk(sk);
++	long timeo, h;
++	int err;
++
++	if (sk->sk_type != SOCK_STREAM)
++		return -EOPNOTSUPP;
++	if (sk->sk_state != TCP_LISTEN)
++		return -EINVAL;
++	timeo = sock_rcvtimeo(sk, arg->flags & O_NONBLOCK);
++	for (;;) {
++		unsigned int seq = READ_ONCE(hs->seq);
++
++		h = hops->accept(hs->h);
++		if (h != -EAGAIN)
++			break;
++		err = hs_wait(hs, EPOLLIN, seq, &timeo);
++		if (err)
++			return err;
++	}
++	if (h < 0)
++		return h;
++	hs_rearm(hs, EPOLLIN);
++	err = hs_init_sock(sock_net(sk), newsock, sk->sk_family,
++			   sk->sk_protocol, h, arg->kern);
++	if (err) {
++		hops->close(h);
++		return err;
++	}
++	hs_sk(newsock->sk)->used = true;
++	newsock->state = SS_CONNECTED;
++	return 0;
++}
++
++static int hs_getname(struct socket *sock, struct sockaddr *addr, int peer)
++{
++	return hops->getname(hs_sk(sock->sk)->h, addr,
++			     sizeof(struct sockaddr_storage), peer);
++}
++
++static __poll_t hs_poll(struct file *file, struct socket *sock,
++			poll_table *wait)
++{
++	struct sock *sk = sock->sk;
++	struct hostsock *hs = hs_sk(sk);
++	__poll_t mask, want, arm = 0;
++
++	sock_poll_wait(file, sock, wait);
++	/* a stream socket that is neither connected nor listening */
++	if (sk->sk_type == SOCK_STREAM && sock->state == SS_UNCONNECTED &&
++	    sk->sk_state != TCP_LISTEN)
++		return EPOLLOUT | EPOLLWRNORM | EPOLLHUP |
++		       (READ_ONCE(sk->sk_err) ? EPOLLERR : 0);
++	mask = hops->poll(hs->h);
++	if (mask & EPOLLERR)
++		hs_fetch_error(hs);
++	if (READ_ONCE(sk->sk_err))
++		mask |= EPOLLERR;
++	/* our own shutdown (hs_shutdown()), as in tcp_poll() */
++	if (READ_ONCE(sk->sk_shutdown) == SHUTDOWN_MASK)
++		mask |= EPOLLHUP;
++	if (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN)
++		mask |= EPOLLIN | EPOLLRDNORM | EPOLLRDHUP;
++	if (sock->state == SS_CONNECTING) {
++		if (mask & EPOLLERR)
++			sock->state = SS_UNCONNECTED;
++		else if (mask & EPOLLOUT)
++			sock->state = SS_CONNECTED;
++	}
++	want = poll_requested_events(wait);
++	if ((want & (EPOLLIN | EPOLLRDNORM)) && !(mask & EPOLLIN))
++		arm |= EPOLLIN;
++	if ((want & (EPOLLOUT | EPOLLWRNORM)) && !(mask & EPOLLOUT))
++		arm |= EPOLLOUT;
++	if (arm && !(mask & (EPOLLERR | EPOLLHUP)))
++		hops->arm(hs->h, arm, hs->id);
++	return mask;
++}
++
++static int hs_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
++{
++	int v = 0, err;
++
++	switch (cmd) {
++	case SIOCINQ:
++	case SIOCOUTQ:
++	case SIOCATMARK:
++		break;
++	default:
++		/*
++		 * The interface, routing and ARP ioctls of an AF_INET or
++		 * AF_INET6 socket are about the kernel's network, not about
++		 * the socket (SIOCGIFADDR, SIOCGIFNETMASK, SIOCADDRT...).
++		 */
++		if (sock->sk->sk_family == PF_INET)
++			return inet_ioctl(sock, cmd, arg);
++#if IS_ENABLED(CONFIG_IPV6)
++		if (sock->sk->sk_family == PF_INET6)
++			return inet6_ioctl(sock, cmd, arg);
++#endif
++		return -ENOIOCTLCMD;
++	}
++	err = hops->ioctl(hs_sk(sock->sk)->h, cmd, &v);
++	if (err)
++		return err;
++	return put_user(v, (int __user *)arg);
++}
++
++static int hs_shutdown(struct socket *sock, int how)
++{
++	struct sock *sk = sock->sk;
++	struct hostsock *hs = hs_sk(sk);
++	int err;
++
++	if (how < SHUT_RD || how > SHUT_RDWR)
++		return -EINVAL;
++	err = hops->shutdown(hs->h, how);
++	if (err)
++		return err;
++	/*
++	 * The host does not report its own shutdown as readiness. Keep it
++	 * in sk_shutdown (SHUT_RD + 1 is RCV_SHUTDOWN, and so on) for
++	 * hs_poll() and hs_recvmsg(), and wake up the waiters, as
++	 * tcp_shutdown() does through sk_state_change().
++	 */
++	WRITE_ONCE(sk->sk_shutdown, sk->sk_shutdown | (how + 1));
++	WRITE_ONCE(hs->seq, hs->seq + 1);
++	wake_up_interruptible_all(sk_sleep(sk));
++	return 0;
++}
++
++/* remember an int option of SOL_IP / SOL_IPV6 for hs_to_kernel() */
++static void hs_note_opt(struct hostsock *hs, int level, int name,
++			const char *buf, unsigned int len)
++{
++	int i, v;
++
++	if (len >= sizeof(int))
++		memcpy(&v, buf, sizeof(int));
++	else if (len == 1)
++		v = (unsigned char)buf[0];
++	else
++		return;
++	for (i = 0; i < hs->nopts; i++)
++		if (hs->opts[i].level == level && hs->opts[i].name == name)
++			break;
++	if (i == ARRAY_SIZE(hs->opts))
++		return;
++	hs->opts[i].level = level;
++	hs->opts[i].name = name;
++	hs->opts[i].val = v;
++	if (i == hs->nopts)
++		hs->nopts++;
++}
++
++static int hs_setsockopt(struct socket *sock, int level, int optname,
++			 sockptr_t optval, unsigned int optlen)
++{
++	char buf[64];
++	int err;
++
++	if (level == SOL_SOCKET) {
++		/* the kernel keeps them (getsockopt(SOL_SOCKET) reads them back) */
++		err = sock_setsockopt(sock, level, optname, optval, optlen);
++		if (err)
++			return err;
++		if (optname == SO_BINDTODEVICE || optname == SO_BINDTOIFINDEX)
++			return hs_to_kernel_dev(sock);
++		switch (optname) {
++		case SO_KEEPALIVE:
++		case SO_LINGER:
++		case SO_SNDBUF:
++		case SO_RCVBUF:
++		case SO_BROADCAST:
++		case SO_OOBINLINE:
++			break;
++		default:
++			return 0;
++		}
++	}
++	if (optlen > sizeof(buf))
++		optlen = sizeof(buf);
++	if (copy_from_sockptr(buf, optval, optlen))
++		return -EFAULT;
++	if (((level == SOL_IP && optname == IP_RECVTTL) ||
++	     (level == SOL_IPV6 && optname == IPV6_RECVHOPLIMIT)) &&
++	    optlen >= sizeof(int))
++		hs_sk(sock->sk)->recvttl = *(int *)buf != 0;
++	err = hops->setsockopt(hs_sk(sock->sk)->h, level, optname, buf, optlen);
++	if (level == SOL_SOCKET)
++		return 0;
++	/*
++	 * The host (Windows) lets only administrators set the TOS and the
++	 * traffic class; Linux lets anybody (dnsmasq sets IP_TOS on its DHCP
++	 * socket and gives up when it fails)
++	 */
++	if (err && ((level == SOL_IP && optname == IP_TOS) ||
++		    (level == SOL_IPV6 && optname == IPV6_TCLASS)))
++		err = 0;
++	if (!err && (level == SOL_IP || level == SOL_IPV6))
++		hs_note_opt(hs_sk(sock->sk), level, optname, buf, optlen);
++	return err;
++}
++
++static int hs_getsockopt(struct socket *sock, int level, int optname,
++			 char __user *optval, int __user *optlen)
++{
++	char buf[256];
++	int len, err;
++
++	if (get_user(len, optlen))
++		return -EFAULT;
++	if (len < 0)
++		return -EINVAL;
++	if (len > sizeof(buf))
++		len = sizeof(buf);
++	err = hops->getsockopt(hs_sk(sock->sk)->h, level, optname, buf, &len);
++	if (err)
++		return err;
++	if (copy_to_user(optval, buf, len) || put_user(len, optlen))
++		return -EFAULT;
++	return 0;
++}
++
++static int hs_sendmsg(struct socket *sock, struct msghdr *m, size_t len)
++{
++	struct sock *sk = sock->sk;
++	struct hostsock *hs = hs_sk(sk);
++	int stream = sk->sk_type == SOCK_STREAM;
++	int flags = m->msg_flags & (MSG_OOB | MSG_DONTROUTE);
++	long timeo = sock_sndtimeo(sk, m->msg_flags & MSG_DONTWAIT);
++	size_t done = 0, bsz;
++	long err = 0;
++	char *buf = NULL, *ubuf;
++
++	/*
++	 * The first datagram of a fresh UDP socket to a network of the kernel
++	 * (a TUN device, a container) makes it a socket of the kernel's TCP/IP
++	 * stack, as connect() does: sent through the host, it would leave
++	 * through the host's default route.
++	 */
++	if (!stream && !hs->used && m->msg_name &&
++	    sk->sk_protocol == IPPROTO_UDP &&
++	    hs_kernel_dest(sk, m->msg_name, m->msg_namelen)) {
++		err = hs_to_kernel(sock);
++		if (err)
++			return err;
++		return sock->ops->sendmsg(sock, m, len);
++	}
++	hs->used = true;
++
++	if (!stream && len > HS_CHUNK)
++		return -EMSGSIZE;
++	ubuf = hs_ubuf(&m->msg_iter, len);
++	if (IS_ERR(ubuf))
++		return PTR_ERR(ubuf);
++	bsz = min_t(size_t, len, stream ? HS_STREAM_CHUNK : HS_CHUNK);
++	if (!ubuf) {
++		buf = kvmalloc(bsz ? bsz : 1, GFP_KERNEL);
++		if (!buf)
++			return -ENOMEM;
++	}
++	do {
++		size_t n = ubuf ? len - done : min(len - done, bsz);
++		char *p = ubuf ? ubuf + done : buf;
++
++		if (!ubuf && copy_from_iter(buf, n, &m->msg_iter) != n) {
++			err = -EFAULT;
++			break;
++		}
++		for (;;) {
++			unsigned int seq = READ_ONCE(hs->seq);
++
++			err = hops->send(hs->h, p, n, flags,
++					 stream ? NULL : m->msg_name,
++					 stream ? 0 : m->msg_namelen);
++			if (err != -EAGAIN)
++				break;
++			err = hs_wait(hs, EPOLLOUT, seq, &timeo);
++			if (err)
++				break;
++		}
++		if (err < 0) {
++			if (!ubuf)
++				iov_iter_revert(&m->msg_iter, n);
++			break;
++		}
++		if (ubuf)
++			iov_iter_advance(&m->msg_iter, err);
++		else if (err < n)
++			iov_iter_revert(&m->msg_iter, n - err);
++		done += err;
++	} while (stream && done < len);
++	kvfree(buf);
++	/* a short write: the application waits for EPOLLOUT (edge-triggered too) */
++	if (done && done < len)
++		hops->arm(hs->h, EPOLLOUT, hs->id);
++	if (done)
++		return done;
++	if (err == -EPIPE && !(m->msg_flags & MSG_NOSIGNAL))
++		send_sig(SIGPIPE, current, 0);
++	return err;
++}
++
++static int hs_recvmsg(struct socket *sock, struct msghdr *m, size_t len,
++		      int flags)
++{
++	struct sock *sk = sock->sk;
++	struct hostsock *hs = hs_sk(sk);
++	int stream = sk->sk_type == SOCK_STREAM;
++	long timeo = sock_rcvtimeo(sk, flags & MSG_DONTWAIT);
++	size_t done = 0, bsz;
++	long err = 0;
++	char *buf = NULL, *ubuf;
++
++	/*
++	 * The host gives no error queue (ICMP errors, timestamps): like an
++	 * empty one in inet_recv_error(), it never waits.
++	 */
++	if (flags & MSG_ERRQUEUE)
++		return -EAGAIN;
++	if (!len)
++		return 0;
++	ubuf = hs_ubuf(&m->msg_iter, len);
++	if (IS_ERR(ubuf))
++		return PTR_ERR(ubuf);
++	bsz = min_t(size_t, len, stream ? HS_STREAM_CHUNK : HS_CHUNK);
++	if (!ubuf) {
++		buf = kvmalloc(bsz, GFP_KERNEL);
++		if (!buf)
++			return -ENOMEM;
++	}
++	do {
++		size_t n = ubuf ? len - done : min(len - done, bsz);
++		char *p = ubuf ? ubuf + done : buf;
++		int hflags, alen;
++
++		for (;;) {
++			unsigned int seq = READ_ONCE(hs->seq);
++
++			hflags = (flags & (MSG_PEEK | MSG_OOB)) | (timeo ? 0 : MSG_DONTWAIT);
++			alen = m->msg_name ? sizeof(struct sockaddr_storage) : 0;
++			err = hops->recv(hs->h, p, n, &hflags,
++					 m->msg_name, &alen);
++			/*
++			 * After our own SHUT_RD, a stream reads the end of
++			 * the file (tcp_recvmsg()); the host may fail or
++			 * wait instead.
++			 */
++			if (err < 0 && stream &&
++			    (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN))
++				err = 0;
++			if (err != -EAGAIN)
++				break;
++			/*
++			 * As in tcp_recv_urg(), a receive of out-of-band
++			 * data never waits: the host has none now, so there
++			 * is no urgent data. Waiting for EPOLLIN would wake
++			 * up for in-band data and try again for ever.
++			 */
++			if (stream && (flags & MSG_OOB)) {
++				err = -EINVAL;
++				break;
++			}
++			err = hs_wait(hs, EPOLLIN, seq, &timeo);
++			if (err)
++				break;
++		}
++		if (err < 0)
++			break;
++		if (ubuf) {
++			iov_iter_advance(&m->msg_iter, err);
++		} else if (copy_to_iter(buf, err, &m->msg_iter) != err) {
++			err = -EFAULT;
++			break;
++		}
++		if (m->msg_name)
++			m->msg_namelen = alen;
++		if (hflags & MSG_TRUNC)
++			m->msg_flags |= MSG_TRUNC;
++		if (!stream && hs->recvttl && hops->recv_ttl) {
++			int ttl = hops->recv_ttl(hs->h);
++
++			if (ttl >= 0) {
++				if (sk->sk_family == PF_INET)
++					put_cmsg(m, SOL_IP, IP_TTL,
++						 sizeof(ttl), &ttl);
++				else
++					put_cmsg(m, SOL_IPV6, IPV6_HOPLIMIT,
++						 sizeof(ttl), &ttl);
++			}
++		}
++		done += err;
++		if (!err)
++			break;
++	} while (stream && (flags & MSG_WAITALL) && !(flags & MSG_PEEK) &&
++		 done < len);
++	kvfree(buf);
++	if (done)
++		hs_rearm(hs, EPOLLIN);
++	/* MSG_WAITALL interrupted by a signal, a timeout or an error: what we have */
++	if (done || !err)
++		return done;
++	return err;
++}
++
++#define HS_PROTO_OPS(name, fam)					\
++static const struct proto_ops name = {				\
++	.family		= fam,					\
++	.owner		= THIS_MODULE,				\
++	.release	= hs_release,				\
++	.bind		= hs_bind,				\
++	.connect	= hs_connect,				\
++	.socketpair	= sock_no_socketpair,			\
++	.accept		= hs_accept,				\
++	.getname	= hs_getname,				\
++	.poll		= hs_poll,				\
++	.ioctl		= hs_ioctl,				\
++	.listen		= hs_listen,				\
++	.shutdown	= hs_shutdown,				\
++	.setsockopt	= hs_setsockopt,			\
++	.getsockopt	= hs_getsockopt,			\
++	.sendmsg	= hs_sendmsg,				\
++	.recvmsg	= hs_recvmsg,				\
++	.mmap		= sock_no_mmap,				\
++}
++
++HS_PROTO_OPS(hs_ops4, PF_INET);
++HS_PROTO_OPS(hs_ops6, PF_INET6);
++
++static const struct net_proto_family hs_family4 = {
++	.family	= PF_INET,
++	.create	= hs_create4,
++	.owner	= THIS_MODULE,
++};
++
++static const struct net_proto_family hs_family6 = {
++	.family	= PF_INET6,
++	.create	= hs_create6,
++	.owner	= THIS_MODULE,
++};
++
++static int __init hostsock_init(void)
++{
++	int irq, err;
++
++	hops = lkl_ops->hostsock_ops;
++	if (!hops)
++		return 0;
++	irq = lkl_get_free_irq("hostsock");
++	if (irq < 0)
++		return irq;
++	err = request_irq(irq, hs_interrupt, 0, "hostsock", NULL);
++	if (err)
++		return err;
++	err = proto_register(&hs_proto, 0);
++	if (err)
++		return err;
++	err = hops->init(irq);
++	if (err)
++		return err;
++	/* take the families over from the kernel's TCP/IP stack */
++	sock_unregister(PF_INET);
++	sock_unregister(PF_INET6);
++	err = sock_register(&hs_family4);
++	if (!err)
++		err = sock_register(&hs_family6);
++	if (err)
++		pr_err("hostsock: cannot register the socket families: %d\n",
++		       err);
++	else
++		pr_info("hostsock: AF_INET and AF_INET6 sockets use the host (irq%d)\n",
++			irq);
++	return err;
++}
++late_initcall(hostsock_init);
+diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c
+index b24d74616..3c06cb791 100644
+--- a/net/ipv4/af_inet.c
++++ b/net/ipv4/af_inet.c
+@@ -1143,7 +1143,7 @@ static const struct proto_ops inet_sockraw_ops = {
+ #endif
+ };
+ 
+-static const struct net_proto_family inet_family_ops = {
++const struct net_proto_family inet_family_ops = {
+ 	.family = PF_INET,
+ 	.create = inet_create,
+ 	.owner	= THIS_MODULE,
+diff --git a/net/ipv6/af_inet6.c b/net/ipv6/af_inet6.c
+index ba69b86f1..01acb8637 100644
+--- a/net/ipv6/af_inet6.c
++++ b/net/ipv6/af_inet6.c
+@@ -744,7 +744,7 @@ const struct proto_ops inet6_dgram_ops = {
+ #endif
+ };
+ 
+-static const struct net_proto_family inet6_family_ops = {
++const struct net_proto_family inet6_family_ops = {
+ 	.family = PF_INET6,
+ 	.create = inet6_create,
+ 	.owner	= THIS_MODULE,
+-- 
+2.53.0
+

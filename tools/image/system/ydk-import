@@ -1,0 +1,187 @@
+#!/bin/sh
+# ディストリを取り込む (ydk --import / --install が、system.img を読み取り専用の / にした ydkd で動かす)。
+#   ydk-import [--dir /mnt/x/.../rootfs] 元 名前 [sha256]
+# 新しいイメージは /dev/vdb (ydkd --disk。中身は空)。ext4 にして元を展開し、ydk-fixup で整える。
+# --dir なら、空の Windows のフォルダ (ydk.exe が YDK_HOSTFS_META に入れて、持ち主とモードを拡張属性に持たせる) に
+# 展開する。ドライブを外す前に $N に bind しておき、外した後はそこにしか書けないようにする
+# 元:
+#   /mnt/c/.../x.tar[.gz|.xz|.zst]   Windows のファイル (ydk.exe が LKL の中のパスにして渡す)
+#   https://.../x.tar.gz             取得する (sha256 があれば確かめる)
+#   docker://イメージ[:タグ]          Docker Hub の linux/amd64 の層を下から順に重ねる (ydk-docker-pull)
+# 取得したものは新しいイメージの中の .ydk-import に置いて、終わったら消す (LKL のメモリは小さいので /tmp に置かない)
+#
+# 元の中身は信用しない (docs/security.md)。展開の前に Windows のドライブ (/mnt/a〜/mnt/z) を外し、中のシンボリック
+# リンクや名前が Windows のファイルに届かないようにする。白抜きの名前も、消す先が新しいイメージの中にあることを確かめる
+set -eu
+# 1回だけ動かす ydkd の PATH には /usr/local/sbin が無い
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+DIR=
+if [ "${1:-}" = --dir ]; then
+	DIR=$2
+	shift 2
+fi
+SRC=$1
+NAME=$2
+SUM=${3:-}
+DEV=/dev/vdb
+N=/tmp/new
+T=$N/.ydk-import
+
+mkdir -p "$N"
+if [ -n "$DIR" ]; then
+	if [ ! -d "$DIR" ] || [ -n "$(ls -A "$DIR")" ]; then
+		echo "ydk-import: $DIR が無いか、空ではありません" >&2
+		exit 1
+	fi
+	mount --bind "$DIR" "$N"
+	# 失敗したら展開したものを消す (フォルダは ydk.exe が消す)。ドライブは外してあるので、中のリンクはたどらない
+	trap 'st=$?; [ $st -eq 0 ] || find "$N" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null; exit $st' EXIT
+	# Windows が作ったフォルダなので、持ち主とモードがまだ無い (0777 に見える)。持てるか (YDK_HOSTFS_META が
+	# フォルダと合っているか) をここで確かめる
+	chown 0:0 "$N" 2>/dev/null || true
+	chmod 755 "$N" 2>/dev/null || true
+	if [ "$(stat -c '%u %a' "$N")" != "0 755" ]; then
+		echo "ydk-import: $DIR に持ち主とモードを持てません ($(stat -c '%u %a' "$N"))" >&2
+		exit 1
+	fi
+else
+	echo "ydk-import: $DEV を ext4 にします"
+	mke2fs -q -F -t ext4 -L "$(echo "$NAME" | cut -c1-16)" "$DEV"
+	mount -t ext4 -o discard "$DEV" "$N"
+fi
+mkdir -p "$T"
+# 大文字と小文字を区別しないフォルダ (Windows で区別の印を付けられなかった) なら、名前がぶつかる元は断る
+NOCASE=
+if [ -n "$DIR" ]; then
+	touch "$T/case"
+	if [ -e "$T/CASE" ]; then
+		NOCASE=1
+		echo "ydk-import: 注意: $DIR は大文字と小文字を区別しません (Windows で区別の印を付けられませんでした)"
+	fi
+	rm -f "$T/case"
+fi
+: > "$T/names"
+# check_case 一覧: これまでの層と合わせて、大文字と小文字だけが違う名前があれば断る
+check_case() {
+	[ -n "${NOCASE:-}" ] || return 0
+	sed -e 's,^\./,,' -e 's,/$,,' "$1" >> "$T/names"
+	LC_ALL=C sort -u "$T/names" -o "$T/names"
+	dup=$(LC_ALL=C sort -f "$T/names" | uniq -di | head -n 5)
+	if [ -n "$dup" ]; then
+		echo "ydk-import: 大文字と小文字だけが違う名前があり、このフォルダには展開できません:" >&2
+		echo "$dup" >&2
+		return 1
+	fi
+}
+
+# Windows のファイルは、ドライブを外す前に新しいイメージの中へコピーする
+case $SRC in
+docker://* | http://* | https://*) ;;
+*)
+	if [ ! -f "$SRC" ]; then
+		echo "ydk-import: $SRC がありません" >&2
+		exit 1
+	fi
+	cp "$SRC" "$T/rootfs.tar"
+	;;
+esac
+awk '$2 ~ "^/mnt/[a-z]$" { print $2 }' /proc/mounts | while IFS= read -r m; do
+	umount "$m" || umount -l "$m"
+done
+if awk '$2 ~ "^/mnt/[a-z]$" { found = 1 } END { exit !found }' /proc/mounts; then
+	echo "ydk-import: Windows のドライブを外せません" >&2
+	exit 1
+fi
+
+# 白抜きの名前 (.wh.名前) から、消す先のディレクトリを決める。.. や / で始まる名前、新しいイメージの外に出る
+# (前の層のシンボリックリンクをたどる) ものは断る
+whiteout_dir() {
+	case "/$1/" in
+	*/../* | */./* | //*)
+		echo "ydk-import: 層の白抜きの名前が正しくありません: $1" >&2
+		return 1
+		;;
+	esac
+	p=$(realpath -m "$N/$(dirname "$1")")
+	case "$p/" in
+	"$N"/*) echo "$p" ;;
+	*)
+		echo "ydk-import: 層の白抜きが新しいイメージの外を指しています: $1 ($p)" >&2
+		return 1
+		;;
+	esac
+}
+
+# Docker の層を 1 つ重ねる。白抜き (.wh.名前 は下の層の名前を消す、.wh..wh..opq はそのディレクトリの下の層の中身を
+# 消す) を先に当ててから、白抜き以外を展開する
+apply_layer() {
+	# 圧縮の形式 (gzip、zstd) は tar に見分けさせる
+	tar -tf "$1" > "$T/list"
+	check_case "$T/list" || return 1
+	grep -E '(^|/)\.wh\.' "$T/list" > "$T/wh" || true
+	while IFS= read -r w; do
+		w=${w#./}
+		d=$(whiteout_dir "$w") || return 1
+		b=$(basename "$w")
+		if [ "$b" = .wh..wh..opq ]; then
+			# ディレクトリがこの層で初めてできるなら、まだ無い
+			if [ -d "$d" ]; then
+				find "$d" -mindepth 1 -maxdepth 1 ! -name .ydk-import -exec rm -rf {} +
+			fi
+		else
+			b=${b#.wh.}
+			case $b in
+			'' | . | ..)
+				echo "ydk-import: 層の白抜きの名前が正しくありません: $w" >&2
+				return 1
+				;;
+			esac
+			rm -rf "$d/$b"
+		fi
+	done < "$T/wh"
+	tar -xpf "$1" -C "$N" --numeric-owner --exclude='.wh.*' --exclude=.ydk-import --exclude=./.ydk-import
+}
+
+case $SRC in
+docker://*)
+	echo "ydk-import: Docker Hub から ${SRC#docker://} を取得します"
+	# for の中のコマンド置換では set -e が効かないので、先に受け取る
+	layers=$(ydk-docker-pull "${SRC#docker://}" "$T/layers")
+	for l in $layers; do
+		apply_layer "$l"
+	done
+	;;
+http://* | https://*)
+	echo "ydk-import: $SRC を取得します"
+	curl -fL --retry 3 -o "$T/rootfs.tar" "$SRC"
+	if [ -n "$SUM" ] && [ "$(sha256sum "$T/rootfs.tar" | cut -d' ' -f1)" != "$SUM" ]; then
+		echo "ydk-import: sha256 が合いません ($SRC)" >&2
+		exit 1
+	fi
+	if [ -n "$NOCASE" ]; then
+		tar -tf "$T/rootfs.tar" > "$T/list"
+		check_case "$T/list"
+	fi
+	tar -xpf "$T/rootfs.tar" -C "$N" --numeric-owner --exclude=.ydk-import --exclude=./.ydk-import
+	;;
+*)
+	echo "ydk-import: $SRC を展開します"
+	if [ -n "$NOCASE" ]; then
+		tar -tf "$T/rootfs.tar" > "$T/list"
+		check_case "$T/list"
+	fi
+	tar -xpf "$T/rootfs.tar" -C "$N" --numeric-owner --exclude=.ydk-import --exclude=./.ydk-import
+	;;
+esac
+rm -rf "$T"
+if [ ! -e "$N/bin/sh" ] && [ ! -L "$N/bin/sh" ]; then
+	echo "ydk-import: 展開したものに /bin/sh がありません (rootfs の tar ではないかもしれません)" >&2
+	exit 1
+fi
+ydk-fixup "$N" "$NAME"
+umount "$N"
+if [ -z "$DIR" ] && ! e2fsck -fn "$DEV" >/dev/null 2>&1; then
+	echo "ydk-import: 作った ext4 に e2fsck がエラーを見つけました" >&2
+	exit 1
+fi
+echo "ydk-import: できました"

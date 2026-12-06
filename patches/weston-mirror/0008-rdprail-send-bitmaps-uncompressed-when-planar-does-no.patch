@@ -1,0 +1,49 @@
+From b0310acc28e29706b91872cdfe59eef449ff8235 Mon Sep 17 00:00:00 2001
+From: yadokari <yadokari@localhost>
+Date: Thu, 19 Nov 2026 22:03:53 +0900
+Subject: [PATCH] rdprail: send bitmaps uncompressed when planar does not make
+ them smaller
+
+The planar encoder of FreeRDP 2 gives all planes one buffer of the uncompressed size. When the buffer fills up at the end of a row, it stops the plane there and still succeeds, so the remaining rows and planes are missing and the output is one byte larger than the uncompressed bitmap. The client dropped the connection with a protocol error (disconnect reason 3334) right after such an update: it happened with the 2x27 text cursor of the Firefox settings search box, and FreeRDP's own planar decoder rejects these outputs too (2x24, 2x27, 1x27, 1x843 ...). Send bitmaps whose planar output is not smaller than the uncompressed one uncompressed.
+---
+ libweston/backend-rdp/rdprail.c | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/libweston/backend-rdp/rdprail.c b/libweston/backend-rdp/rdprail.c
+index 93c02e9..ee9a2bb 100644
+--- a/libweston/backend-rdp/rdprail.c
++++ b/libweston/backend-rdp/rdprail.c
+@@ -67,6 +67,7 @@ rdp_rail_compress_planar(const BYTE *data, int width, int height, int stride, UI
+ 	static int max_width, max_height, disabled = -1;
+ 	static BYTE *flipped;
+ 	static size_t flipped_size;
++	BYTE *out;
+ 
+ 	if (disabled < 0) {
+ 		const char *s = getenv("WESTON_RDP_RAIL_PLANAR");
+@@ -105,8 +106,20 @@ rdp_rail_compress_planar(const BYTE *data, int width, int height, int stride, UI
+ 		memcpy(flipped + (size_t)y * stride, data + (size_t)(height - 1 - y) * stride,
+ 		       (size_t)width * 4);
+ 	*size = 0;
+-	return freerdp_bitmap_compress_planar(planar, flipped, PIXEL_FORMAT_BGRA32, width, height,
+-					      stride, NULL, size);
++	out = freerdp_bitmap_compress_planar(planar, flipped, PIXEL_FORMAT_BGRA32, width, height,
++					     stride, NULL, size);
++	/* The RLE encoder of FreeRDP 2 gives the planes one buffer of the uncompressed size.
++	   When the buffer fills up at the end of a row, the encoder stops the plane there and
++	   still succeeds, leaving out the remaining rows and planes. The output is then one
++	   byte larger than the uncompressed bitmap, and the client drops the connection with
++	   a protocol error (3334). It happens with small bitmaps that do not compress, such
++	   as a 2x27 text cursor. Output that is not smaller than the uncompressed bitmap does
++	   not help anyway, so send those uncompressed. */
++	if (out && *size >= (UINT32)width * height * 4) {
++		free(out);
++		return NULL;
++	}
++	return out;
+ }
+ 
+ static int
+-- 
+2.53.0
+

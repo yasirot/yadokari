@@ -1,0 +1,189 @@
+From 14fabc270c9ea43d60806d697613a23f7bc8ef2b Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 17:19:31 +0900
+Subject: [PATCH 11/27] lkl: ask the host for /proc/<pid>/cmdline of host tasks
+
+/proc/<pid>/cmdline reads the arguments from the memory map of the task,
+and the memory map of a host task has none: the application's memory is
+managed by the host.
+It was empty, so ps showed the programs as [name] and "docker top" showed
+nothing.
+
+Add CONFIG_ARCH_HAS_TASK_CMDLINE: /proc/<pid>/cmdline of a task whose memory
+map has no arguments then comes from arch_task_cmdline() (it stays empty
+otherwise).
+LKL selects it and implements arch_task_cmdline() with a new optional host
+operation, task_cmdline(pid, buf, size): the host, which loaded the
+programs, copies their arguments.
+
+A weak default in fs/proc/base.c would be simpler, but a weak function that
+is called from its own translation unit cannot be overridden on PE/COFF
+(the assembler resolves the call to the default body), and LKL builds for
+Windows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Kconfig                     |  1 +
+ arch/lkl/include/uapi/asm/host_ops.h |  8 ++++++
+ arch/lkl/kernel/Makefile             |  1 +
+ arch/lkl/kernel/proc.c               | 37 ++++++++++++++++++++++++++++
+ fs/proc/Kconfig                      |  6 +++++
+ fs/proc/base.c                       | 10 ++++++++
+ include/linux/proc_fs.h              |  4 +++
+ 7 files changed, 67 insertions(+)
+ create mode 100644 arch/lkl/kernel/proc.c
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index af0116043..99c427216 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -2,6 +2,7 @@ config LKL
+ 	def_bool y
+ 	depends on !SMP && !COREDUMP && !SECCOMP && !UPROBES && !COMPAT && !USER_RETURN_NOTIFIER
+ 	select ARCH_THREAD_STACK_ALLOCATOR
++	select ARCH_HAS_TASK_CMDLINE
+ 	select GENERIC_ATOMIC64
+ 	select GENERIC_HWEIGHT
+ 	select FLATMEM
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index c11928981..b4c384e28 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -218,6 +218,12 @@ struct lkl_hostfs_ops;
+  * @ptrace_access - optional; read (@write == 0) or write @len bytes at @addr
+  * of the application memory of the process @pid (a thread group id), for
+  * PTRACE_PEEKDATA and the like; returns the number of bytes or -EIO
++ *
++ * @task_cmdline - optional; copy the command line (the arguments separated by
++ * NUL bytes, as in /proc/<pid>/cmdline) of the process @pid (a thread group
++ * id in the initial pid namespace) to @buf, at most @size bytes; returns the
++ * length. Host tasks have no memory map of their own, so /proc/<pid>/cmdline
++ * asks the host, which knows the arguments of its processes
+  */
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+@@ -284,6 +290,8 @@ struct lkl_host_operations {
+ 
+ 	int (*ptrace_access)(int pid, unsigned long addr, void *buf,
+ 			     unsigned long len, int write);
++
++	int (*task_cmdline)(int pid, char *buf, int size);
+ };
+ 
+ /*
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index ec0160404..10e326ee8 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -6,6 +6,7 @@ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o ptrace.o \
+ 	syscalls_32.o cpu.o init.o stacktrace.o
++obj-$(CONFIG_PROC_FS) += proc.o
+ obj-$(CONFIG_NET) += hostsock.o
+ obj-$(CONFIG_HOSTFS) += hostfs_ops.o
+ CFLAGS_hostfs_ops.o += -I$(srctree)/fs/hostfs
+diff --git a/arch/lkl/kernel/proc.c b/arch/lkl/kernel/proc.c
+new file mode 100644
+index 000000000..e5c7d1b20
+--- /dev/null
++++ b/arch/lkl/kernel/proc.c
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * /proc/<pid>/cmdline of host tasks.
++ *
++ * The application's memory is managed by the host: the memory map of a host
++ * task has no arguments, so the generic code (get_mm_cmdline()) has nothing to
++ * read. The host, which loaded the programs, knows them.
++ */
++#include <linux/proc_fs.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <asm/host_ops.h>
++
++ssize_t arch_task_cmdline(struct task_struct *tsk, char __user *buf,
++			  size_t count, loff_t *pos)
++{
++	ssize_t n = 0;
++	char *page;
++	int len;
++
++	if (!lkl_ops->task_cmdline || (tsk->flags & PF_KTHREAD))
++		return 0;
++	page = (char *)__get_free_page(GFP_KERNEL);
++	if (!page)
++		return -ENOMEM;
++	len = lkl_ops->task_cmdline(task_tgid_nr(tsk), page, PAGE_SIZE);
++	if (len > PAGE_SIZE)
++		len = PAGE_SIZE;
++	if (len > *pos) {
++		n = min_t(size_t, count, len - *pos);
++		if (copy_to_user(buf, page + *pos, n))
++			n = -EFAULT;
++	}
++	free_page((unsigned long)page);
++	return n;
++}
+diff --git a/fs/proc/Kconfig b/fs/proc/Kconfig
+index d80a1431e..3417a9784 100644
+--- a/fs/proc/Kconfig
++++ b/fs/proc/Kconfig
+@@ -1,4 +1,10 @@
+ # SPDX-License-Identifier: GPL-2.0-only
++config ARCH_HAS_TASK_CMDLINE
++	bool
++	help
++	  The architecture provides arch_task_cmdline(), which
++	  /proc/<pid>/cmdline uses for user tasks that have no memory map.
++
+ config PROC_FS
+ 	bool "/proc file system support" if EXPERT
+ 	default y
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index b31283d81..0b016541e 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -386,6 +386,16 @@ static ssize_t get_task_cmdline(struct task_struct *tsk, char __user *buf,
+ 	if (!mm)
+ 		return 0;
+ 
++	/*
++	 * Architectures whose user tasks may have no arguments in their memory
++	 * map (LKL's host tasks: the application's memory is managed by the
++	 * host) can ask the host. get_mm_cmdline() returns nothing for them.
++	 */
++	if (IS_ENABLED(CONFIG_ARCH_HAS_TASK_CMDLINE) && !mm->arg_end) {
++		mmput(mm);
++		return arch_task_cmdline(tsk, buf, count, pos);
++	}
++
+ 	ret = get_mm_cmdline(mm, buf, count, pos);
+ 	mmput(mm);
+ 	return ret;
+diff --git a/include/linux/proc_fs.h b/include/linux/proc_fs.h
+index 0b2a89854..e199510fb 100644
+--- a/include/linux/proc_fs.h
++++ b/include/linux/proc_fs.h
+@@ -10,6 +10,7 @@
+ #include <linux/fs.h>
+ 
+ struct proc_dir_entry;
++struct task_struct;
+ struct seq_file;
+ struct seq_operations;
+ 
+@@ -79,6 +80,9 @@ typedef int (*proc_write_t)(struct file *, char *, size_t);
+ 
+ extern void proc_root_init(void);
+ extern void proc_flush_pid(struct pid *);
++/* /proc/<pid>/cmdline of a user task without a memory map (CONFIG_ARCH_HAS_TASK_CMDLINE) */
++ssize_t arch_task_cmdline(struct task_struct *tsk, char __user *buf,
++			  size_t count, loff_t *pos);
+ 
+ extern struct proc_dir_entry *proc_symlink(const char *,
+ 		struct proc_dir_entry *, const char *);
+-- 
+2.53.0
+

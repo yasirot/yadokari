@@ -1,0 +1,5 @@
+# 端末で1回だけ動くコマンド: 出力を出し切って終わり、終了コードが返る
+# 実行: build\host\ptytest.exe tests\tty\oneshot.txt build\host\ydkd.exe build\rootfs.img /usr/bin/bash -c "ls -l --color=always /etc; tty; exit 3"
+expect motd @20000
+expect /dev/pts/0
+exit 3

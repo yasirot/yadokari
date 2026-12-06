@@ -1,0 +1,72 @@
+From d933ea20b91b4288193a3321f4b05e3932fcc85d Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 03:30:00 +0900
+Subject: [PATCH 23/27] lkl: deliver pending interrupts from cond_resched()
+
+An interrupt that arrives while a task holds the CPU is only delivered
+when the task gives the CPU back (lkl_cpu_put()) or enables interrupts
+again (arch_local_irq_restore()). The kernel is built with
+PREEMPT_NONE, so code that loops on cond_resched() waiting for another
+task never sees the timer tick that would set TIF_NEED_RESCHED, nor the
+I/O completion the other task is waiting for, and keeps the CPU forever.
+
+stress-ng's chattr stressor right after its cgroup stressor hung this
+way: shrink_dcache_parent() kept walking the tree because a dentry was
+being killed by a task that slept in the middle of it, and two host
+threads waited in lkl_cpu_get() until the test runner gave up after 30
+minutes.
+
+Deliver the pending interrupts from __cond_resched() when interrupts are
+enabled, as if they had arrived at that point.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/kernel/irq.c | 14 ++++++++++++++
+ kernel/sched/core.c   |  7 +++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/arch/lkl/kernel/irq.c b/arch/lkl/kernel/irq.c
+index fdbabc3e6..2eb3b4723 100644
+--- a/arch/lkl/kernel/irq.c
++++ b/arch/lkl/kernel/irq.c
+@@ -228,3 +228,17 @@ void cpu_yield_to_irqs(void)
+ {
+ 	cpu_relax();
+ }
++
++/*
++ * Called by __cond_resched(). Interrupts that arrive while a task holds the
++ * CPU wait until it gives the CPU back or enables interrupts again, so a task
++ * that loops on cond_resched() waiting for another one (shrink_dcache_parent()
++ * waiting for a dentry that a sleeping task is killing) would never see the
++ * timer tick that sets TIF_NEED_RESCHED nor the I/O completion that wakes the
++ * other task. Deliver them here, as if they had arrived at this point.
++ */
++void lkl_cond_resched_irqs(void)
++{
++	if (irqs_enabled == ARCH_IRQ_ENABLED && !in_interrupt())
++		run_irqs();
++}
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index a1c353a62..9f8ab0a28 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -7211,8 +7211,15 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
+ #endif
+ 
+ #if !defined(CONFIG_PREEMPTION) || defined(CONFIG_PREEMPT_DYNAMIC)
++#ifdef CONFIG_LKL
++void lkl_cond_resched_irqs(void);
++#endif
++
+ int __sched __cond_resched(void)
+ {
++#ifdef CONFIG_LKL
++	lkl_cond_resched_irqs();
++#endif
+ 	if (should_resched(0)) {
+ 		preempt_schedule_common();
+ 		return 1;
+-- 
+2.53.0
+

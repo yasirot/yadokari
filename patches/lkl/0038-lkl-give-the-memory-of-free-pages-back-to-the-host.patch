@@ -1,0 +1,119 @@
+From 6bdce0b26b5d0ade90721c7fb0c3e75c8871280e Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 22:00:00 +0900
+Subject: [PATCH 38/38] lkl: give the memory of free pages back to the host
+
+The page cache soon fills the memory that LKL has committed, and the
+memory it frees later (caches that are dropped, files that are deleted
+or truncated) stays with LKL until the host process ends. A host that
+runs many programs on LKL (an Android system) then keeps about all of
+it resident, although most of it is free or clean cache.
+
+Add an optional host operation, mem_discard, and with it register for
+free page reporting (CONFIG_PAGE_REPORTING): blocks that stay free are
+reported to the host, which gives their physical memory back to its
+system, as a hypervisor does with the pages that a guest reports. The
+range stays committed and usable; the kernel may find any contents
+there when it uses it again.
+
+The default order of reporting, pageblock_order (MAX_PAGE_ORDER without
+huge pages), finds few free blocks in a pool without compaction, and
+the zone must have 32 such blocks free above the low watermark before a
+report starts. Report 64 KB blocks instead.
+
+Without mem_discard, or with an MMU, nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/uapi/asm/host_ops.h | 10 +++++++
+ arch/lkl/mm/bootmem.c                | 39 ++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+)
+
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 98b2610..23183b9 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -283,6 +283,14 @@ struct lkl_hostfs_ops;
+  * The host manages the memory of the application, so host tasks have none in
+  * the kernel; /proc/<pid>/stat, statm and status show this instead. It must
+  * not block on LKL
++ *
++ * @mem_discard - optional, used without an MMU; the kernel does not need the
++ * contents of [@addr, @addr + @size), free pages of the memory that page_alloc
++ * returned, so the host may give their physical memory back to its system
++ * (as a hypervisor does with the pages that a guest reports, see
++ * CONFIG_PAGE_REPORTING). The range must stay usable: when the kernel uses
++ * it again, it may find any contents there. Called from a worker of the
++ * kernel: it must not block on LKL
+  */
+ /* the memory of a process, in bytes (see task_mem below) */
+ struct lkl_task_mem {
+@@ -377,6 +385,8 @@ struct lkl_host_operations {
+ 	int (*task_cputime)(int pid, int group, unsigned long long *utime,
+ 			    unsigned long long *stime);
+ 	int (*task_mem)(int pid, struct lkl_task_mem *mem);
++
++	void (*mem_discard)(void *addr, unsigned long size);
+ };
+ 
+ /*
+diff --git a/arch/lkl/mm/bootmem.c b/arch/lkl/mm/bootmem.c
+index 6a38c16..86a6d1e 100644
+--- a/arch/lkl/mm/bootmem.c
++++ b/arch/lkl/mm/bootmem.c
+@@ -4,6 +4,7 @@
+ #include <linux/mm.h>
+ #include <linux/notifier.h>
+ #include <linux/oom.h>
++#include <linux/page_reporting.h>
+ #include <linux/printk.h>
+ #include <linux/spinlock.h>
+ #include <linux/swap.h>
+@@ -218,6 +219,44 @@ static int __init lkl_mem_grow_init(void)
+ }
+ late_initcall(lkl_mem_grow_init);
+ 
++#ifdef CONFIG_PAGE_REPORTING
++/*
++ * Give the memory of free pages back to the host. The page cache soon fills
++ * the memory that is committed, and what it frees later (dropped caches,
++ * files that are deleted or truncated) would otherwise stay with LKL until
++ * the host process ends. With the optional host operation mem_discard, free
++ * page reporting hands blocks that stay free to the host, which gives their
++ * physical memory back to its system; the range stays committed and usable.
++ * The default order of reporting, pageblock_order (MAX_PAGE_ORDER without
++ * huge pages), finds few free blocks in a pool that has no compaction:
++ * report blocks of 64 KB instead (the allocation granularity of Windows).
++ */
++static int lkl_report_free(struct page_reporting_dev_info *prdev,
++			   struct scatterlist *sgl, unsigned int nents)
++{
++	struct scatterlist *sg;
++	unsigned int i;
++
++	for_each_sg(sgl, sg, nents, i)
++		lkl_ops->mem_discard(sg_virt(sg), sg->length);
++	return 0;
++}
++
++static struct page_reporting_dev_info lkl_page_reporting = {
++	.report = lkl_report_free,
++};
++
++static int __init lkl_page_reporting_init(void)
++{
++	if (IS_ENABLED(CONFIG_MMU) || !lkl_ops->mem_discard)
++		return 0;
++	lkl_page_reporting.order = min_t(unsigned int, MAX_PAGE_ORDER,
++					 16 - PAGE_SHIFT);
++	return page_reporting_register(&lkl_page_reporting);
++}
++late_initcall(lkl_page_reporting_init);
++#endif
++
+ /*
+  * In our case __init memory is not part of the page allocator so there is
+  * nothing to free.
+-- 
+2.56.1
+

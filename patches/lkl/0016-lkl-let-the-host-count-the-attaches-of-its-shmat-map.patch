@@ -1,0 +1,392 @@
+From f3206ebdcada6bf93612c0c5f5052318cde60a90 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 16:25:06 +0900
+Subject: [PATCH 16/27] lkl: let the host count the attaches of its shmat()
+ mappings
+
+An application that runs programs on host tasks maps the segments of
+shmat() itself, in host memory, so the kernel never counts those
+attaches: shm_nattch stays 0 and IPC_RMID destroys a segment that is
+still mapped. Programs rely on Linux keeping such a segment until its
+last detach and letting it be attached by id in the meantime. A GTK
+client marks its MIT-SHM segment for removal right after asking the X
+server to attach it, so the server's shmat() fails with EINVAL and the
+client gets BadAccess.
+
+Add the host_shm() system call. HOST_SHM_HOLD checks that the calling
+task may read a segment of its IPC namespace and counts an attach of
+it, as do_shmat() does before mapping. It returns a reference (an id
+in an idr), a serial number of the segment and the inode number of the
+namespace. HOST_SHM_RELEASE drops a reference from any task, as
+__shm_close() does, destroying the segment if that was its last attach
+after IPC_RMID. HOST_SHM_NS returns the namespace of the calling task.
+A reference holds the IPC namespace and the segment's file, like a
+mapping.
+
+The namespace and the shmid name a segment for the calling task, but
+segments can also go away without the application knowing, with their
+namespace, after which both can be reused. Give every segment a serial
+number, which is never reused, to tell them apart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/asm/unistd.h      |   1 +
+ arch/lkl/include/uapi/asm/unistd.h |   1 +
+ arch/lkl/kernel/syscalls.c         |   7 ++
+ ipc/shm.c                          | 181 +++++++++++++++++++++++++++++
+ tools/lkl/tests/boot.c             |  83 +++++++++++++
+ 5 files changed, 273 insertions(+)
+
+diff --git a/arch/lkl/include/asm/unistd.h b/arch/lkl/include/asm/unistd.h
+index a2c1d0f38..a0c796e7a 100644
+--- a/arch/lkl/include/asm/unistd.h
++++ b/arch/lkl/include/asm/unistd.h
+@@ -7,6 +7,7 @@ __SYSCALL(__NR_host_task_get_signal, sys_host_task_get_signal)
+ __SYSCALL(__NR_host_task_ptrace, sys_host_task_ptrace)
+ __SYSCALL(__NR_host_task_pid, sys_host_task_pid)
+ __SYSCALL(__NR_host_task_cputime, sys_host_task_cputime)
++__SYSCALL(__NR_host_shm, sys_host_shm)
+ 
+ #define __SC_ASCII(t, a) #t "," #a
+ 
+diff --git a/arch/lkl/include/uapi/asm/unistd.h b/arch/lkl/include/uapi/asm/unistd.h
+index ca110d09a..86c911b59 100644
+--- a/arch/lkl/include/uapi/asm/unistd.h
++++ b/arch/lkl/include/uapi/asm/unistd.h
+@@ -21,3 +21,4 @@
+ #define __NR_host_task_ptrace		(__NR_arch_specific_syscall + 4)
+ #define __NR_host_task_pid		(__NR_arch_specific_syscall + 5)
+ #define __NR_host_task_cputime		(__NR_arch_specific_syscall + 7)
++#define __NR_host_shm			(__NR_arch_specific_syscall + 8)
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 040ec5e8d..03b15d7f8 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -36,6 +36,13 @@ static asmlinkage long sys_host_task_pid(pid_t tid, int kind);
+ static asmlinkage long sys_host_task_cputime(u64 utime, u64 stime,
+ 					     unsigned long maxrss);
+ 
++#ifdef CONFIG_SYSVIPC
++/* ipc/shm.c */
++asmlinkage long sys_host_shm(int op, unsigned long arg, u64 __user *out);
++#else
++#define sys_host_shm sys_ni_syscall
++#endif
++
+ typedef long (*syscall_handler_t)(long arg1, ...);
+ 
+ #undef __SYSCALL
+diff --git a/ipc/shm.c b/ipc/shm.c
+index 99564c870..d59767200 100644
+--- a/ipc/shm.c
++++ b/ipc/shm.c
+@@ -75,6 +75,9 @@ struct shmid_kernel /* private to the kernel */
+ 	 */
+ 	struct list_head	shm_clist;
+ 	struct ipc_namespace	*ns;
++#ifdef CONFIG_LKL
++	u64			host_serial;	/* see host_shm() */
++#endif
+ } __randomize_layout;
+ 
+ /* shm_mode upper byte flags */
+@@ -99,6 +102,9 @@ static const struct vm_operations_struct shm_vm_ops;
+ 	ipc_unlock(&(shp)->shm_perm)
+ 
+ static int newseg(struct ipc_namespace *, struct ipc_params *);
++#ifdef CONFIG_LKL
++static atomic64_t host_shm_serial;
++#endif
+ static void shm_open(struct vm_area_struct *vma);
+ static void shm_close(struct vm_area_struct *vma);
+ static void shm_destroy(struct ipc_namespace *ns, struct shmid_kernel *shp);
+@@ -770,6 +776,9 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
+ 	shp->shm_nattch = 0;
+ 	shp->shm_file = file;
+ 	shp->shm_creator = current;
++#ifdef CONFIG_LKL
++	shp->host_serial = atomic64_inc_return(&host_shm_serial);
++#endif
+ 
+ 	/* ipc_addid() locks shp upon success. */
+ 	error = ipc_addid(&shm_ids(ns), &shp->shm_perm, ns->shm_ctlmni);
+@@ -1873,3 +1882,175 @@ static int sysvipc_shm_proc_show(struct seq_file *s, void *it)
+ 	return 0;
+ }
+ #endif
++
++#ifdef CONFIG_LKL
++/*
++ * An application that runs programs on host tasks maps the shared memory
++ * segments of shmat() itself, in host memory, so the kernel never counts
++ * those attaches: shm_nattch stays 0, and IPC_RMID destroys a segment that
++ * is still mapped. Programs rely on Linux keeping such a segment until its
++ * last detach and letting it be attached by id in the meantime: a GTK
++ * client marks its MIT-SHM segment for removal right after asking the X
++ * server to attach it.
++ *
++ * host_shm() lets the application count an attach for the mappings it
++ * knows of, and drop it in any task once the last of them is gone. Like a
++ * mapping, the reference keeps the IPC namespace.
++ *
++ * Segments can also go away without the application knowing, e.g. with
++ * their IPC namespace, after which their id, and the inode number of the
++ * namespace, can be reused. A serial number given to every segment, which
++ * HOST_SHM_HOLD also returns, tells the segments apart.
++ */
++#define HOST_SHM_NS		0
++#define HOST_SHM_HOLD		1
++#define HOST_SHM_RELEASE	2
++
++struct host_shm_ref {
++	struct ipc_namespace *ns;
++	struct file *file;	/* to detect the reuse of the id */
++	int id;
++};
++
++static DEFINE_IDR(host_shm_refs);
++static DEFINE_MUTEX(host_shm_refs_lock);
++
++/* as the end of __shm_close(); returns 1 if that destroyed the segment */
++static long host_shm_put(struct host_shm_ref *ref)
++{
++	struct ipc_namespace *ns = ref->ns;
++	struct shmid_kernel *shp;
++	long destroyed = 0;
++
++	down_write(&shm_ids(ns).rwsem);
++	shp = shm_lock(ns, ref->id);
++	/* a segment with attaches is not destroyed, and its id not reused */
++	if (WARN_ON_ONCE(IS_ERR(shp)))
++		goto done;
++	if (WARN_ON_ONCE(shp->shm_file != ref->file)) {
++		shm_unlock(shp);
++		goto done;
++	}
++	shp->shm_dtim = ktime_get_real_seconds();
++	shp->shm_nattch--;
++	if (shm_may_destroy(shp)) {
++		shm_destroy(ns, shp);
++		destroyed = 1;
++	} else {
++		shm_unlock(shp);
++	}
++done:
++	up_write(&shm_ids(ns).rwsem);
++	fput(ref->file);
++	put_ipc_ns(ns);
++	kfree(ref);
++	return destroyed;
++}
++
++/* as do_shmat() with read access, without mapping anything */
++static long host_shm_hold(unsigned long shmid, u64 __user *out)
++{
++	struct ipc_namespace *ns = current->nsproxy->ipc_ns;
++	struct host_shm_ref *ref;
++	struct shmid_kernel *shp;
++	u64 val[2];
++	long err;
++	int nr;
++
++	if (shmid > INT_MAX)
++		return -EINVAL;
++	ref = kzalloc(sizeof(*ref), GFP_KERNEL);
++	if (!ref)
++		return -ENOMEM;
++
++	rcu_read_lock();
++	shp = shm_obtain_object_check(ns, shmid);
++	if (IS_ERR(shp)) {
++		err = PTR_ERR(shp);
++		goto out_unlock;
++	}
++	err = -EACCES;
++	if (ipcperms(ns, &shp->shm_perm, S_IRUGO))
++		goto out_unlock;
++	ipc_lock_object(&shp->shm_perm);
++	if (!ipc_valid_object(&shp->shm_perm)) {
++		ipc_unlock_object(&shp->shm_perm);
++		err = -EIDRM;
++		goto out_unlock;
++	}
++	ref->file = get_file(shp->shm_file);
++	ref->id = shp->shm_perm.id;
++	val[1] = shp->host_serial;
++	shp->shm_atim = ktime_get_real_seconds();
++	ipc_update_pid(&shp->shm_lprid, task_tgid(current));
++	shp->shm_nattch++;
++	ipc_unlock_object(&shp->shm_perm);
++	rcu_read_unlock();
++	ref->ns = get_ipc_ns(ns);
++
++	mutex_lock(&host_shm_refs_lock);
++	nr = idr_alloc(&host_shm_refs, ref, 1, 0, GFP_KERNEL);
++	mutex_unlock(&host_shm_refs_lock);
++	if (nr < 0) {
++		host_shm_put(ref);
++		return nr;
++	}
++	val[0] = nr;
++	if (copy_to_user(out, val, sizeof(val))) {
++		mutex_lock(&host_shm_refs_lock);
++		idr_remove(&host_shm_refs, nr);
++		mutex_unlock(&host_shm_refs_lock);
++		host_shm_put(ref);
++		return -EFAULT;
++	}
++	return ns->ns.inum;
++
++out_unlock:
++	rcu_read_unlock();
++	kfree(ref);
++	return err;
++}
++
++static long host_shm_release(unsigned long nr)
++{
++	struct host_shm_ref *ref;
++
++	if (!nr || nr > INT_MAX)
++		return -EINVAL;
++	mutex_lock(&host_shm_refs_lock);
++	ref = idr_remove(&host_shm_refs, nr);
++	mutex_unlock(&host_shm_refs_lock);
++	if (!ref)
++		return -EINVAL;
++	return host_shm_put(ref);
++}
++
++/**
++ * host_shm - count the attaches of the application's shmat() mappings
++ *
++ * @op: HOST_SHM_NS (0), HOST_SHM_HOLD (1) or HOST_SHM_RELEASE (2)
++ * @arg: the shmid (HOST_SHM_HOLD) or the reference (HOST_SHM_RELEASE)
++ * @out: two u64 for HOST_SHM_HOLD
++ *
++ * HOST_SHM_NS returns the inode number of the calling task's IPC
++ * namespace, which with a shmid names a segment. HOST_SHM_HOLD checks that
++ * the calling task may read segment @arg of its IPC namespace, counts an
++ * attach of it, stores a reference (positive) in @out[0] and the serial
++ * number of the segment (positive, never reused) in @out[1], and returns
++ * the namespace as HOST_SHM_NS does. HOST_SHM_RELEASE drops reference @arg
++ * from any task, destroying the segment if this was its last attach after
++ * IPC_RMID, and returns 1 if it did, 0 otherwise.
++ */
++SYSCALL_DEFINE3(host_shm, int, op, unsigned long, arg, u64 __user *, out)
++{
++	switch (op) {
++	case HOST_SHM_NS:
++		return current->nsproxy->ipc_ns->ns.inum;
++	case HOST_SHM_HOLD:
++		return host_shm_hold(arg, out);
++	case HOST_SHM_RELEASE:
++		return host_shm_release(arg);
++	}
++	return -EINVAL;
++}
++#endif
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index d9ce90887..a4aaa8c14 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -1038,6 +1038,88 @@ static int lkl_test_host_task_get_signal(void)
+ 	return ret;
+ }
+ 
++#define HOST_SHM_NS		0
++#define HOST_SHM_HOLD		1
++#define HOST_SHM_RELEASE	2
++
++/* lkl.h has no wrappers for the SysV IPC calls */
++static long shm_call(long nr, long a, long b, long c)
++{
++	long params[6] = { a, b, c, 0, 0, 0 };
++
++	return lkl_syscall(nr, params);
++}
++
++#define lkl_sys_host_shm(op, arg, out) \
++	shm_call(__lkl__NR_host_shm, op, arg, (long)(out))
++#define lkl_sys_shmget(key, size, flags) \
++	shm_call(__lkl__NR_shmget, key, size, flags)
++#define lkl_sys_shmctl(id, cmd, buf) \
++	shm_call(__lkl__NR_shmctl, id, cmd, (long)(buf))
++
++#define SHM_CHECK(expr, want)						\
++	do {								\
++		long r_ = (expr);					\
++		if (r_ != (want)) {					\
++			lkl_test_logf("%s = %ld, expected %ld\n",	\
++				      #expr, r_, (long)(want));		\
++			return TEST_FAILURE;				\
++		}							\
++	} while (0)
++
++/*
++ * host_shm(): an attach counted by the host keeps a segment after
++ * IPC_RMID, can be taken again by id until the last one is released, and
++ * the release destroys the segment.
++ */
++static int lkl_test_host_shm(void)
++{
++	long id, id2, ns;
++	unsigned long long out[2] = { 0, 0 }, out2[2] = { 0, 0 };
++
++	ns = lkl_sys_host_shm(HOST_SHM_NS, 0, NULL);
++	if (ns == -LKL_ENOSYS)
++		return TEST_SKIP; /* no CONFIG_SYSVIPC */
++	if (ns <= 0) {
++		lkl_test_logf("HOST_SHM_NS = %ld\n", ns);
++		return TEST_FAILURE;
++	}
++	id = lkl_sys_shmget(LKL_IPC_PRIVATE, 4096, LKL_IPC_CREAT | 0600);
++	if (id < 0) {
++		lkl_test_logf("shmget = %ld\n", id);
++		return TEST_FAILURE;
++	}
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_HOLD, id, out), ns);
++	SHM_CHECK(lkl_sys_shmctl(id, LKL_IPC_RMID, NULL), 0);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_HOLD, id, out2), ns);
++	SHM_CHECK(out[0] != out2[0] && out[0] > 0 && out2[0] > 0, 1);
++	/* the serial number of the segment */
++	SHM_CHECK(out[1] != 0 && out[1] == out2[1], 1);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_RELEASE, out[0], NULL), 0);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_RELEASE, out2[0], NULL), 1);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_HOLD, id, out), -LKL_EINVAL);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_RELEASE, out2[0], NULL), -LKL_EINVAL);
++
++	/* a key removed while held names a new segment */
++	id = lkl_sys_shmget(0x5944, 4096, LKL_IPC_CREAT | 0600);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_HOLD, id, out), ns);
++	SHM_CHECK(lkl_sys_shmctl(id, LKL_IPC_RMID, NULL), 0);
++	id2 = lkl_sys_shmget(0x5944, 4096, LKL_IPC_CREAT | 0600);
++	SHM_CHECK(id2 >= 0 && id2 != id, 1);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_HOLD, id2, out2), ns);
++	SHM_CHECK(out2[1] != out[1], 1);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_RELEASE, out[0], NULL), 1);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_RELEASE, out2[0], NULL), 0);
++	SHM_CHECK(lkl_sys_shmctl(id2, LKL_IPC_RMID, NULL), 0);
++
++	/* without attaches, IPC_RMID still destroys the segment at once */
++	id = lkl_sys_shmget(LKL_IPC_PRIVATE, 4096, LKL_IPC_CREAT | 0600);
++	SHM_CHECK(lkl_sys_shmctl(id, LKL_IPC_RMID, NULL), 0);
++	SHM_CHECK(lkl_sys_host_shm(HOST_SHM_HOLD, id, out), -LKL_EINVAL);
++	SHM_CHECK(lkl_sys_host_shm(3, 0, NULL), -LKL_EINVAL);
++	return TEST_SUCCESS;
++}
++
+ static void thread_quit_immediately(void *unused)
+ {
+ }
+@@ -1306,6 +1388,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(host_task_clone_orphan),
+ 	LKL_TEST(host_task_siginfo),
+ 	LKL_TEST(host_task_get_signal),
++	LKL_TEST(host_shm),
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	LKL_TEST(shared_mmap),
+ 	LKL_TEST(private_mmap),
+-- 
+2.53.0
+

@@ -1,0 +1,140 @@
+From 16461c5b30a7e80f6be2d3e8b9ef98bf2f45f31e Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 07:24:28 +0900
+Subject: [PATCH 14/27] lkl tools: support DISCARD in virtio-blk, punch holes
+ on Windows
+
+Add an optional discard op to struct lkl_dev_blk_ops. If a host provides it,
+the virtio-blk device offers VIRTIO_BLK_F_DISCARD and passes the segments of
+DISCARD requests to it.
+
+The Windows host implements it with FSCTL_SET_ZERO_DATA, which deallocates
+the range when the image file is sparse, so a disk image shrinks on the
+host as the filesystem (mounted with -o discard, or fstrim) frees blocks.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/lkl/include/lkl_host.h | 11 +++++++++++
+ tools/lkl/lib/nt-host.c      | 22 ++++++++++++++++++++++
+ tools/lkl/lib/virtio_blk.c   | 33 +++++++++++++++++++++++++++++++++
+ 3 files changed, 66 insertions(+)
+
+diff --git a/tools/lkl/include/lkl_host.h b/tools/lkl/include/lkl_host.h
+index 05cd459a8..166ea8d93 100644
+--- a/tools/lkl/include/lkl_host.h
++++ b/tools/lkl/include/lkl_host.h
+@@ -74,6 +74,17 @@ struct lkl_dev_blk_ops {
+ 	 * @req - a request described by &struct lkl_blk_req
+ 	 */
+ 	int (*request)(struct lkl_disk disk, struct lkl_blk_req *req);
++	/**
++	 * @discard: optional; the data in a range is no longer needed (e.g.
++	 * punch a hole in a sparse file). If set, the device offers DISCARD.
++	 *
++	 * @disk - the disk the request is issued to;
++	 * @offset - the start of the range, in bytes;
++	 * @len - the length of the range, in bytes;
++	 * @returns - 0 in case of success, negative value in case of error
++	 */
++	int (*discard)(struct lkl_disk disk, unsigned long long offset,
++		       unsigned long long len);
+ };
+ 
+ struct lkl_netdev {
+diff --git a/tools/lkl/lib/nt-host.c b/tools/lkl/lib/nt-host.c
+index 1d643da41..a1cd81277 100644
+--- a/tools/lkl/lib/nt-host.c
++++ b/tools/lkl/lib/nt-host.c
+@@ -351,9 +351,31 @@ static int blk_request(struct lkl_disk disk, struct lkl_blk_req *req)
+ 	return LKL_DEV_BLK_STATUS_OK;
+ }
+ 
++/*
++ * DISCARD: zero the range with FSCTL_SET_ZERO_DATA, which deallocates it if
++ * the file is sparse (FSCTL_SET_SPARSE), so the image file shrinks on disk as
++ * the filesystem frees blocks.
++ */
++static int blk_discard(struct lkl_disk disk, unsigned long long offset,
++		       unsigned long long len)
++{
++	FILE_ZERO_DATA_INFORMATION zi;
++	DWORD ret;
++
++	zi.FileOffset.QuadPart = offset;
++	zi.BeyondFinalZero.QuadPart = offset + len;
++	if (!DeviceIoControl(disk.handle, FSCTL_SET_ZERO_DATA, &zi, sizeof(zi),
++			     NULL, 0, &ret, NULL)) {
++		lkl_printf("%s: error %d\n", __func__, GetLastError());
++		return -1;
++	}
++	return 0;
++}
++
+ struct lkl_dev_blk_ops lkl_dev_blk_ops = {
+ 	.get_capacity = handle_get_capacity,
+ 	.request = blk_request,
++	.discard = blk_discard,
+ };
+ 
+ /* Needed to resolve linker error on Win32. We don't really support
+diff --git a/tools/lkl/lib/virtio_blk.c b/tools/lkl/lib/virtio_blk.c
+index d8bf38bf8..ff504caf1 100644
+--- a/tools/lkl/lib/virtio_blk.c
++++ b/tools/lkl/lib/virtio_blk.c
+@@ -21,6 +21,28 @@ static int blk_check_features(struct virtio_dev *dev)
+ 	return -LKL_EINVAL;
+ }
+ 
++/* the segments of a DISCARD request, passed to the host's discard op */
++static int blk_discard(struct virtio_blk_dev *blk_dev, struct lkl_blk_req *req)
++{
++	int i;
++
++	if (!blk_dev->ops->discard)
++		return LKL_DEV_BLK_STATUS_UNSUP;
++	for (i = 0; i < req->count; i++) {
++		struct lkl_virtio_blk_discard_write_zeroes *seg = req->buf[i].iov_base;
++		size_t j, n = req->buf[i].iov_len / sizeof(*seg);
++
++		for (j = 0; j < n; j++) {
++			unsigned long long off = le64toh(seg[j].sector) * 512;
++			unsigned long long len = (unsigned long long)le32toh(seg[j].num_sectors) * 512;
++
++			if (blk_dev->ops->discard(blk_dev->disk, off, len) < 0)
++				return LKL_DEV_BLK_STATUS_IOERR;
++		}
++	}
++	return LKL_DEV_BLK_STATUS_OK;
++}
++
+ static int blk_enqueue(struct virtio_dev *dev, int q, struct virtio_req *req)
+ {
+ 	struct virtio_blk_dev *blk_dev;
+@@ -55,6 +77,11 @@ static int blk_enqueue(struct virtio_dev *dev, int q, struct virtio_req *req)
+ 	lkl_req.buf = &req->buf[1];
+ 	lkl_req.count = req->buf_count - 2;
+ 
++	if (lkl_req.type == LKL_VIRTIO_BLK_T_DISCARD) {
++		t->status = blk_discard(blk_dev, &lkl_req);
++		goto out;
++	}
++
+ 	t->status = blk_dev->ops->request(blk_dev->disk, &lkl_req);
+ 
+ out:
+@@ -99,6 +126,12 @@ int lkl_disk_add(struct lkl_disk *disk)
+ 		goto out_free;
+ 	}
+ 	dev->config.capacity = htole64(capacity / 512);
++	if (dev->ops->discard) {
++		dev->dev.device_features |= 1ULL << LKL_VIRTIO_BLK_F_DISCARD;
++		dev->config.max_discard_sectors = htole32(0x400000); /* 2 GiB */
++		dev->config.max_discard_seg = htole32(64);
++		dev->config.discard_sector_alignment = htole32(8); /* 4 KiB */
++	}
+ 
+ 	ret = virtio_dev_setup(&dev->dev, 1, 32);
+ 	if (ret)
+-- 
+2.53.0
+

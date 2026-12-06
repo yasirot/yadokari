@@ -1,0 +1,210 @@
+From bacec1136a674ccd474b42bf6e6640e0c740b09e Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 20:22:33 +0900
+Subject: [PATCH 15/27] lkl: check user accesses: the NULL page, and a range
+ that the host gives
+
+User memory is host memory and LKL has no exception table, so the kernel
+dereferences whatever user pointer it is given. Without CONFIG_MMU the
+generic __access_ok() accepts every pointer, so a NULL pointer passed to a
+system call that does not accept one (open(NULL), sysinfo(NULL), ...)
+crashes the host process instead of failing with -EFAULT.
+
+Provide an arch uaccess.h whose __access_ok() rejects accesses that touch
+the first page or wrap around. Zero-sized accesses are still allowed, and
+system calls that accept NULL (utimensat() on an fd, read() of 0 bytes,
+optional output arguments) check for it before touching user memory, so
+they keep working.
+
+A user pointer is a host address and copy_from_user() is a memcpy() in the
+host process, so a host that runs untrusted applications and hands their
+system call arguments to LKL must also keep those pointers from reaching
+its own memory. Add the optional host operation user_range: the user
+memory that the current host thread may reach. __access_ok() checks every
+user range against it, and strncpy_from_user() / strnlen_user() limit the
+string length to its end (user_str_max(), defined by the architecture), so
+that a string without its NUL stops there instead of running into the
+memory that follows. A thread for which user_range returns 0 (the host's
+own calls) is not limited.
+
+Add a boot test for the NULL page.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/asm/uaccess.h       | 57 ++++++++++++++++++++++++++++
+ arch/lkl/include/uapi/asm/host_ops.h | 10 +++++
+ lib/strncpy_from_user.c              |  5 +++
+ lib/strnlen_user.c                   | 11 ++++++
+ tools/lkl/tests/boot.c               | 19 ++++++++++
+ 5 files changed, 102 insertions(+)
+ create mode 100644 arch/lkl/include/asm/uaccess.h
+
+diff --git a/arch/lkl/include/asm/uaccess.h b/arch/lkl/include/asm/uaccess.h
+new file mode 100644
+index 000000000..88dd4702c
+--- /dev/null
++++ b/arch/lkl/include/asm/uaccess.h
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_UACCESS_H
++#define _ASM_LKL_UACCESS_H
++
++#include <asm/page.h>
++#include <asm/host_ops.h>
++
++/*
++ * User memory is host memory and LKL has no exception table, so a bad user
++ * pointer is dereferenced by the kernel and crashes the host process. The
++ * generic __access_ok() accepts every pointer when CONFIG_MMU is not set.
++ *
++ * Reject at least the first page, so that a NULL pointer passed to a system
++ * call that does not accept one fails with -EFAULT like on other
++ * architectures. System calls that do accept NULL check for it before
++ * touching user memory, and a zero-sized access is always allowed.
++ *
++ * A host that runs untrusted applications also tells, per thread, which user
++ * memory may be reached (lkl_host_ops.user_range); outside of it the access
++ * fails with -EFAULT instead of reading or writing the host's own memory.
++ */
++static inline int __access_ok(const void __user *ptr, unsigned long size)
++{
++	unsigned long addr = (unsigned long)ptr, start, end;
++
++	if (!size)
++		return 1;
++	if (addr < PAGE_SIZE || addr + size - 1 < addr)
++		return 0;
++	if (lkl_ops->user_range && lkl_ops->user_range(&start, &end))
++		return addr >= start && addr < end && size <= end - addr;
++	return 1;
++}
++#define __access_ok __access_ok
++
++/*
++ * strncpy_from_user() and strnlen_user() check the whole possible length up
++ * to TASK_SIZE_MAX at once; limit it to the end of the allowed range instead,
++ * so that a string near its end is still read and a string without its NUL
++ * stops there
++ */
++static inline unsigned long lkl_user_str_max(unsigned long addr,
++					     unsigned long max)
++{
++	unsigned long start, end;
++
++	if (!lkl_ops->user_range || !lkl_ops->user_range(&start, &end))
++		return max;
++	if (addr < start || addr >= end)
++		return 0;
++	return max < end - addr ? max : end - addr;
++}
++#define user_str_max(addr, max) lkl_user_str_max(addr, max)
++
++#include <asm-generic/uaccess.h>
++
++#endif /* _ASM_LKL_UACCESS_H */
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index b4c384e28..fa5f20ed9 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -224,6 +224,14 @@ struct lkl_hostfs_ops;
+  * id in the initial pid namespace) to @buf, at most @size bytes; returns the
+  * length. Host tasks have no memory map of their own, so /proc/<pid>/cmdline
+  * asks the host, which knows the arguments of its processes
++ *
++ * @user_range - optional; the user memory that the current host thread may
++ * reach. Without an MMU, a user pointer is a host address, so a host that runs
++ * untrusted applications must keep their system call arguments from pointing
++ * into its own memory. Return 0 when the current thread is not restricted (the
++ * host's own calls), or 1 after storing the allowed range [*start, *end) (an
++ * empty range denies every user access). access_ok() and the string helpers
++ * check user pointers against it
+  */
+ struct lkl_host_operations {
+ 	const char *virtio_devices;
+@@ -292,6 +300,8 @@ struct lkl_host_operations {
+ 			     unsigned long len, int write);
+ 
+ 	int (*task_cmdline)(int pid, char *buf, int size);
++
++	int (*user_range)(unsigned long *start, unsigned long *end);
+ };
+ 
+ /*
+diff --git a/lib/strncpy_from_user.c b/lib/strncpy_from_user.c
+index 989a12a67..a48cc2aa2 100644
+--- a/lib/strncpy_from_user.c
++++ b/lib/strncpy_from_user.c
+@@ -135,6 +135,11 @@ long strncpy_from_user(char *dst, const char __user *src, long count)
+ 		unsigned long max = max_addr - src_addr;
+ 		long retval;
+ 
++#ifdef user_str_max
++		/* The architecture limits user memory to less than TASK_SIZE_MAX */
++		max = user_str_max(src_addr, max);
++#endif
++
+ 		/*
+ 		 * Truncate 'max' to the user-specified limit, so that
+ 		 * we only have one limit we need to check in the loop
+diff --git a/lib/strnlen_user.c b/lib/strnlen_user.c
+index 6e489f9e9..69b883d4c 100644
+--- a/lib/strnlen_user.c
++++ b/lib/strnlen_user.c
+@@ -111,6 +111,17 @@ long strnlen_user(const char __user *str, long count)
+ 		unsigned long max = max_addr - src_addr;
+ 		long retval;
+ 
++#ifdef user_str_max
++		/*
++		 * The architecture limits user memory to less than TASK_SIZE_MAX.
++		 * do_strnlen_user() reads a word before it looks at max, and an
++		 * access of size 0 is always allowed, so fail here
++		 */
++		max = user_str_max(src_addr, max);
++		if (!max)
++			return 0;
++#endif
++
+ 		/*
+ 		 * Truncate 'max' to the user-specified limit, so that
+ 		 * we only have one limit we need to check in the loop
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index f8a362078..d9ce90887 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -151,6 +151,24 @@ int lkl_test_fstat(void)
+ 	return TEST_FAILURE;
+ }
+ 
++/* user pointers in the NULL page fail with -EFAULT instead of crashing */
++static int lkl_test_null_user_ptr(void)
++{
++	long open_ret, sysinfo_ret, read_ret;
++
++	open_ret = lkl_sys_open(NULL, LKL_O_RDONLY, 0);
++	sysinfo_ret = lkl_sys_sysinfo(NULL);
++	read_ret = lkl_sys_read(0, NULL, 0);
++
++	lkl_test_logf("open(NULL)=%ld sysinfo(NULL)=%ld read(0, NULL, 0)=%ld\n",
++		      open_ret, sysinfo_ret, read_ret);
++
++	if (open_ret == -LKL_EFAULT && sysinfo_ret == -LKL_EFAULT && read_ret == 0)
++		return TEST_SUCCESS;
++
++	return TEST_FAILURE;
++}
++
+ LKL_TEST_CALL(mkdir, lkl_sys_mkdir, 0, "/mnt", access_rights)
+ 
+ int lkl_test_stat(void)
+@@ -1255,6 +1273,7 @@ struct lkl_test tests[] = {
+ 	LKL_TEST(lseek_set),
+ 	LKL_TEST(read),
+ 	LKL_TEST(fstat),
++	LKL_TEST(null_user_ptr),
+ 	LKL_TEST(mkdir),
+ 	LKL_TEST(stat),
+ #ifndef __MINGW32__
+-- 
+2.53.0
+
