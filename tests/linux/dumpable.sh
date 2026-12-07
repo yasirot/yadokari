@@ -6,7 +6,8 @@
 # 3. nobody が setuid root のプログラムを動かすと dumpable 0 (/usr/local/bin に置いて消す)
 # 4. nobody が exec した自分の子は ptrace できる (WSL2 は Yama の ptrace_scope が 1 で、親子でないものはできない)
 # 5. nobody の unshare -rn の中で tc、iptables、nft が通る (rootless のコンテナが自分のネットワークを作る形)
-# 6. newuidmap (uidmap パッケージ) があれば、nobody が自分の uid を写せる (rootless の Docker や Podman の形)
+# 6. nobody の unshare -r の中で、dumpable 0 にした子の /proc/子/ns/mnt を親が開ける (runc)。読めないプログラムを exec した子は開けない
+# 7. newuidmap (uidmap パッケージ) があれば、nobody が自分の uid を写せる (rootless の Docker や Podman の形)
 D=${1:-$(dirname "$0")}
 T=$(mktemp -d /tmp/dumpable.XXXX)
 chmod 755 "$T"
@@ -44,6 +45,15 @@ check "nobody が動かした setuid root のプログラムは dumpable 0 ($r)"
 if command -v nft >/dev/null; then want="tc iptables nft "; else want="tc iptables "; echo "note nft コマンドが無い"; fi
 r=$($NB unshare -rn sh -c 'ip link set lo up; tc qdisc add dev lo root fq && echo tc; iptables -A INPUT -j ACCEPT && echo iptables; ! command -v nft >/dev/null || { nft add table ip t && echo nft; }' 2>&1 | tr '\n' ' ')
 check "nobody の unshare -rn の中で ${want% }($r)" '[[ $r == "$want" ]]'
+
+# mm->user_ns は exec した名前空間 (読めないプログラムは、持ち主を写している親の名前空間まで上る。Linux の would_dump)
+r=$($NB unshare -r "$T/dumpable" nsopen)
+check "nobody の unshare -r の中で、dumpable 0 の子の ns/mnt を開く ($r)" '[[ $r == "nsopen: ok" ]]'
+X=/usr/local/bin/ydk-dumpable-noread
+cp "$T/dumpable" "$X" && chown root:root "$X" && chmod 711 "$X"
+r=$($NB unshare -r "$T/dumpable" nsopen "$X")
+rm -f "$X"
+check "読めないプログラムを exec した子の ns/mnt は開けない ($r)" '[[ $r == "nsopen: Permission denied" ]]'
 
 if command -v newuidmap >/dev/null; then
 	$NB unshare -U sleep 20 &

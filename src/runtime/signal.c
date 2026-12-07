@@ -827,7 +827,14 @@ static int try_interrupt(struct lthread *t)
 		return -1; /* スレッドが無い */
 	/* rip と rsp だけを読み書きする (整数のレジスタは古い値が返ることがある。sig_async_restore) */
 	ctx.ContextFlags = CONTEXT_CONTROL;
-	if (GetThreadContext(t->handle, &ctx) && is_linux_code(ctx.Rip)) {
+	/*
+	 * 処理用のスタックの上にいるなら、Linux のコードではない (syscall の処理が呼んだ Windows の関数の中)。WHP は
+	 * syscall の途中で、イメージでない実行のページ (ret だけのスタブ) を通る (/dev/kvm の KVM_SET_SREGS など)。
+	 * is_linux_code はそれを Linux のコードと見て、向け直しが rsp を処理用のスタックの上端にし、使っている途中の
+	 * フレームを上書きして ydkproc が落ちていた (QEMU を起動すると、スタックの上の番地を実行して SIGSEGV)
+	 */
+	if (GetThreadContext(t->handle, &ctx) && is_linux_code(ctx.Rip) &&
+	    !(t->kstack && ctx.Rsp >= (u64)t->kstack && ctx.Rsp < (u64)t->kstack + KSTACK_SIZE)) {
 		static int warned;
 		if (t->async_pending && !warned++)
 			lkr_log("スレッド %ld: シグナルの向け直しが失われていたので、向け直し直します", t->tid);
@@ -910,6 +917,14 @@ static void watch(struct lthread *t)
 			if (__atomic_load_n(&t->in_futex, __ATOMIC_SEQ_CST)) {
 				SetEvent(t->futex_evt);
 				break;
+			}
+			/* KVM_RUN でゲストを動かしている (kvm.c): WHvCancelRunVirtualProcessor で戻らせる。走らせる直前に止めたものが
+			 * 失われることがあるので、受け取られる (drain がキューを空にする) まで間を空けて止め直す */
+			if (__atomic_load_n(&t->in_kvm, __ATOMIC_SEQ_CST) && kvm_cancel_thread(t)) {
+				Sleep(delay);
+				if (delay < 16)
+					delay *= 2;
+				continue;
 			}
 			/* ydkproc の中のシグナル (thread_post_local) だけで、syscall の途中なら戻るときに受け取る
 			 * (LKL の待ちは中断されないので、ここで止めに行くと戻るまで 1ms ごとに繰り返すことになる) */
@@ -999,6 +1014,7 @@ void sig_after_fork(void)
 	t->pending = 0;
 	t->async_pending = 0;
 	t->in_futex = 0;
+	t->in_kvm = NULL;
 	t->monitor = NULL;
 	t->handle = NULL;
 	InitializeSRWLock(&mon_lock);

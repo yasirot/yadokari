@@ -67,7 +67,7 @@ ydkproc がスロットを通して自分の写像にコピーする。
 
 VHDX の読み手（`src/boot/vhdx.c`。ヘッダ、領域の表、メタデータ、BAT を読み、ログを再生する）は ydkd の中で動く。
 分けたとき（`split = true`）は、broker が開いたハンドルを閉じ込めたカーネル側が読む。作り込んだ VHDX で読み手の不具合を
-突けば、ydkd の中でコードが動きうる。読む VHDX は Windows 側の ydk.conf（`image`、`disk`）と `--disk` で決まり、ydk.conf に
+突けば、ydkd の中でコードが動きうる。読む VHDX は Windows 側の ydk.conf（`image`、`disk`、`upper`）と `--disk` で決まり、ydk.conf に
 書いたものは hostfs から断っている。信用できる VHDX だけを使う。
 
 hostfs のファイルを Windows のファイルのまま写す区画（パッチ 0024。`src/boot/hostfs.c` の `h_map`）は、ydkd が自分の
@@ -82,7 +82,7 @@ ydkd だけで、置き場は hostfs から断っているので、Linux の roo
 プロセスだけで、同じ uid はもともとホームのファイル（.bashrc など）を書き換えて居座れるので、守りの範囲は変わらない
 とみている。疑わしいときはファイルを消すか、`YDK_NOSCANDISK=1` で使わない。
 
-file-cache（ydk.conf の `file-cache`。既定は使わない。まだビルドも試しもしていない）は、読むだけの MAP_PRIVATE で写す
+file-cache（ydk.conf の `file-cache`。既定は使わない。まだ試していない）は、読むだけの MAP_PRIVATE で写す
 LKL の中のファイルの中身を、Windows のディレクトリのファイル（`ydkd-fc-*`）にコピーする（`src/ydkd/shm.c` の
 `fc_create`）。root だけが読めるファイルも、写すプロセスがあればコピーされる。ydkd はファイルに ACL を付けない
 （ディレクトリのものを受け継ぐ）ので、Windows の側で誰が読めるかは置き場で決まる。置き場はその ydkd の hostfs からは
@@ -185,6 +185,14 @@ AppContainer は、制限トークンだけではネットワークを閉じら�
   `native_allow`）。`gpu = true` のときだけ効く。fork の子でも D3D12 を使えるように、最初の fork の前に、親が持っている
   `\KnownDlls` と Image File Execution Options のキーのハンドルを継承するものにし、子に写らない CSR と win32k の区画の
   中身を私有のメモリにコピーして子で戻す（`dxg.c` の `dxg_fork_before`）
+- **kvm（ydk.conf の `kvm = true`、既定 false）**: `/dev/kvm` を見せ、KVM の ioctl に ydkproc が Windows ハイパーバイザー
+  プラットフォーム（WHP）で答えるディストリは、ydkproc のトークンを native_gpu と同じ形（UWP のアプリと同じ）にし、
+  AppContainer に能力 `hypervisorPlatform` を足す。WHP が開く `\\.\VidExo` の DACL は、この能力と、制限の無いユーザーの
+  グループに許しているため（制限の SID が NULL SID のトークンでは、能力を足しても断られた）。乗っ取られたときに読めるものは
+  native_gpu と同じだけ広がり、加えて WHP の区画を作って動かせる（ゲストはこのプロセスのメモリだけを見る）。その ydkd の
+  ydkproc はみな同じトークンになる（`gpu` に関わらない）。fork の子でも WHP の DLL を読めるように、native_gpu と同じ
+  fork の前の用意（`\KnownDlls` などのハンドルを継承させる）もする。win32-rail の Weston には能力を足さない。WHP が使えなければ
+  ydkd は `/dev/kvm` を作らず、ydkproc も答えない（`YDK_KVM`。Linux のプログラムからは変えられない）
 - **hostfs**: 許可した場所には、Linux の root が ydkd を通して読み書きできる（作りの上でそうなる。WSL の drvfs と同じ）
 - **seccomp**: アプリのフィルタは ydkproc の中で評価する（`src/runtime/seccomp.c`）。同じプロセスの中のコードはフィルタの
   メモリを書き換えられるので、Chrome や Firefox のレンダラー、Docker の既定のプロファイルの seccomp は、乗っ取られた
@@ -250,7 +258,7 @@ nobody の Linux のプロセスから `tests/probe/winprobe.c` で確かめた�
 `GR|GX`）。閉じ込めのトークンはどちらの段階もログオンの SID を制限の SID に入れないので、既定の権限で作られた名前付きの
 オブジェクトは開けない（上の表）。win32-rail の Weston は別。native_gpu の
 トークン（上の「残る弱いところ」）も、制限の SID が無くユーザーの SID が有効なので、この理由は当たらない。既定の DACL は
-AppContainer の SID に許さないので、AppContainer で断られる見込み。native_gpu の形で上の表を試した記録は無い。
+AppContainer の SID に許さないので、AppContainer で断られる見込み。native_gpu と kvm の形で上の表を試した記録は無い。
 
 ydkproc が引き継ぐハンドルは、自分のスレッドとスロット、ydkd の SYNCHRONIZE だけのハンドル、ydkd が渡した MAP_SHARED の
 区画、HKLM の IFEO と Nls\Sorting のキー（起動の間に開いたもの）、\KnownDlls、ウィンドウステーションとデスクトップ、
@@ -302,7 +310,7 @@ ydkd 自身の行に見せかけられないようにする（閉じ込めてい
   DriverStore）は root の 0555 で読むだけ（どのユーザーも GPU を使える）。状態のフォルダ（`%LOCALAPPDATA%\ydk\ydkg`）は
   ydkg（1000）の 0700。メタデータの場所（hostfs を / にしたときなど）の下は拡張属性
 - **常に断るもの**: yadokari を置いたフォルダ、`%LOCALAPPDATA%\ydk`、ydk.conf（`YDK_CONFIG` の先も）、ydk.conf に書いた
-  どのディストリのイメージ、ディスク、ログも、system.img。書き換えれば次の起動で許可を広げられる、生の ext4 を書けば
+  どのディストリのイメージ、ディスク、上の層（`upper`）、ログも、system.img。書き換えれば次の起動で許可を広げられる、生の ext4 を書けば
   root になれて `/etc/shadow` も読める、ほかのディストリに触れる、というもの。例外は `%LOCALAPPDATA%\ydk\Xauthority-*`
   （読むだけ。`gui = apps` と xfce が `/mnt/c` から読む）と状態のフォルダ（読み書き）。中に例外のある断る場所は、たどる
   （stat）ことだけ許し、中の一覧と中身は見せない

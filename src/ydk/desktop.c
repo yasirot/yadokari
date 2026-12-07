@@ -59,7 +59,7 @@ int desktop_win32rail_ensure(const char *name, const char *mode)
 	char exe[MAX_PATH], cmd[MAX_PATH + 128];
 	if (!GetModuleFileNameA(NULL, exe, sizeof exe))
 		return -1;
-	snprintf(cmd, sizeof cmd, "\"%s\" -n \"%s\" --desktop %s", exe, name ? name : "", mode);
+	snprintf(cmd, sizeof cmd, "\"%s\" -n \"%s\"%s --desktop %s", exe, name ? name : "", ydk_no_upper ? " --no-upper" : "", mode);
 	STARTUPINFOA si = {sizeof si};
 	PROCESS_INFORMATION pi;
 	if (!CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
@@ -145,7 +145,7 @@ int desktop_rail_ensure(const char *name)
 	char exe[MAX_PATH], cmd[MAX_PATH + 128];
 	if (!GetModuleFileNameA(NULL, exe, sizeof exe))
 		return -1;
-	snprintf(cmd, sizeof cmd, "\"%s\" -n \"%s\" --desktop rail", exe, name ? name : "");
+	snprintf(cmd, sizeof cmd, "\"%s\" -n \"%s\"%s --desktop rail", exe, name ? name : "", ydk_no_upper ? " --no-upper" : "");
 	STARTUPINFOA si = {sizeof si};
 	PROCESS_INFORMATION pi;
 	if (!CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {

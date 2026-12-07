@@ -578,7 +578,9 @@ struct iov {
  * iov を詰め替える。入りきらない分は切り捨てて (短い読み書き) 個数を返す。ユーザーの iovec の配列のコピーを
  * *ucp に返す (iov_copyback が使う)
  */
-static i64 m_iov(struct mctx *m, const struct iov *uiov, u64 cnt, int in, struct iov **out, struct iov **ucp)
+/* contig: 要素のバッファを隙間なく続けて置く (do_msg が 1 つの iovec にまとめる) */
+static i64 m_iov(struct mctx *m, const struct iov *uiov, u64 cnt, int in, struct iov **out, struct iov **ucp,
+		 int contig)
 {
 	if (cnt > 1024)
 		return E(LX_EINVAL);
@@ -594,13 +596,15 @@ static i64 m_iov(struct mctx *m, const struct iov *uiov, u64 cnt, int in, struct
 	u64 used = 0;
 	for (; used < cnt; used++) {
 		u64 len = u[used].len;
-		u64 avail = m_avail(m);
+		u64 avail = contig ? (u64)(m->end - m->cur) : m_avail(m);
 		if (len > avail) {
 			if (used > 0 || avail == 0)
 				break;
 			len = avail;
 		}
-		u8 *p = m_alloc(m, len);
+		u8 *p = contig ? m->cur : m_alloc(m, len);
+		if (contig)
+			m->cur += len;
 		if (in && len && uc_copy(p, (void *)u[used].base, len) < 0) {
 			/* writev は読めないところの手前までを書く (前の要素と、この要素の読める部分) */
 			u64 got = m->partial ? uc_copy_prefix(p, (void *)u[used].base, len) : 0;
@@ -679,12 +683,32 @@ static i64 do_msg(struct mctx *m, long nr, i64 *args, int recv)
 			memset((void *)km->control, 0, um->controllen);
 	}
 	struct iov *a = NULL, *u = NULL;
+	i64 na = 0;
 	if (um->iov) {
-		i64 n = m_iov(m, (const struct iov *)um->iov, um->iovlen, !recv, &a, &u);
+		i64 n = m_iov(m, (const struct iov *)um->iov, um->iovlen, !recv, &a, &u, recv);
 		if (n < 0)
 			return n;
+		na = n;
 		km->iov = (u64)a;
 		km->iovlen = n;
+		/*
+		 * 受け取り: 続けて置いた要素を 1 つの iovec にして渡し、戻ってから元の要素に配る (データは前から順に
+		 * 埋まるので、ストリームでもデータグラムでも同じ結果)。hostsock (パッチ 0006 の hs_recvmsg) は iovec が
+		 * 1 つならユーザーのバッファに直接読むが、2 つ以上だと 16KB のカーネルのバッファを通り、MSG_PEEK は
+		 * 16KB で止まる。pasta は送り済みの分を読み飛ばす iovec と新しい分の iovec の 2 つで覗くので、新しい
+		 * データが見えず 16KB ずつしか送れなかった
+		 */
+		if (recv && n > 1) {
+			struct iov *one = m_alloc(m, sizeof *one);
+			if (!one)
+				return E(LX_ENOMEM);
+			one->base = a[0].base;
+			one->len = 0;
+			for (i64 i = 0; i < n; i++)
+				one->len += a[i].len;
+			km->iov = (u64)one;
+			km->iovlen = 1;
+		}
 	}
 	args[1] = (i64)km;
 	i64 r = rpc_call(nr, args);
@@ -704,7 +728,7 @@ static i64 do_msg(struct mctx *m, long nr, i64 *args, int recv)
 		um->flags = km->flags;
 		if (uc_copy(umsg, um, sizeof *um) < 0)
 			return E(LX_EFAULT);
-		if (a && iov_copyback(u, a, km->iovlen, r) < 0)
+		if (a && iov_copyback(u, a, na, r) < 0)
 			return E(LX_EFAULT);
 	}
 	return r;
@@ -862,6 +886,10 @@ static u32 ioctl_spec(u32 cmd)
 	/* binder (patches/lkl/0037)。ほかの binder の命令は大きさが番号に書いてある (下の _IOC の形)。BINDER_WRITE_READ と
 	 * BINDER_HOST_READ_BUFFER は marshal_one が入れ子を写す */
 	case 0x62f1: /* BINDER_HOST_UNMAP (引数なし) */
+		return V;
+	/* KVM (patches/lkl/0039)。ほかの KVM の ioctl は ydkproc (runtime/kvm.c) が答え、カーネルには来ない */
+	case 0xAE01: /* KVM_CREATE_VM (型) */
+	case 0xAE41: /* KVM_CREATE_VCPU (id) */
 		return V;
 	/* ブロックデバイス (mke2fs、e2fsck、blkid などが使う。大きさが命令に書かれていない古い形) */
 	case 0x1268: /* BLKSSZGET (int) */
@@ -1499,6 +1527,46 @@ static i64 m_binder_write_read(struct mctx *m, long nr, i64 *args, const i64 *or
 }
 
 /* BINDER_HOST_READ_BUFFER (binder.c が呼ぶ): 写す先 (dst) をデータ部にして、写せた分を dst に書く */
+/*
+ * SIOCADDRT / SIOCDELRT (経路を足す / 消す。slirp4netns (Podman 4 の rootless の既定のネットワーク)、net-tools と
+ * busybox の route)。引数の形はソケットの種類で違う: AF_INET は struct rtentry (120 バイト。88 バイト目の rt_dev が
+ * デバイス名を指し、Linux は IFNAMSIZ - 1 バイトを読む)、AF_INET6 は struct in6_rtmsg (80 バイト。ポインタなし)。
+ * 種類は SO_DOMAIN で聞く (ソケットでなければ、Linux と同じく ENOTTY)
+ */
+static i64 m_rtentry(struct mctx *m, long nr, i64 *args, const i64 *orig)
+{
+	int32_t *dom = m_alloc(m, 4), *dlen = m_alloc(m, 4);
+	if (!dom || !dlen)
+		return E(LX_ENOMEM);
+	*dlen = 4;
+	i64 g[6] = {orig[0], 1 /* SOL_SOCKET */, 39 /* SO_DOMAIN */, (i64)dom, (i64)dlen, 0};
+	i64 r = rpc_call(__lkl__NR_getsockopt, g);
+	if (r < 0)
+		return r == -88 /* ENOTSOCK */ ? E(LX_ENOTTY) : r;
+	u64 n = *dom == 10 /* AF_INET6 */ ? 80 : 120;
+	u8 *k = m_alloc(m, n);
+	if (!k)
+		return E(LX_ENOMEM);
+	if (!orig[2] || uc_copy(k, (void *)orig[2], n) < 0)
+		return E(LX_EFAULT);
+	if (n == 120) {
+		u64 dev;
+		memcpy(&dev, k + 88, 8);
+		if (dev) {
+			char *kd = m_alloc(m, 16);
+			if (!kd)
+				return E(LX_ENOMEM);
+			memset(kd, 0, 16);
+			if (uc_copy(kd, (void *)dev, 15) < 0)
+				return E(LX_EFAULT);
+			u64 kp = (u64)kd;
+			memcpy(k + 88, &kp, 8);
+		}
+	}
+	args[2] = (i64)k;
+	return rpc_call(nr, args);
+}
+
 static i64 m_binder_host_read(struct mctx *m, long nr, i64 *args, const i64 *orig)
 {
 	struct {
@@ -1525,9 +1593,46 @@ static i64 m_binder_host_read(struct mctx *m, long nr, i64 *args, const i64 *ori
 	return uc_copy((void *)orig[2], &u, sizeof u) < 0 ? E(LX_EFAULT) : r;
 }
 
+/*
+ * recvfrom(fd, NULL, n, MSG_TRUNC)。Linux の TCP はデータをバッファに写さずに捨てるので、バッファが NULL でも通る
+ * (pasta (passt) は、コンテナが ACK した分をこれでソケットから捨てる)。LKL は NULL のページを指すバッファを EFAULT に
+ * する (パッチ 0015) ので、スロットのデータ部を捨てる先にする。ストリームは n バイトになるか、読めるものが無くなるまで
+ * 繰り返す (pasta は頼んだ分を全部捨てた前提で数える。2 回目からは待たない)
+ */
+static i64 recv_trunc(const i64 *orig)
+{
+	u8 *data = lkp_data(rpc_slot);
+	int32_t type = 0, tl = 4;
+	memcpy(data, &tl, 4);
+	i64 g[6] = {orig[0], 1 /* SOL_SOCKET */, 3 /* SO_TYPE */, (i64)(data + 8), (i64)data, 0};
+	i64 r = rpc_call(__lkl__NR_getsockopt, g);
+	if (r < 0)
+		return r;
+	memcpy(&type, data + 8, 4);
+	int once = type != 1 /* SOCK_STREAM */ || (orig[3] & 2 /* MSG_PEEK */);
+	u64 len = (u64)orig[2], done = 0;
+	do {
+		u64 n = len - done < RW_CHUNK ? len - done : RW_CHUNK;
+		i64 a[6] = {orig[0], (i64)data, (i64)n, done ? (orig[3] | 0x40 /* MSG_DONTWAIT */) : orig[3], 0, 0};
+		r = rpc_call(__lkl__NR_recvfrom, a);
+		if (r < 0)
+			return done ? (i64)done : r;
+		if (once)
+			return r;
+		done += (u64)r;
+		if ((u64)r < n)
+			break;
+	} while (done < len);
+	return (i64)done;
+}
+
 i64 marshal_call(long nr, i64 *orig)
 {
 	switch (nr) {
+	case __lkl__NR_recvfrom:
+		if (!orig[1] && orig[2] && (orig[3] & 0x20 /* MSG_TRUNC */) && !orig[4])
+			return recv_trunc(orig);
+		break;
 	case __lkl__NR_read:
 	case __lkl__NR_write:
 	case __lkl__NR_pread64:
@@ -1574,7 +1679,7 @@ static i64 marshal_one(long nr, i64 *orig)
 		struct iov *a = NULL, *u = NULL;
 		const struct iov *uiov = (const struct iov *)orig[1];
 		if (uiov) {
-			r = m_iov(&m, uiov, orig[2], ms->special == SP_IOV_IN, &a, &u);
+			r = m_iov(&m, uiov, orig[2], ms->special == SP_IOV_IN, &a, &u, 0);
 			if (r < 0)
 				return r;
 			args[1] = (i64)a;
@@ -1651,6 +1756,8 @@ static i64 marshal_one(long nr, i64 *orig)
 				return E(LX_EFAULT);
 			return r;
 		}
+		if ((u32)orig[1] == 0x890b || (u32)orig[1] == 0x890c) /* SIOCADDRT / SIOCDELRT */
+			return m_rtentry(&m, nr, args, orig);
 		if ((u32)orig[1] == 0xc0306201) /* BINDER_WRITE_READ: ポインタの先にポインタがある */
 			return m_binder_write_read(&m, nr, args, orig);
 		if ((u32)orig[1] == 0xc02862f2) /* BINDER_HOST_READ_BUFFER (patches/lkl/0037) */

@@ -4,17 +4,20 @@
  * posix_spawn と親のハンドラ、子の chdir と dup2、exec の前に止まった子への SIGKILL、子の execve の失敗、system()。
  * VFORKTEST_HOLD=秒 で終わる前に止まる (外からハンドルの数を見る)。YDK_NOVFORK=1 の ydkd (fork で代わりにする) では
  * ENOENT と親のメモリへの書き込みが NG になる (Linux と違う、前からの形)
+ * clone(CLONE_VM|CLONE_VFORK|CLONE_FILES) の子が開いた fd を親が使う (pasta の NS_CALL の形)
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <dirent.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -29,6 +32,21 @@ static int fails;
 #define CHECK(c, ...) do { int ok_ = (c); printf(ok_ ? "OK " : "NG "); printf(__VA_ARGS__); printf("\n"); if (!ok_) fails++; } while (0)
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+
+static volatile int files_fd = -1, files_nl = -1;
+static int files_child(void *a)
+{
+	(void)a;
+	files_fd = open("/dev/null", O_RDONLY);
+	files_nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+	return 0;
+}
+static int files_exec_child(void *a)
+{
+	(void)a;
+	execl("/bin/true", "true", (char *)0);
+	_exit(127);
+}
 
 static volatile int stop;
 static void *pinger(void *a)
@@ -176,6 +194,27 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 20; i++)
 		r = system("exit 5");
 	CHECK(WIFEXITED(r) && WEXITSTATUS(r) == 5, "system(\"exit 5\") (0x%x、%.0f µs/回)", r, (now() - t0) / 20 * 1e6);
+
+	/* CLONE_FILES: 子の開いた fd (ファイルと netlink のソケット) が親にある */
+	static char stk[64 * 1024];
+	c = clone(files_child, stk + sizeof stk, CLONE_VM | CLONE_VFORK | CLONE_FILES | SIGCHLD, NULL);
+	int wc = c > 0 ? waitpid(c, &st, 0) : -1;
+	int ok1 = files_fd >= 0 && fcntl(files_fd, F_GETFD) >= 0, ok2 = files_nl >= 0 && fcntl(files_nl, F_GETFD) >= 0;
+	CHECK(wc == c && ok1 && ok2, "CLONE_VM|CLONE_VFORK|CLONE_FILES の子の fd が親にある (c %d、fd %d %d、nl %d %d)", (int)c, files_fd, ok1,
+	      files_nl, ok2);
+	if (files_fd >= 0)
+		close(files_fd);
+	if (files_nl >= 0)
+		close(files_nl);
+	/* 子の execve は fd の表を分けてから O_CLOEXEC を閉じる。親の O_CLOEXEC の fd は残る */
+	int cfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	c = clone(files_exec_child, stk + sizeof stk, CLONE_VM | CLONE_VFORK | CLONE_FILES | SIGCHLD, NULL);
+	wc = c > 0 ? waitpid(c, &st, 0) : -1;
+	ok1 = cfd >= 0 && fcntl(cfd, F_GETFD) >= 0;
+	CHECK(wc == c && WIFEXITED(st) && WEXITSTATUS(st) == 0 && ok1, "CLONE_FILES の子が exec しても親の O_CLOEXEC の fd は残る (c %d、0x%x、fd %d %d)",
+	      (int)c, st, cfd, ok1);
+	if (cfd >= 0)
+		close(cfd);
 
 	printf(fails ? "NG %d 件\n" : "全部 OK\n", fails);
 	if (getenv("VFORKTEST_HOLD")) {

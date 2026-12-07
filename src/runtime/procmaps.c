@@ -502,10 +502,10 @@ static const struct cpuflag cpuflags[] = {
 	{0, 7, "mce"}, {0, 8, "cx8"}, {0, 9, "apic"}, {0, 11, "sep"}, {0, 12, "mtrr"}, {0, 13, "pge"}, {0, 14, "mca"},
 	{0, 15, "cmov"}, {0, 16, "pat"}, {0, 17, "pse36"}, {0, 19, "clflush"}, {0, 23, "mmx"}, {0, 24, "fxsr"},
 	{0, 25, "sse"}, {0, 26, "sse2"}, {0, 27, "ss"}, {0, 28, "ht"}, {5, 11, "syscall"}, {5, 20, "nx"},
-	{5, 26, "pdpe1gb"}, {5, 27, "rdtscp"}, {5, 29, "lm"}, {1, 0, "pni"}, {1, 1, "pclmulqdq"}, {1, 9, "ssse3"},
+	{5, 26, "pdpe1gb"}, {5, 27, "rdtscp"}, {5, 29, "lm"}, {1, 0, "pni"}, {1, 1, "pclmulqdq"}, {1, 5, "vmx"}, {1, 9, "ssse3"},
 	{1, 12, "fma"}, {1, 13, "cx16"}, {1, 19, "sse4_1"}, {1, 20, "sse4_2"}, {1, 21, "x2apic"}, {1, 22, "movbe"},
 	{1, 23, "popcnt"}, {1, 25, "aes"}, {1, 26, "xsave"}, {1, 28, "avx"}, {1, 29, "f16c"}, {1, 30, "rdrand"},
-	{1, 31, "hypervisor"}, {6, 0, "lahf_lm"}, {6, 5, "abm"}, {6, 8, "3dnowprefetch"}, {2, 0, "fsgsbase"},
+	{1, 31, "hypervisor"}, {6, 0, "lahf_lm"}, {6, 2, "svm"}, {6, 5, "abm"}, {6, 8, "3dnowprefetch"}, {2, 0, "fsgsbase"},
 	{2, 3, "bmi1"}, {2, 5, "avx2"}, {2, 7, "smep"}, {2, 8, "bmi2"}, {2, 9, "erms"}, {2, 10, "invpcid"},
 	{2, 16, "avx512f"}, {2, 17, "avx512dq"}, {2, 18, "rdseed"}, {2, 19, "adx"}, {2, 20, "smap"},
 	{2, 21, "avx512ifma"}, {2, 23, "clflushopt"}, {2, 24, "clwb"}, {2, 28, "avx512cd"}, {2, 29, "sha_ni"},
@@ -569,6 +569,14 @@ static i64 cpuinfo_open(i64 flags)
 	DWORD mhz = 0, sz = sizeof mhz;
 	RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz", RRF_RT_REG_DWORD, NULL,
 		     &mhz, &sz);
+	/* /dev/kvm (kvm = true): Windows のハイパーバイザーの上では CPUID に VMX と SVM が出ないが、WSL2 の入れ子の
+	 * 仮想化と同じく出す (libvirt の virt-host-validate などが flags の vmx / svm で KVM を使えるか見る) */
+	if (kvm_on()) {
+		if (!strcmp(vendor, "AuthenticAMD") || !strcmp(vendor, "HygonGenuine"))
+			regs[6] |= 1u << 2;
+		else
+			regs[1] |= 1u << 5;
+	}
 	char fl[2048];
 	size_t fo = 0;
 	for (size_t i = 0; i < sizeof cpuflags / sizeof cpuflags[0]; i++)

@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 15:00:00 +0900
+Subject: [PATCH] lkl: add a KVM device whose ioctls the application emulates
+
+There is no hardware virtualization in LKL, so KVM cannot run. A host
+application that has its own access to a hypervisor (yadokari, through
+the Windows Hypervisor Platform) can still offer /dev/kvm to QEMU and
+libvirt, if the device and the file descriptors look like KVM's.
+
+CONFIG_LKL_KVM_NODE registers the misc device "kvm" (10:232, the minor
+of KVM). KVM_CREATE_VM on it returns a new anonymous file "kvm-vm", and
+KVM_CREATE_VCPU on that file returns a new anonymous file
+"kvm-vcpu:<id>", both close-on-exec like KVM's, so that the descriptors
+have KVM's names in /proc/<pid>/fd and the usual fd semantics (dup,
+fork, close-on-exec). The kernel implements no other ioctl (ENOTTY);
+the application answers them, and maps the vCPU's kvm_run, before they
+reach the kernel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Kconfig           | 11 +++++++
+ arch/lkl/kernel/Makefile   |  1 +
+ arch/lkl/kernel/kvm_node.c | 83 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 95 insertions(+)
+ create mode 100644 arch/lkl/kernel/kvm_node.c
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -186,6 +186,17 @@ config LKL_DRM_NODE
+ 	  no DRM ioctl: the application that runs the host tasks emulates the
+ 	  device (buffers, PRIME), for example on top of the host's GPU API.
+
++config LKL_KVM_NODE
++	bool "KVM device implemented by the application"
++	help
++	  Register the misc device "kvm" (10:232). KVM_CREATE_VM on it
++	  returns an anonymous file "kvm-vm", and KVM_CREATE_VCPU on that
++	  file returns an anonymous file "kvm-vcpu:<id>", so that the file
++	  descriptors look like KVM's. The kernel implements no other ioctl:
++	  the application that runs the host tasks emulates the virtual
++	  machines (memory slots, vCPUs, kvm_run), for example on top of the
++	  host's hypervisor API.
++
+ config STACKTRACE_SUPPORT
+ 	def_bool y
+
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -11,4 +11,5 @@ obj-$(CONFIG_NET) += hostsock.o
+ obj-$(CONFIG_HOSTFS) += hostfs_ops.o
+ obj-$(CONFIG_MODULES) += module.o
+ obj-$(CONFIG_LKL_DRM_NODE) += drm_node.o
++obj-$(CONFIG_LKL_KVM_NODE) += kvm_node.o
+ CFLAGS_hostfs_ops.o += -I$(srctree)/fs/hostfs
+diff --git a/arch/lkl/kernel/kvm_node.c b/arch/lkl/kernel/kvm_node.c
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/kernel/kvm_node.c
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * A KVM device whose ioctls the application emulates (CONFIG_LKL_KVM_NODE).
++ *
++ * The kernel only provides the file descriptors: the misc device "kvm"
++ * (10:232), the VM files that KVM_CREATE_VM returns and the vCPU files that
++ * KVM_CREATE_VCPU returns on a VM file. They are anonymous files with KVM's
++ * names ("kvm-vm", "kvm-vcpu:<id>") and, like KVM's, close-on-exec. Other
++ * ioctls fail with ENOTTY unless the application handles them before they
++ * reach the kernel; the application also maps the vCPU files itself.
++ *
++ * <linux/kvm.h> needs <asm/kvm.h>, which LKL does not have, so the two
++ * ioctl numbers are defined here.
++ */
++#include <linux/anon_inodes.h>
++#include <linux/fcntl.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/ioctl.h>
++#include <linux/kernel.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++
++#define LKL_KVMIO		0xAE
++#define LKL_KVM_CREATE_VM	_IO(LKL_KVMIO, 0x01)
++#define LKL_KVM_CREATE_VCPU	_IO(LKL_KVMIO, 0x41)
++
++static long lkl_kvm_vcpu_ioctl(struct file *file, unsigned int cmd,
++			       unsigned long arg)
++{
++	return -ENOTTY;
++}
++
++static const struct file_operations lkl_kvm_vcpu_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = lkl_kvm_vcpu_ioctl,
++	.llseek = noop_llseek,
++};
++
++static long lkl_kvm_vm_ioctl(struct file *file, unsigned int cmd,
++			     unsigned long arg)
++{
++	char name[24];
++
++	if (cmd != LKL_KVM_CREATE_VCPU)
++		return -ENOTTY;
++	snprintf(name, sizeof(name), "kvm-vcpu:%u", (unsigned int)arg);
++	return anon_inode_getfd(name, &lkl_kvm_vcpu_fops, NULL,
++				O_RDWR | O_CLOEXEC);
++}
++
++static const struct file_operations lkl_kvm_vm_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = lkl_kvm_vm_ioctl,
++	.llseek = noop_llseek,
++};
++
++static long lkl_kvm_dev_ioctl(struct file *file, unsigned int cmd,
++			      unsigned long arg)
++{
++	if (cmd != LKL_KVM_CREATE_VM)
++		return -ENOTTY;
++	return anon_inode_getfd("kvm-vm", &lkl_kvm_vm_fops, NULL,
++				O_RDWR | O_CLOEXEC);
++}
++
++static const struct file_operations lkl_kvm_dev_fops = {
++	.owner = THIS_MODULE,
++	.unlocked_ioctl = lkl_kvm_dev_ioctl,
++	.llseek = noop_llseek,
++};
++
++static struct miscdevice lkl_kvm_dev = {
++	.minor = KVM_MINOR,
++	.name = "kvm",
++	.fops = &lkl_kvm_dev_fops,
++};
++
++static int __init lkl_kvm_node_init(void)
++{
++	return misc_register(&lkl_kvm_dev);
++}
++device_initcall(lkl_kvm_node_init);
+--
+2.53.0
+

@@ -90,7 +90,7 @@ diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/ho
 index 673a05951..da4099aae 100644
 --- a/arch/lkl/include/uapi/asm/host_ops.h
 +++ b/arch/lkl/include/uapi/asm/host_ops.h
-@@ -63,6 +63,70 @@ enum lkl_prot {
+@@ -63,6 +63,74 @@ enum lkl_prot {
  	LKL_PROT_EXEC = 4,
  };
  
@@ -132,6 +132,9 @@ index 673a05951..da4099aae 100644
 + * EPOLLOUT) is ready or an error or hangup occurs; @cookie identifies the
 + * socket in @get_event
 + * @get_event - dequeue a fired notification; returns 0 if there is none
++ * @recv_dst - optional; the destination address of the datagram last returned
++ * by @recv (for the IP_PKTINFO / IPV6_PKTINFO messages), written to @addr
++ * (at most @len bytes); returns its length, or a negative error if unknown
 + * @recv_ttl - optional; the TTL (hop limit) of the datagram last returned by
 + * @recv, or -1 if unknown (for the IP_RECVTTL / IPV6_RECVHOPLIMIT messages)
 + */
@@ -155,13 +158,14 @@ index 673a05951..da4099aae 100644
 +	unsigned int (*poll)(long h);
 +	void (*arm)(long h, unsigned int events, unsigned int cookie);
 +	int (*get_event)(unsigned int *cookie, unsigned int *events);
++	int (*recv_dst)(long h, void *addr, int len);
 +	int (*recv_ttl)(long h);
 +};
 +
  /**
   * lkl_host_operations - host operations used by the Linux kernel
   *
-@@ -141,6 +205,9 @@ enum lkl_prot {
+@@ -141,6 +209,9 @@ enum lkl_prot {
   * @munmap - unmap previously mapped memory
   *
   * @pci_ops - pointer to PCI host operations
@@ -171,7 +175,7 @@ index 673a05951..da4099aae 100644
   */
  struct lkl_host_operations {
  	const char *virtio_devices;
-@@ -201,6 +268,8 @@ struct lkl_host_operations {
+@@ -201,6 +272,8 @@ struct lkl_host_operations {
  				enum lkl_prot prot);
  
  	struct lkl_dev_pci_ops *pci_ops;
@@ -194,7 +198,7 @@ new file mode 100644
 index 000000000..971f9a6ea
 --- /dev/null
 +++ b/arch/lkl/kernel/hostsock.c
-@@ -0,0 +1,1132 @@
+@@ -0,0 +1,1177 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Host sockets: pass AF_INET / AF_INET6 sockets through to the host.
@@ -274,6 +278,7 @@ index 000000000..971f9a6ea
 +	unsigned int id;	/* cookie for the host notifications */
 +	unsigned int seq;	/* incremented by every notification */
 +	bool recvttl;		/* IP_RECVTTL / IPV6_RECVHOPLIMIT */
++	bool recvpktinfo;	/* IP_PKTINFO / IPV6_RECVPKTINFO */
 +	/*
 +	 * the host socket has been bound, connected, listened on or sent
 +	 * from: it is no longer replaced by a socket of the kernel's TCP/IP
@@ -1039,6 +1044,10 @@ index 000000000..971f9a6ea
 +	     (level == SOL_IPV6 && optname == IPV6_RECVHOPLIMIT)) &&
 +	    optlen >= sizeof(int))
 +		hs_sk(sock->sk)->recvttl = *(int *)buf != 0;
++	if (((level == SOL_IP && optname == IP_PKTINFO) ||
++	     (level == SOL_IPV6 && optname == IPV6_RECVPKTINFO)) &&
++	    optlen >= sizeof(int))
++		hs_sk(sock->sk)->recvpktinfo = *(int *)buf != 0;
 +	err = hops->setsockopt(hs_sk(sock->sk)->h, level, optname, buf, optlen);
 +	if (level == SOL_SOCKET)
 +		return 0;
@@ -1155,6 +1164,39 @@ index 000000000..971f9a6ea
 +	return err;
 +}
 +
++/*
++ * IP_PKTINFO / IPV6_PKTINFO of the datagram just received: its destination
++ * address, from the host. The interface it came in on is one of the host's,
++ * which the kernel does not know: the index is 0.
++ */
++static void hs_put_pktinfo(struct msghdr *m, struct sock *sk,
++			   struct hostsock *hs)
++{
++	struct sockaddr_storage a = {};
++
++	if (hops->recv_dst(hs->h, &a, sizeof(a)) <= 0)
++		return;
++	if (sk->sk_family == PF_INET && a.ss_family == AF_INET) {
++		struct in_pktinfo pi = {
++			.ipi_spec_dst = ((struct sockaddr_in *)&a)->sin_addr,
++			.ipi_addr = ((struct sockaddr_in *)&a)->sin_addr,
++		};
++
++		put_cmsg(m, SOL_IP, IP_PKTINFO, sizeof(pi), &pi);
++	} else if (sk->sk_family == PF_INET6 &&
++		   (a.ss_family == AF_INET6 || a.ss_family == AF_INET)) {
++		struct in6_pktinfo pi6 = {};
++
++		if (a.ss_family == AF_INET6)
++			pi6.ipi6_addr = ((struct sockaddr_in6 *)&a)->sin6_addr;
++		else
++			ipv6_addr_set_v4mapped(
++				((struct sockaddr_in *)&a)->sin_addr.s_addr,
++				&pi6.ipi6_addr);
++		put_cmsg(m, SOL_IPV6, IPV6_PKTINFO, sizeof(pi6), &pi6);
++	}
++}
++
 +static int hs_recvmsg(struct socket *sock, struct msghdr *m, size_t len,
 +		      int flags)
 +{
@@ -1172,9 +1214,14 @@ index 000000000..971f9a6ea
 +	 */
 +	if (flags & MSG_ERRQUEUE)
 +		return -EAGAIN;
-+	if (!len)
++	/*
++	 * No room: a stream returns nothing, but a datagram still gives its
++	 * address and control messages and, without MSG_PEEK, is consumed
++	 * (pasta peeks at them with no buffer)
++	 */
++	if (!len && stream)
 +		return 0;
-+	ubuf = hs_ubuf(&m->msg_iter, len);
++	ubuf = len ? hs_ubuf(&m->msg_iter, len) : NULL;
 +	if (IS_ERR(ubuf))
 +		return PTR_ERR(ubuf);
 +	bsz = min_t(size_t, len, stream ? HS_STREAM_CHUNK : HS_CHUNK);
@@ -1185,7 +1232,7 @@ index 000000000..971f9a6ea
 +	}
 +	do {
 +		size_t n = ubuf ? len - done : min(len - done, bsz);
-+		char *p = ubuf ? ubuf + done : buf;
++		char *p = ubuf ? ubuf + done : n ? buf : NULL;
 +		int hflags, alen;
 +
 +		for (;;) {
@@ -1243,13 +1290,15 @@ index 000000000..971f9a6ea
 +						 sizeof(ttl), &ttl);
 +			}
 +		}
++		if (!stream && hs->recvpktinfo && hops->recv_dst)
++			hs_put_pktinfo(m, sk, hs);
 +		done += err;
 +		if (!err)
 +			break;
 +	} while (stream && (flags & MSG_WAITALL) && !(flags & MSG_PEEK) &&
 +		 done < len);
 +	kvfree(buf);
-+	if (done)
++	if (done || (!stream && !err))
 +		hs_rearm(hs, EPOLLIN);
 +	/* MSG_WAITALL interrupted by a signal, a timeout or an error: what we have */
 +	if (done || !err)

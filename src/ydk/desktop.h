@@ -3,6 +3,8 @@
 #define YDK_DESKTOP_H
 
 /* xfce、weston、apps、rail、win32-rail、win32-gpu-rail */
+/* main.c: ydk --no-upper (desktop.c が起動する ydk.exe にも付ける。重ねずに動く ydkd は付けないセッションを断る) */
+extern int ydk_no_upper;
 int desktop_mode_ok(const char *mode);
 /* win32-rail か win32-gpu-rail (どちらも ydkd が Weston を起動する) */
 int desktop_is_win32rail(const char *mode);

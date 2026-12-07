@@ -43,7 +43,8 @@
 | 0035 | LKL のホスト側のライブラリ（`tools/lkl/lib`）: virtio-blk の要求を、ディスクごとのホストのスレッドで処理する。これまではキューを鳴らした所でその場で処理していたので、ホストがイメージを読み書きし、FlushFileBuffers で HDD に書き出すまで、カーネルが CPU を持ったまま待ち、どのタスクも止まった（HDD のイメージで、Firefox の起動で最大 0.5 秒、fsync で 0.8 秒）。鳴らすと任意の `virtio_dev_ops` の `notify()` がスレッドを起こすだけにし、スレッドがキューを処理して割り込みで終わりを知らせる。スレッドは 1 つなので、要求の順（FLUSH の前の書き込み）は前と同じ。環境変数 `LKL_VIRTIO_BLK_SYNC=1` で前の形に戻る。リングを 2 つのスレッドで触るので、`arch/lkl` の `__smp_mb()` を本物のフェンスにし（SMP でないと `mb()` はコンパイラの壁だけで、`virt_mb()` が avail->idx の書き込みと avail_event の読み込みを並べないと、両方が相手を見落として通知が失われ、そのディスクが止まったままになる）、`virtio_process_queue()` も avail_event を書いた後にフェンスを置く。割り込みの状態の立てと ACK は不可分にし、ACK は知らせたビットだけを消す |
 | 0036 | `CONFIG_LKL_DRM_NODE`: ioctl をアプリケーションが答える DRM の render node。MMU も GPU も無いので DRM の本体は動かせないが、自分で GPU を使えるホストのアプリケーション（yadokari は D3D12）は、libdrm から DRM のデバイスに見えれば Mesa の GBM と EGL に render node を出せる。char device 226:128 と、platform device「vgem」の下のクラス drm の renderD128 を作る（libdrm が読む `/sys/dev/char/226:128/device/{drm,subsystem,uevent}` と、uevent の `DEVNAME=dri/renderD128`）。開くことはでき、ioctl はカーネルでは ENOTTY（アプリケーションが手前で答える。yadokari は `src/runtime/drm.c`） |
 | 0037 | binder を MMU なしで使えるようにする（`ANDROID_BINDER_IPC` を `MMU \|\| LKL` に）。MMU が無いと binder のアロケーターはページをプロセスに差し込めず（`vm_insert_page()` が失敗する）、LKL のホストタスクには mm も無い。プロセスのメモリを持つアプリケーションが写像を受け持つ: mmap の代わりに `BINDER_HOST_MAP` で写した場所を知らせ（`BINDER_HOST_UNMAP` が munmap）、受け取ったバッファ（BR_TRANSACTION、BR_TRANSACTION_SEC_CTX、BR_REPLY の data.ptr.buffer）を、プロセスが読む前に `BINDER_HOST_READ_BUFFER` で写像に写す。使えるのは mmap と同じくデバイスを開いたプロセスだけ（fork の子は親のバッファを読めない）。ページはカーネルの中だけにあり、差し込みは確保だけ、shrinker は外さずに返し、`binder_alloc_init()` は mm を取らない。fd を手放すときに写像を閉じる（vma がファイルを持たないので）。MMU があるときは何も変わらない。yadokari の側は `src/runtime/binder.c` と `src/ydkproc/marshal.c` |
-| 0038 | 空いたページの物理メモリをホストに返す（`CONFIG_PAGE_REPORTING` の free page reporting。`arch/lkl/mm/bootmem.c`）。ページキャッシュはコミットしたメモリをすぐ埋め、後で空いた分（捨てたキャッシュ、消したか切り詰めたファイル）も、ホストのプロセスが終わるまで LKL が持ったままだった。LKL の上で多くのプログラムを動かすホスト（Android のシステム）では、ほとんどが空きかきれいなキャッシュでも、ほぼ全部が常駐したままになる。任意のホスト操作 `mem_discard(addr, size)` があれば free page reporting に登録し、空いたままの塊をホストに知らせる。ホストはその物理メモリを自分のシステムに返す（ゲストが知らせたページをハイパーバイザーが返すのと同じ）。範囲はコミットしたまま使え、カーネルがまた使うときの中身は決まらない。呼ぶのはカーネルのワーカーで、ホストは LKL を待たない。知らせる塊の既定の大きさ（`pageblock_order`。huge page が無ければ `MAX_PAGE_ORDER`）は、コンパクションの無い所ではほとんど空かず、ゾーンに low watermark を超えてその塊が 32 個空くまで知らせ始めないので、64KB（Windows の割り当ての単位）の塊で知らせる。`mem_discard` が無いか MMU があれば今まで通り。yadokari の側は `src/boot/boot.c` の `mem_discard`（.ydk.conf の `memory-return = true` のときだけ渡す）と、`tools/build/lkl.config` の `CONFIG_PAGE_REPORTING=y`。まだビルドも試しもしていない |
+| 0038 | 空いたページの物理メモリをホストに返す（`CONFIG_PAGE_REPORTING` の free page reporting。`arch/lkl/mm/bootmem.c`）。ページキャッシュはコミットしたメモリをすぐ埋め、後で空いた分（捨てたキャッシュ、消したか切り詰めたファイル）も、ホストのプロセスが終わるまで LKL が持ったままだった。LKL の上で多くのプログラムを動かすホスト（Android のシステム）では、ほとんどが空きかきれいなキャッシュでも、ほぼ全部が常駐したままになる。任意のホスト操作 `mem_discard(addr, size)` があれば free page reporting に登録し、空いたままの塊をホストに知らせる。ホストはその物理メモリを自分のシステムに返す（ゲストが知らせたページをハイパーバイザーが返すのと同じ）。範囲はコミットしたまま使え、カーネルがまた使うときの中身は決まらない。呼ぶのはカーネルのワーカーで、ホストは LKL を待たない。知らせる塊の既定の大きさ（`pageblock_order`。huge page が無ければ `MAX_PAGE_ORDER`）は、コンパクションの無い所ではほとんど空かず、ゾーンに low watermark を超えてその塊が 32 個空くまで知らせ始めないので、64KB（Windows の割り当ての単位）の塊で知らせる。`mem_discard` が無いか MMU があれば今まで通り。yadokari の側は `src/boot/boot.c` の `mem_discard`（.ydk.conf の `memory-return = true` のときだけ渡す）と、`tools/build/lkl.config` の `CONFIG_PAGE_REPORTING=y`。まだ試していない |
+| 0039 | `CONFIG_LKL_KVM_NODE`: ioctl をアプリケーションが答える KVM のデバイス。LKL にハードウェアの仮想化は無いので KVM は動かせないが、自分でハイパーバイザーを使えるホストのアプリケーション（yadokari は Windows ハイパーバイザー プラットフォーム）は、デバイスと fd が KVM のものに見えれば QEMU と libvirt に `/dev/kvm` を出せる。misc デバイス「kvm」（10:232、KVM の minor）を登録し、`KVM_CREATE_VM` で無名のファイル「kvm-vm」を、その上の `KVM_CREATE_VCPU` で「kvm-vcpu:<id>」を返す（KVM と同じく close-on-exec）。/proc/<pid>/fd の名前と、dup、fork、close-on-exec の扱いが KVM と同じになる。ほかの ioctl はカーネルでは ENOTTY（アプリケーションが手前で答え、vCPU の kvm_run も自分で写す。yadokari は `src/runtime/kvm.c`）。`/dev/kvm` のノードを作るかはアプリケーションが決める（LKL には devtmpfs が無い） |
 
 ### 0006 の中身
 
@@ -86,6 +87,11 @@
   EAGAIN。自分の shutdown をホストは準備のできた知らせにしないので、`sk_shutdown` に覚え、`tcp_poll()` /
   `datagram_poll()` と同じく RCV_SHUTDOWN なら EPOLLIN・EPOLLRDNORM・EPOLLRDHUP、両方なら EPOLLHUP を返し、待っている
   タスクを起こす。読む側を閉じたストリームの受け取りはファイルの終わり（0）
+- 長さ 0 の受け取り: ストリームはすぐ 0 を返す（Linux の TCP は、受け取ったデータが無ければ来るまで待つか EAGAIN。違う所）。データグラムはバッファ無しでホストに渡し、送り元の番地と制御データだけを
+  返す（pasta は iovec 無しの `MSG_PEEK` で、次のデータグラムの送り元と IP_PKTINFO を見る）
+- IP_PKTINFO / IPV6_RECVPKTINFO: setsockopt を覚え、受け取ったデータグラムの宛先の番地をホストの操作 `recv_dst` で聞いて、
+  `in_pktinfo`（ipi_ifindex は 0）か `in6_pktinfo`（IPv4 の番地は v4-mapped）の制御データにする。`recv_dst` は
+  `recv_ttl` の前に置く（0007 の文脈を変えない）
 
 ### 0026 の中身
 
@@ -112,8 +118,11 @@
   メモリの上限がページキャッシュも数える（Linux と同じ）。OOM killer は、相手と mm を共有するプロセスだけを殺す。
   `host_task_exec_creds()` は `begin_new_exec()` と `would_dump()` と同じく、新しい資格情報を確定する前の資格情報で
   dumpable を決め、読めないプログラムかインタプリタなら dumpable にしない。`LKL_EXEC_CREDS_REVERT` で前の値に戻す。
-  `mm->user_ns` は execve で変えないので、始まったのと違うユーザー名前空間にいる dumpable でないプロセスの /proc は、
-  mm の名前空間の root の持ち物に見える
+  `LKL_EXEC_CREDS_DONE` で `mm->user_ns` を呼んだ側のユーザー名前空間にする（`begin_new_exec()` が新しい mm に付けるのと
+  同じ）。ptrace と、dumpable でないプロセスの /proc の持ち主は、この名前空間の権限で決まる。前は execve で変えず、rootless の
+  コンテナの runc が、dumpable でない子の `/proc/<pid>/ns/mnt` を開けなかった（Podman の pasta / slirp4netns の形）。
+  読めないプログラムかインタプリタなら、`would_dump()` と同じく、ファイルの持ち主と組を写している親の名前空間まで上る
+  （creds の段で thread_info の `exec_user_ns` に覚え、DONE で付ける）
 - `host_task_exec_file(op, …)`: execve の実行ファイルをカーネルが持つ。`LKL_EXEC_FILE_OPEN` は execveat と同じく
   `do_open_execat()` で開き（そのため `fs/exec.c` の `do_open_execat()` を static でなくする）、execve の残りの間、
   呼んだタスクの thread_info に持つ（スクリプトとそのインタプリタは置き換わる）。`LKL_EXEC_FILE_INTERP` は ELF の

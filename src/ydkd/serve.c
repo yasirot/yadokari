@@ -7,11 +7,13 @@
  *     --no-gpu は Windows の GPU の部品を /usr/lib/wsl に見せない (boot.c の boot_gpu)。
  *     --native-gpu (ydk.conf の native_gpu = true) は、Linux のプログラムに Windows の d3d12.dll を直接呼ばせる
  *     (/dev/dxg の ioctl で関数を渡す。閉じ込めのトークンは UWP のアプリと同じ形にする。internal/android.md)。
+ *     --kvm (ydk.conf の kvm = true) は /dev/kvm を作り、KVM の ioctl に ydkproc が WHP で答える (runtime/kvm.c)。
  *     --boot は起動時に /bin/sh -c で動かすコマンド (サーバーの起動など)。Ctrl-C か
  *     `ydk --shutdown` で、すべてのプロセスに SIGTERM (5秒後に SIGKILL) を送って止める。
  *     --disk はもう1つの ext4 のイメージ (boot.c)、--pipe は Windows の名前付きパイプと LKL の中の
  *     unix ソケットの中継 (relay.c。例: docker_engine=/var/run/docker.sock)、--net は eth0 を libslirp につなぐ
- *     (netslirp.c。Docker の bridge ネットワーク)
+ *     (netslirp.c。Docker の bridge ネットワーク)、--upper は / に OverlayFS で重ねる上の層 (ext4 のディスク。
+ *     元の root は読むだけの下の層になる。boot.c の boot_set_upper)、--no-upper は ydk.conf の upper を使わない
  *   ydkd service uninstall [--name 名前]
  *     前の版の `ydkd service install` で登録したサービス ydkd-<名前> を消す。
  *   ydkd service-run ...: サービスとして起動されたときの入口 (引数は serve と同じ)
@@ -45,6 +47,10 @@ struct opts {
 	int noaudio; /* --no-audio か ydk.conf の audio = false */
 	int nosandbox; /* --no-sandbox か ydk.conf の sandbox = false (既定は閉じ込める。sandbox.c) */
 	int native_gpu; /* --native-gpu か ydk.conf の native_gpu = true (Windows の d3d12.dll を直接。sandbox.c、dxg.c) */
+	/* --kvm か ydk.conf の kvm = true: /dev/kvm を作り、ydkproc に Windows ハイパーバイザー プラットフォーム (WHP) を
+	 * 使わせる (トークンを native_gpu の形にして能力 hypervisorPlatform を足す。sandbox.c、runtime/kvm.c)。WHP が使えな
+	 * ければ apply が使わない (kvm_ok) */
+	int kvm;
 	const char *system; /* --system / ydk.conf の system。"" なら使わない (--no-system、system = false) */
 	const char *envs[MAX_LIST]; /* ydk.conf の env、env2… */
 	int nenvs;
@@ -62,7 +68,18 @@ struct opts {
 	int nosplit;        /* --no-split: ydk.conf に split = true があっても分けない */
 	const char *kernel; /* --kernel <broker のハンドル>: 分けたときのカーネル側 (broker が付ける) */
 	const char *owner;  /* --owner uid,gid,umask: 分けたときのカーネル側に broker が渡す、ydk.conf の automount */
+	/* --upper か ydk.conf の upper: / に OverlayFS で重ねる上の層 (ext4 のディスク。boot.c の boot_set_upper)。
+	 * --no-upper は重ねずに元の root だけで起動する (元の root の初期設定をするとき。upper_skipped が付く) */
+	const char *upper;
+	int noupper, upper_skipped;
+	const char *upper_direct; /* --upper-direct か ydk.conf の upper-direct: 重ねを通さないパス (boot_set_upper_direct) */
 };
+
+/* 上の層の値がメモリ (tmpfs)。まだ使えない (boot.c の upper_path の説明) */
+static int upper_is_mem(const char *v)
+{
+	return !_stricmp(v, "tmpfs") || !_stricmp(v, "memory");
+}
 
 /* "1G"、"512M"、"512" (MB) を MB にする。128MB〜64GB の外か、形が違えば 0 */
 static unsigned memory_mb(const char *v)
@@ -122,6 +139,8 @@ static int parse(int argc, char **argv, int ai, struct opts *o)
 			o->nosandbox = 1;
 		else if (!strcmp(argv[ai], "--native-gpu"))
 			o->native_gpu = 1;
+		else if (!strcmp(argv[ai], "--kvm"))
+			o->kvm = 1;
 		else if (!strcmp(argv[ai], "--sandbox"))
 			; /* 既定 (前の版の書き方) */
 		else if (!strcmp(argv[ai], "--split"))
@@ -136,6 +155,14 @@ static int parse(int argc, char **argv, int ai, struct opts *o)
 			o->envs[o->nenvs++] = argv[++ai];
 		else if (!strcmp(argv[ai], "--disk") && ai + 1 < argc && o->ndisks < MAX_LIST)
 			o->disks[o->ndisks++] = argv[++ai];
+		else if (!strcmp(argv[ai], "--upper") && ai + 1 < argc)
+			o->upper = argv[++ai];
+		else if (!strcmp(argv[ai], "--upper-direct") && ai + 1 < argc)
+			o->upper_direct = argv[++ai];
+		else if (!strcmp(argv[ai], "--no-upper"))
+			o->noupper = 1;
+		else if (!strcmp(argv[ai], "--upper-skipped"))
+			o->upper_skipped = 1; /* 分けたときのカーネル側: broker が --no-upper で上の層を外した */
 		else if (!strcmp(argv[ai], "--pipe") && ai + 1 < argc && o->npipes < MAX_LIST)
 			o->pipes[o->npipes++] = argv[++ai]; /* 名前付きパイプ=unix ソケット (relay.c) */
 		else if (argv[ai][0] == '-')
@@ -153,7 +180,7 @@ static int parse(int argc, char **argv, int ai, struct opts *o)
 static void merge_conf(struct opts *o)
 {
 	static char img[MAX_PATH], log[MAX_PATH], boot[4096], disks[MAX_LIST][MAX_PATH + 256], pipes[MAX_LIST][512];
-	static char sys[MAX_PATH], envs[MAX_LIST][1024], memmin[64], memmax[64], mem[64], fcache[MAX_PATH];
+	static char sys[MAX_PATH], envs[MAX_LIST][1024], memmin[64], memmax[64], mem[64], fcache[MAX_PATH], upper[MAX_PATH];
 	const char *s = o->name;
 	if (!o->memory_return)
 		o->memory_return = ydkconf_bool(s, "memory-return", 0);
@@ -198,8 +225,29 @@ static void merge_conf(struct opts *o)
 		o->nosandbox = !ydkconf_bool(s, "sandbox", 1);
 	if (!o->native_gpu)
 		o->native_gpu = ydkconf_bool(s, "native_gpu", 0);
+	if (!o->kvm)
+		o->kvm = ydkconf_bool(s, "kvm", 0);
 	if (!o->split && !o->nosplit)
 		o->split = ydkconf_bool(s, "split", 0);
+	/* upper: ディスクのパス。--no-upper なら重ねない (書いてあったことは覚えておき、重ねていると思っている
+	 * ydk.exe のセッションを断る。session.c) */
+	if (!o->upper && ydkconf_get(s, "upper", upper, sizeof upper) && upper[0]) {
+		/* パスを扱えなければ ("" にして) 起動しない。黙って重ねずに起動すると、元の root に書いてしまう */
+		if (!upper_is_mem(upper) && !ydkconf_path(s, "upper", upper, sizeof upper, 0))
+			upper[0] = 0;
+		o->upper = upper;
+	}
+	static char udirect[8 * 256 + 64];
+	if (!o->upper_direct && ydkconf_get(s, "upper-direct", udirect, sizeof udirect) && udirect[0])
+		o->upper_direct = udirect;
+	if (o->noupper && o->upper) {
+		o->upper = NULL;
+		o->upper_skipped = 1;
+		/* 元の root を直すための起動なので、ydk.conf の boot は動かさない (イメージの /etc/ydk.conf の [boot] は動く。
+		 * コマンドラインの --boot も動く) */
+		if (o->boot == boot)
+			o->boot = NULL;
+	}
 	char key[16];
 	if (!o->ndisks)
 		for (int i = 1; i <= MAX_LIST; i++) {
@@ -309,6 +357,10 @@ static int hostfs_policy(const struct opts *o)
 		if (deny_conf_path(sec, "image", 0) < 0 || deny_conf_path(sec, "log", 0) < 0 ||
 		    deny_conf_path(sec, "file-cache", 0) < 0)
 			return -1;
+		/* upper (上の層のディスク。生の ext4)。tmpfs はパスではない */
+		char uv[16];
+		if (!(ydkconf_get(sec, "upper", uv, sizeof uv) && upper_is_mem(uv)) && deny_conf_path(sec, "upper", 0) < 0)
+			return -1;
 		for (int i = 1; i <= MAX_LIST; i++) {
 			snprintf(key, sizeof key, i == 1 ? "disk" : "disk%d", i);
 			if (deny_conf_path(sec, key, 1) < 0)
@@ -332,6 +384,9 @@ static int hostfs_policy(const struct opts *o)
 }
 
 /* 値を確かめて、カーネルの起動の前に要るもの (--net、--disk) を boot に渡す */
+/* apply で決めた kvm (--kvm か kvm = true で、WHP を使えるとき) */
+static int kvm_ok;
+
 static int apply(const struct opts *o)
 {
 	if (hostfs_policy(o) < 0)
@@ -392,6 +447,16 @@ static int apply(const struct opts *o)
 	boot_set_gpu(!o->nogpu);
 	sandbox_set(!o->nosandbox, !o->nogpu);
 	sandbox_set_native_gpu(o->native_gpu);
+	/* WHP を確かめるのは ydkd (分けたときは broker。カーネル側は閉じ込めてあり、能力が無いので確かめられない。broker は
+	 * 使えたときだけ --kvm を渡す) */
+	kvm_ok = o->kvm;
+	if (kvm_ok && !o->kernel && !sandbox_whp_present()) {
+		lkr_log("kvm = true ですが、Windows ハイパーバイザー プラットフォームを使えません (Windows の機能「Windows ハイパー"
+			"バイザー プラットフォーム」を有効にして再起動してください)。/dev/kvm は作りません");
+		kvm_ok = 0;
+	}
+	boot_set_kvm(kvm_ok);
+	sandbox_set_kvm(kvm_ok);
 	boot_set_system(o->system && *o->system ? o->system : NULL);
 	for (int i = 0; i < o->nenvs; i++)
 		if (session_add_env(o->envs[i]) < 0) {
@@ -405,6 +470,23 @@ static int apply(const struct opts *o)
 				o->disks[i]);
 			return -1;
 		}
+	if (o->upper && upper_is_mem(o->upper)) {
+		lkr_log("upper = %s はまだ使えません (LKL の tmpfs は拡張属性の無い ramfs で、OverlayFS の上の層にすると下の層の"
+			"ディレクトリを消せません)。ydk --new-disk で作ったディスクを書き、捨てるときは ydk --reset-upper を使ってください",
+			o->upper);
+		return -1;
+	}
+	if (o->upper && (!*o->upper || boot_set_upper(o->upper) < 0)) {
+		lkr_log("%s の [%s] upper のパスを扱えません (ANSI のコードページに無い文字があるか、長すぎます)", ydkconf_file(),
+			o->name);
+		return -1;
+	}
+	if (o->upper && boot_set_upper_direct(o->upper_direct) < 0) {
+		lkr_log("upper-direct は / で始まるパスを空白で区切って書いてください (8 個まで。. と .. は使えません): %s",
+			o->upper_direct);
+		return -1;
+	}
+	session_set_upper_skipped(o->upper_skipped);
 	return 0;
 }
 
@@ -429,6 +511,10 @@ static BOOL WINAPI on_ctrl(DWORD type)
 
 static void open_log(const char *path)
 {
+	static int opened; /* serve_command が設定を確かめる前にも開く (ydk.exe が起動に失敗したときにログの最後を見せる) */
+	if (opened)
+		return;
+	opened = 1;
 	HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
 			       FILE_ATTRIBUTE_NORMAL, NULL);
 	if (h == INVALID_HANDLE_VALUE)
@@ -469,8 +555,8 @@ static int split_serve(struct opts *o)
 			lkr_log("中継を始められません: %s", o->pipes[i]);
 	}
 	static const char *args[64 + 4 * MAX_LIST];
-	static char bufs[2 + 2 * MAX_LIST][MAX_PATH + 300];
-	HANDLE inh[2 + MAX_LIST];
+	static char bufs[3 + 2 * MAX_LIST][MAX_PATH + 300];
+	HANDLE inh[3 + MAX_LIST]; /* system、disk、upper、rootfs (split.c は 16 個まで) */
 	int na = 0, nb = 0, nin = 0;
 #define ARG(s) (args[na++] = (s))
 	ARG("serve");
@@ -490,6 +576,8 @@ static int split_serve(struct opts *o)
 		ARG("--no-sandbox");
 	if (o->native_gpu)
 		ARG("--native-gpu");
+	if (kvm_ok)
+		ARG("--kvm"); /* apply が WHP を確かめた後 (使えなければ渡さない) */
 	if (o->memory_min)
 		ARG("--memory-min"), ARG(o->memory_min);
 	if (o->memory_max)
@@ -531,6 +619,14 @@ static int split_serve(struct opts *o)
 		OPEN_IMG(path, ro, "@%llx%s", tail);
 		ARG("--disk"), ARG(bufs[nb++]);
 	}
+	if (o->upper) {
+		OPEN_IMG(o->upper, 0, "@%llx%s", "");
+		ARG("--upper"), ARG(bufs[nb++]);
+	}
+	if (o->upper && o->upper_direct)
+		ARG("--upper-direct"), ARG(o->upper_direct);
+	if (o->upper_skipped)
+		ARG("--upper-skipped");
 	/* rootfs: ディレクトリなら絶対パスのまま (hostfs を / にする。守りは broker の規則) */
 	DWORD at = GetFileAttributesA(o->img);
 	if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -713,10 +809,10 @@ int serve_command(int argc, char **argv)
 	struct opts o = {0};
 	if (!strcmp(argv[1], "serve")) {
 		if (parse(argc, argv, 2, &o) < 0) {
-			fprintf(stderr, "使い方: ydkd serve [-v|-vv] [--name 名前] [--boot コマンド] [--log ファイル] [--net] [--no-gpu] [--native-gpu] "
+			fprintf(stderr, "使い方: ydkd serve [-v|-vv] [--name 名前] [--boot コマンド] [--log ファイル] [--net] [--no-gpu] [--native-gpu] [--kvm] "
 					"[--no-sandbox] [--split | --no-split] [--system system.img | --no-system] [--no-audio] [--env 名前=値]... "
 					"[--disk イメージ:マウント先[:ro]]... [--pipe 名前=unixソケット]... [--memory-min 大きさ] [--memory-max 大きさ] "
-					"[--memory-return] [--file-cache ディレクトリ] [rootfs.img]\n"
+					"[--memory-return] [--file-cache ディレクトリ] [--upper ディスク [--upper-direct パス...] | --no-upper] [rootfs.img]\n"
 					"  (指定しなかったものは %s の [名前] から)\n", ydkconf_file());
 			return 2;
 		}
@@ -731,6 +827,9 @@ int serve_command(int argc, char **argv)
 		}
 		if (o.kernel && split_kernel_start(o.kernel) < 0)
 			return 1;
+		/* 設定の誤りをログに残す (ydk.exe が起動した ydkd にはコンソールが無い) */
+		if (o.log)
+			open_log(o.log);
 		if (apply(&o) < 0)
 			return 2;
 		/* 閉じ込められたカーネル側: 要る DLL を読み込んでから起動の間のトークンを捨てる */

@@ -127,7 +127,10 @@ int main(int argc, char **argv)
 	/* 常駐 (ydkd serve) と Windows のサービス (serve.c) */
 	if (argc > 1 && (!strcmp(argv[1], "serve") || !strncmp(argv[1], "service", 7)))
 		return serve_command(argc, argv);
-	int ai = 1, nofast = 0, notty = 0, ramroot = 0, gpu = 1, sandbox = 1;
+	/* 上の層の片付け (ydk --reset-upper、--commit-upper。upper.c) */
+	if (argc > 1 && !strcmp(argv[1], "upper"))
+		return upper_command(argc, argv);
+	int ai = 1, nofast = 0, notty = 0, ramroot = 0, gpu = 1, sandbox = 1, kvm = 0;
 	if (ai < argc && !strcmp(argv[ai], "-v")) {
 		lkr_verbose = 1;
 		ai++;
@@ -148,6 +151,8 @@ int main(int argc, char **argv)
 			sandbox = 1; /* ydkproc を閉じ込める (sandbox.c。既定) */
 		else if (!strcmp(argv[ai], "--no-sandbox"))
 			sandbox = 0;
+		else if (!strcmp(argv[ai], "--kvm"))
+			kvm = 1; /* /dev/kvm を作り、ydkproc に WHP を使わせる (serve の --kvm と同じ) */
 		else if (!strcmp(argv[ai], "--ro-root"))
 			boot_set_root_ro(1); /* rootfs.img を読み取り専用で使う (ydk --import が system.img で) */
 		else if (!strcmp(argv[ai], "--ram-root"))
@@ -164,7 +169,7 @@ int main(int argc, char **argv)
 			break;
 	}
 	if (argc - ai < (ramroot ? 1 : 2)) {
-		fprintf(stderr, "使い方: ydkd [-v|-vv] [--no-fast] [--no-tty] [--net] [--no-gpu] [--no-sandbox] [--ro-root] [--disk イメージ[:マウント先][:ro]]... rootfs.img "
+		fprintf(stderr, "使い方: ydkd [-v|-vv] [--no-fast] [--no-tty] [--net] [--no-gpu] [--no-sandbox] [--kvm] [--ro-root] [--disk イメージ[:マウント先][:ro]]... rootfs.img "
 				"/bin/プログラム [引数...]\n"
 				"        ydkd [オプション]... --ram-root /mnt/c/.../プログラム [引数...]\n"
 				"        ydkd serve [オプション]... [rootfs.img]   (オプションは ydkd serve --help)\n"
@@ -178,13 +183,19 @@ int main(int argc, char **argv)
 		    !strcmp(argv[ai + 1], "--no-fast") || !strcmp(argv[ai + 1], "--ram-root") ||
 			    !strcmp(argv[ai + 1], "--net") || !strcmp(argv[ai + 1], "--no-gpu") ||
 			    !strcmp(argv[ai + 1], "--ro-root") || !strcmp(argv[ai + 1], "--sandbox") ||
-			    !strcmp(argv[ai + 1], "--no-sandbox")) {
+			    !strcmp(argv[ai + 1], "--no-sandbox") || !strcmp(argv[ai + 1], "--kvm")) {
 			fprintf(stderr, "ydkd: %s などのオプションは rootfs.img より前に置いてください (後ろは Linux で動かすコマンドです)\n",
 				argv[ai + 1]);
 			return 2;
 		}
 		img = argv[ai++];
 	}
+	if (kvm && !sandbox_whp_present()) {
+		lkr_log("--kvm ですが、Windows ハイパーバイザー プラットフォームを使えません。/dev/kvm は作りません");
+		kvm = 0;
+	}
+	boot_set_kvm(kvm);
+	sandbox_set_kvm(kvm);
 	if (boot_kernel(img, lkr_verbose) < 0)
 		return 1;
 

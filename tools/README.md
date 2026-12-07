@@ -59,5 +59,6 @@ wsl -d <ディストリ> -- bash -c 'export YDK_REPO=/mnt/c/path/to/yadokari; tr
 | `tests/win32rail-check.ps1` | gui = win32-rail と win32-gpu-rail。`win32rail-monitors.ps1` はモニターごとの倍率を仮のモニターで、`win32rail-token.ps1` は Weston のトークンで何に届くか（`tests/probe/w32railtoken.c`）を確かめる |
 | `tests/security-check.ps1`、`sandbox-check.ps1`、`hostfs-check.ps1`、`share-check.ps1` | 守りの回帰の試験（[docs/security.md](../docs/security.md)）。パイプの DACL など、ydkproc の閉じ込め、hostfs の守り、.ydk.conf の `share` |
 | `tests/gpu/` | GPU の試験。`d3d12native.c`（native_gpu）、`android-run.sh`（build\android-mesa を Waydroid の中で試す）、`psoreplay/`（Waydroid で失敗した D3D12 のパイプラインを Windows で作り直す） |
+| `tests/kvm/` | /dev/kvm の下調べ。WHP を閉じ込めの形ごとに試す `whpprobe.c` と `whplaunch.c`（Windows の clang でビルドする。使い方は各ファイルの先頭）。/dev/kvm そのものの試験は `tests/linux/kvmtest.c`（WSL2 の KVM と出力を突き合わせる） |
 | `tests/kmod/` | カーネルモジュール。外部モジュールの `hello` をビルドする `build.sh`（WSL2）、ydkd の中で insmod などを確かめる `check.sh`、linux-headers の .deb と DKMS を確かめる `deb-check.sh` |
 | `tests/probe/` | 調べるための小さなプログラム（閉じ込めで Windows のものに届くか、win32-rail の Weston を読み書きできるか、SysV の共有メモリの権限など） |

@@ -1465,6 +1465,20 @@ static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 	u64 fsize = 0;
 	int regular = 0, nowrite = 0;
 	if (!(flags & MAP_ANONYMOUS)) {
+		/* KVM の vCPU の fd (kvm.c): kvm_run を匿名の私有の写像にして、kvm.c が書く (ほかのプロセスとは分けない) */
+		int k = kvm_mmap_check(fd, off, len);
+		if (k < 0)
+			return k;
+		if (k) {
+			i64 r = do_mmap_(addr, len, prot, (flags & ~(i64)(3 | MAP_POPULATE)) | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (r >= 0) {
+				kvm_mmap_done(fd, (u64)r);
+				maps_note_fd((u64)r, len, (int)fd, 0); /* /proc/self/maps に載せる */
+			}
+			return r;
+		}
+	}
+	if (!(flags & MAP_ANONYMOUS)) {
 		/* virtio-gpu の資源 (virtgpu.c): DRM の fd の MAP の位置を、受け側と共有する写しの memfd に替える */
 		i64 vfd;
 		int v = vgpu_mmap_fd(fd, off, &vfd);
@@ -1988,6 +2002,307 @@ static i64 do_msync(u64 addr, u64 len, i64 flags)
 	return shm_msync(addr, len);
 }
 
+/* [lo, hi) に munmap の穴が重なるか */
+static int holes_overlap(u64 lo, u64 hi)
+{
+	int r = 0;
+	AcquireSRWLockShared(&hole_lock);
+	for (int i = 0; i < nholes && !r; i++)
+		r = holes[i].lo < hi && lo < holes[i].hi;
+	ReleaseSRWLockShared(&hole_lock);
+	return r;
+}
+
+/*
+ * vmsplice でパイプに入れたユーザーのメモリの書き換え (vms_*)。Linux の vmsplice (SPLICE_F_GIFT なし) はページを参照の
+ * まま入れるので、読み出す前にユーザーが書き換えると、読み出した側に新しい中身が見える。libfuse はこれに頼っていて、
+ * READ の返事の頭を vmsplice で入れ、ファイルの中身を splice で足し、ファイルが短ければ頭の長さを書き直してから
+ * パイプを /dev/fuse に splice する (古い長さのままだと /dev/fuse が EINVAL を返し、その READ に返事が返らない。
+ * fuse-overlayfs のコンテナの exec が止まった)。yadokari の vmsplice はコピーなので、入れた範囲を覚えておき、同じ
+ * プロセスがそのパイプから読み出す (read、readv、splice、tee、パイプからの vmsplice) 前に今の中身と比べ、変わって
+ * いれば、パイプの中身を抜いて、その位置を書き直してから戻す。
+ * - 覚えるのは 64KB までの vmsplice (返事の頭のような小さなもの)、合わせて VMS_MAX 個、VMS_MS の間だけ。表が空なら
+ *   読み出しには何も足さない
+ * - 位置は、入れたときにパイプにあったバイト数から、このプロセスが読み出した分だけ減らす。ほかのプロセスが読んだ分は
+ *   分からないので、書き直す前に、パイプのその位置が入れたときの中身 (snap) と同じかを確かめ、違えば捨てる
+ * - ほかのプロセスが読み出すときは書き直さない (入れたときの中身のまま)。パケットのパイプ (O_DIRECT) も書き直さない
+ *   (抜いて戻すと区切りが変わる)。抜いてから戻すまでの間に、ほかから書かれたものは、戻したものより前に入る
+ */
+#define VMS_MAX 32
+#define VMS_TRACK (64u << 10)
+#define VMS_MS 2000
+struct vms_seg {
+	u64 dev, ino; /* パイプ */
+	i64 pos;      /* パイプの先頭から何バイト目にあるか */
+	u64 addr, len;
+	u8 *snap;
+	u64 at;
+};
+static struct vms_seg vms_tab[VMS_MAX];
+static int vms_n; /* 0 なら読み出しに何もしない */
+static SRWLOCK vms_lock = SRWLOCK_INIT;
+
+/* vms_lock (排他) の下で */
+static void vms_drop(int i)
+{
+	free(vms_tab[i].snap);
+	vms_tab[i] = vms_tab[--vms_n];
+}
+
+/* パイプ dev、ino の分を全部捨てる。vms_lock (排他) の下で */
+static void vms_drop_pipe(u64 dev, u64 ino)
+{
+	for (int i = 0; i < vms_n;) {
+		if (vms_tab[i].dev == dev && vms_tab[i].ino == ino)
+			vms_drop(i);
+		else
+			i++;
+	}
+}
+
+/* 自分のメモリを読む (写されていない・読めない・munmap の穴なら 0。アクセス違反にしない) */
+static int vms_peek(u64 addr, void *dst, u64 len)
+{
+	SIZE_T got = 0;
+	return !holes_overlap(addr, addr + len) &&
+	       ReadProcessMemory(GetCurrentProcess(), (void *)addr, dst, len, &got) && got == len;
+}
+
+static i64 pipe_avail(i64 fd)
+{
+	int n = 0;
+	i64 r = L3(__lkl__NR_ioctl, fd, 0x541B /* FIONREAD */, (i64)&n);
+	return r < 0 ? r : n;
+}
+
+/* fd がパイプなら 1 (dev、ino、F_GETFL を返す) */
+static int pipe_ident(i64 fd, u64 *dev, u64 *ino, i64 *fl)
+{
+	u8 st[128];
+	if (L4(__lkl__NR_newfstatat, fd, (i64) "", (i64)st, AT_EMPTY_PATH) < 0)
+		return 0;
+	u32 mode;
+	memcpy(&mode, st + 16, 4);
+	if ((mode & 0170000) != 0010000 /* S_IFIFO */)
+		return 0;
+	memcpy(dev, st, 8);
+	memcpy(ino, st + 8, 8);
+	*fl = L2(__lkl__NR_fcntl, fd, 3 /* F_GETFL */);
+	return *fl >= 0;
+}
+
+/* fd のパイプを /proc/self/fd から開き直す (O_NONBLOCK。元の fd のフラグは変えない) */
+static i64 pipe_reopen(i64 fd, int acc)
+{
+	char path[40];
+	snprintf(path, sizeof path, "/proc/self/fd/%lld", (long long)fd);
+	return L4(__lkl__NR_openat, AT_FDCWD, (i64)path, acc | 04000 | 02000000 /* O_CLOEXEC */, 0);
+}
+
+/* 入れる前の中身を写す (覚えないなら NULL)。ns は iov の数 */
+struct vms_pending {
+	int n;
+	u64 addr[16], len[16];
+	u8 *snap[16];
+};
+
+static void vms_prepare(struct vms_pending *p, u64 iov, u64 nr)
+{
+	p->n = 0;
+	struct { u64 base, len; } v[16];
+	if (nr > 16 || !vms_peek(iov, v, nr * sizeof v[0]))
+		return;
+	u64 total = 0;
+	for (u64 i = 0; i < nr; i++)
+		total += v[i].len;
+	if (!total || total > VMS_TRACK)
+		return;
+	for (u64 i = 0; i < nr; i++) {
+		if (!v[i].len)
+			continue;
+		u8 *s = malloc(v[i].len);
+		if (!s || !vms_peek(v[i].base, s, v[i].len)) {
+			free(s);
+			continue; /* 読めないところは覚えない (位置は下で数える) */
+		}
+		p->addr[p->n] = v[i].base;
+		p->len[p->n] = v[i].len;
+		p->snap[p->n] = s;
+		p->n++;
+	}
+	/* 覚えられなかった iov があると位置がずれるので、全部覚えたときだけ使う */
+	u64 kept = 0;
+	for (int i = 0; i < p->n; i++)
+		kept += p->len[i];
+	if (kept != total) {
+		for (int i = 0; i < p->n; i++)
+			free(p->snap[i]);
+		p->n = 0;
+	}
+}
+
+/* 書けた written バイトの分を表に入れる。q0 は書く前にパイプにあったバイト数 */
+static void vms_commit(struct vms_pending *p, u64 dev, u64 ino, i64 q0, i64 written)
+{
+	u64 now = GetTickCount64();
+	i64 pos = q0;
+	AcquireSRWLockExclusive(&vms_lock);
+	for (int i = 0; i < p->n; i++) {
+		u64 len = p->len[i];
+		if (written <= 0 || q0 < 0) {
+			free(p->snap[i]);
+			continue;
+		}
+		if ((i64)len > written)
+			len = (u64)written;
+		if (vms_n == VMS_MAX) {
+			int old = 0;
+			for (int j = 1; j < vms_n; j++)
+				if (vms_tab[j].at < vms_tab[old].at)
+					old = j;
+			vms_drop(old);
+		}
+		vms_tab[vms_n++] = (struct vms_seg){dev, ino, pos, p->addr[i], len, p->snap[i], now};
+		pos += (i64)len;
+		written -= (i64)len;
+	}
+	ReleaseSRWLockExclusive(&vms_lock);
+	p->n = 0;
+}
+
+/*
+ * 読み出す syscall の前: fd が覚えたパイプで、入れたメモリが書き換えられていれば、パイプの中身を書き直す。読み出した分を
+ * 後で vms_consumed に渡すなら 1 (dev と ino を返す)
+ */
+static int vms_before(u64 nr, const i64 *args, u64 *dev, u64 *ino)
+{
+	if (nr != X_read && nr != X_readv && nr != X_splice && nr != X_tee && nr != X_vmsplice)
+		return 0;
+	i64 fd = args[0];
+	u64 now = GetTickCount64();
+	AcquireSRWLockExclusive(&vms_lock);
+	for (int i = 0; i < vms_n;)
+		if (now - vms_tab[i].at > VMS_MS)
+			vms_drop(i);
+		else
+			i++;
+	int any = vms_n;
+	ReleaseSRWLockExclusive(&vms_lock);
+	i64 fl;
+	/* 書くだけの fd は読み出さない。vmsplice は書ける fd ならパイプへ入れる側 (do_vmsplice と同じ見方) */
+	if (!any || !pipe_ident(fd, dev, ino, &fl) || (fl & 3) == 1 /* O_WRONLY */ || (nr == X_vmsplice && (fl & 3)))
+		return 0;
+	AcquireSRWLockExclusive(&vms_lock);
+	int mine = 0, changed = 0;
+	u8 tmp[VMS_TRACK > 4096 ? 4096 : VMS_TRACK];
+	for (int i = 0; i < vms_n; i++) {
+		struct vms_seg *s = &vms_tab[i];
+		if (s->dev != *dev || s->ino != *ino)
+			continue;
+		mine = 1;
+		for (u64 o = 0; o < s->len && !changed; o += sizeof tmp) {
+			u64 c = s->len - o < sizeof tmp ? s->len - o : sizeof tmp;
+			/* 読めなくなった (munmap した) ものは、入れたときの中身のまま (Linux もページを参照で持つ) */
+			changed = vms_peek(s->addr + o, tmp, c) && memcmp(tmp, s->snap + o, c);
+		}
+	}
+	i64 q = mine ? pipe_avail(fd) : 0;
+	if (mine && q <= 0) {
+		vms_drop_pipe(*dev, *ino); /* 空: 入れたものはもう誰かが読んだ */
+		mine = 0;
+	}
+	if (!mine || !changed || (fl & 040000 /* O_DIRECT */)) {
+		ReleaseSRWLockExclusive(&vms_lock);
+		return mine;
+	}
+	/* 抜いて書き直して戻す。戻す口を先に開く (開けなければ抜かない) */
+	i64 wfd = pipe_reopen(fd, 1 /* O_WRONLY */);
+	i64 rfd = wfd >= 0 ? pipe_reopen(fd, 0 /* O_RDONLY */) : -1;
+	u64 cap = (u64)q + 65536, n = 0;
+	u8 *buf = rfd >= 0 ? malloc(cap) : NULL;
+	if (buf) {
+		for (;;) {
+			if (n == cap) {
+				u8 *nb = realloc(buf, cap * 2);
+				if (!nb)
+					break;
+				buf = nb;
+				cap *= 2;
+			}
+			i64 k = L3(__lkl__NR_read, rfd, (i64)(buf + n), (i64)(cap - n));
+			if (k <= 0)
+				break; /* EAGAIN (空になった)、0 (書く側が無い)、そのほかの誤り */
+			n += (u64)k;
+		}
+		for (int i = 0; i < vms_n;) {
+			struct vms_seg *s = &vms_tab[i];
+			if (s->dev != *dev || s->ino != *ino) {
+				i++;
+				continue;
+			}
+			u8 *cur = malloc(s->len);
+			if (s->pos < 0 || (u64)s->pos + s->len > n || memcmp(buf + s->pos, s->snap, s->len) || !cur ||
+			    !vms_peek(s->addr, cur, s->len)) {
+				free(cur);
+				vms_drop(i); /* 位置がずれたか、読めなくなった */
+				continue;
+			}
+			memcpy(buf + s->pos, cur, s->len);
+			free(s->snap);
+			s->snap = cur;
+			i++;
+		}
+		/* 戻す (抜いた分は必ず戻す。いっぱいなら空くのを待つ) */
+		for (u64 done = 0; done < n;) {
+			i64 k = L3(__lkl__NR_write, wfd, (i64)(buf + done), (i64)(n - done));
+			if (k > 0) {
+				done += (u64)k;
+				continue;
+			}
+			if (k != E(EAGAIN) && k != E(EINTR))
+				break; /* 書けない (戻せない分は失う。読む側しか残っていないパイプでは起きない) */
+			struct { int fd; short events, revents; } pf = {(int)wfd, 4 /* POLLOUT */, 0};
+			L5(__lkl__NR_ppoll, (i64)&pf, 1, 0, 0, 8);
+		}
+		free(buf);
+	}
+	if (rfd >= 0)
+		L1(__lkl__NR_close, rfd);
+	if (wfd >= 0)
+		L1(__lkl__NR_close, wfd);
+	if (!buf)
+		vms_drop_pipe(*dev, *ino); /* 開き直せない・置き場が無い: 書き直せない */
+	ReleaseSRWLockExclusive(&vms_lock);
+	return 1;
+}
+
+/* このプロセスがパイプから n バイト読み出した: 位置を前に詰め、読み出された範囲を捨てる */
+static void vms_consumed(u64 dev, u64 ino, i64 n)
+{
+	AcquireSRWLockExclusive(&vms_lock);
+	for (int i = 0; i < vms_n;) {
+		struct vms_seg *s = &vms_tab[i];
+		if (s->dev != dev || s->ino != ino) {
+			i++;
+			continue;
+		}
+		s->pos -= n;
+		if (s->pos + (i64)s->len <= 0) {
+			vms_drop(i);
+			continue;
+		}
+		if (s->pos < 0) {
+			u64 k = (u64)-s->pos;
+			memmove(s->snap, s->snap + k, s->len - k);
+			s->addr += k;
+			s->len -= k;
+			s->pos = 0;
+		}
+		i++;
+	}
+	ReleaseSRWLockExclusive(&vms_lock);
+}
+
 /*
  * vmsplice(fd, iov, nr_segs, flags): LKL はユーザーのページを固定できない (プロセスのメモリは ydkproc にある) ので、
  * 書ける fd ならパイプへの writev、読むだけの fd ならパイプからの readv にする (Linux の vmsplice も、パイプから
@@ -2033,7 +2348,14 @@ static i64 do_vmsplice(i64 fd, u64 iov, u64 nr, u64 flags)
 			use = fd;
 		}
 	}
+	/* パイプに入れる中身を覚える (後の書き換えを読み出しの前に映す。vms_*)。パケットのパイプは除く */
+	struct vms_pending vp = {0};
+	if (to_pipe && !(fl & 040000 /* O_DIRECT */))
+		vms_prepare(&vp, iov, nr);
+	i64 q0 = -1;
 	for (;;) {
+		if (vp.n)
+			q0 = pipe_avail(use);
 		r = L3(to_pipe ? __lkl__NR_writev : __lkl__NR_readv, use, iov, nr);
 		/* Linux の vmsplice は fd の O_NONBLOCK を見ず、SPLICE_F_NONBLOCK が無ければ待つ */
 		if (r != E(EAGAIN) || nonblock)
@@ -2042,6 +2364,12 @@ static i64 do_vmsplice(i64 fd, u64 iov, u64 nr, u64 flags)
 		r = L5(__lkl__NR_ppoll, (i64)&p, 1, 0, 0, 8);
 		if (r < 0)
 			break;
+	}
+	if (vp.n) {
+		u64 dev, ino;
+		memcpy(&dev, st, 8);
+		memcpy(&ino, st + 8, 8);
+		vms_commit(&vp, dev, ino, q0, r);
 	}
 	if (use != fd)
 		L1(__lkl__NR_close, use);
@@ -2753,9 +3081,14 @@ void sys_after_fork(void)
 	/* 遅延コミットの表のロックは、fork を呼んだスレッドが持ったまま複製された (mem_fork_lock)。
 	 * 親のスレッドの持ち主の情報が残っているので作り直す */
 	InitializeCriticalSectionAndSpinCount(&lazy_cs, 1000);
+	kvm_after_fork(); /* KVM の fd の表のロック (kvm.c) */
 	memset(cpu_timer, 0, sizeof cpu_timer);
 	memset(cputmr, 0, sizeof cputmr);
 	cpu_timer_thread = NULL;
+	/* vmsplice で入れたものの表は引き継がない (子のメモリは親の書き換えを映さない)。写しは解放しない (ほかのスレッドが
+	 * ヒープのロックを持ったまま複製されたかもしれない。合わせて VMS_MAX 個、64KB ずつまで) */
+	InitializeSRWLock(&vms_lock);
+	vms_n = 0;
 	binder_after_fork(); /* binder の写像は引き継がない (Linux の VM_DONTCOPY) */
 	if (rlim_cpu_xcpu != ~0ull || rlim_cpu_kill != ~0ull)
 		cpu_timer_start();
@@ -3779,12 +4112,22 @@ i64 sys_call(u64 nr, const i64 *args)
 static i64 sys_call_plain(u64 nr, const i64 *args)
 {
 	for (;;) {
+		/* vmsplice で入れたメモリの書き換えを、パイプから読み出す前に映す (vms_*)。表が空なら何もしない */
+		u64 vdev, vino;
+		int vt = __builtin_expect(__atomic_load_n(&vms_n, __ATOMIC_RELAXED) != 0, 0) && vms_before(nr, args, &vdev, &vino);
 		i64 r = sys_call1(nr, args);
+		if (vt && r > 0 && nr != X_tee)
+			vms_consumed(vdev, vino, r);
 		/* /dev/dxg の fd を追う (dxg.c): close、dup、dup2、dup3、fcntl。表はプロセスのもので、親の中で動かしている
-		 * vfork の子の fd (コピーした fd の表。Python の close_fds は全部閉じる) では変えない */
-		if ((nr == X_close || nr == X_dup || nr == X_dup2 || nr == 292 || nr == 72) && !lkr_cur->vfork) {
-			dxg_fd_op(nr, args, r);
-			vgpu_fd_op(nr, args, r); /* virtio-gpu の DRM の fd (virtgpu.c) */
+		 * vfork の子の fd (コピーした fd の表。Python の close_fds は全部閉じる) では変えない。CLONE_FILES の子は
+		 * 親と同じ fd の表なので変える */
+		if ((nr == X_close || nr == X_dup || nr == X_dup2 || nr == 292 || nr == 72 || nr == X_close_range) &&
+		    (!lkr_cur->vfork || lkr_cur->vfork_files)) {
+			if (nr != X_close_range) {
+				dxg_fd_op(nr, args, r);
+				vgpu_fd_op(nr, args, r); /* virtio-gpu の DRM の fd (virtgpu.c) */
+			}
+			kvm_fd_op(nr, args, r); /* KVM の VM と vCPU の fd (kvm.c) */
 		}
 		if (!sig_is_restart(r) || sig_actionable())
 			return r;
@@ -3818,6 +4161,12 @@ static i64 sys_call1(u64 nr, const i64 *args)
 			(unsigned long long)d6);
 	if (sig_syscall(nr, args, &r))
 		return r;
+	/* /dev/kvm と VM、vCPU の fd (kvm.c。KVMIO の ioctl だけ見る) */
+	if (nr == 16 && kvm_ioctl(a, (u64)b, d3, &r))
+		return r;
+	/* KVM_IRQFD の eventfd への write は、その場で割り込みを入れる (kvm_irq.c。write は続ける) */
+	if (nr == 1)
+		kvm_write_hook(a, b, d3);
 	/* /dev/dxg (GPU。dxg.c) の ioctl は LKL に渡さない */
 	if (nr == 16 /* ioctl */ && dxg_is_fd(a))
 		return dxg_ioctl(a, (u64)b, d3);

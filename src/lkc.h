@@ -38,6 +38,10 @@ struct lkc_hdr {
 
 #define LKC_F_TTY 1   /* 端末 (pty) にする。クライアントがコンソールのとき */
 #define LKC_F_LOGIN 2 /* argv が無い: ユーザーのシェルをログインシェルとして */
+/* 重ねない root で動かすつもり (ydk --no-upper)。ydkd は、上の層を重ねて動いているのにこれが付いている、または
+ * ydk.conf の upper を --no-upper で外して動いているのにこれが無い、という食い違いを断る (LKC_ERROR)。
+ * 気づかないうちに元の root に書いたり、上の層に書いたりしないように */
+#define LKC_F_NOUPPER 8
 #define LKC_F_SYSTEM 4 /* システムディストリ (/mnt/ydkg/distro) で root として動かす (ydk --system。wsl --system と同じ) */
 
 /* strings: ユーザー名 (空なら root)、作業ディレクトリ (空ならホーム)、argv[0..argc-1]、

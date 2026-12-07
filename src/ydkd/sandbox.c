@@ -31,7 +31,7 @@
 #include "ydkd.h"
 #include "../runtime/runtime.h"
 
-static int sb_on, sb_gpu, sb_native, sb_ready = -1;
+static int sb_on, sb_gpu, sb_native, sb_kvm, sb_ready = -1;
 static HANDLE sb_primary, sb_init;
 /* native_gpu (ydk.conf。Linux のプログラムが Windows の d3d12.dll を直接呼ぶ。internal/android.md) の ydkproc の主の
  * トークン: UWP のアプリと同じく、ユーザーのグループは有効のまま (管理者系とログオンの SID は deny-only)、制限の SID は
@@ -53,6 +53,10 @@ static HWINSTA sb_hwinsta;               /* GPU の段階の別のウィンド�
 static PSID sb_appc;                     /* AppContainer の SID */
 static char sb_appc_str[200];
 static SECURITY_CAPABILITIES sb_caps;
+/* kvm のときのふつうの ydkproc の AppContainer: sb_caps に能力 hypervisorPlatform を足したもの。WHP が開く \\.\VidExo の
+ * DACL はこの能力の SID に許している (tests/kvm/whplaunch.c)。win32-rail の Weston には付けない (sb_caps) */
+static SECURITY_CAPABILITIES sb_proc_caps;
+static SID_AND_ATTRIBUTES sb_kvm_cap;
 
 #define APPC_NAME L"yadokari.ydkproc"
 
@@ -80,6 +84,23 @@ static int make_appcontainer(void)
 	snprintf(sb_appc_str, sizeof sb_appc_str, "%s", s);
 	LocalFree(s);
 	sb_caps.AppContainerSid = sb_appc;
+	sb_proc_caps = sb_caps;
+	if (sb_kvm) {
+		/* 能力の名前から SID を作る (kernelbase の DeriveCapabilitySidsFromName。グループの SID は使わない) */
+		typedef BOOL(WINAPI * derive_cap_fn)(LPCWSTR, PSID **, DWORD *, PSID **, DWORD *);
+		derive_cap_fn dc = (derive_cap_fn)(void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"),
+									 "DeriveCapabilitySidsFromName");
+		PSID *gs = NULL, *cs = NULL;
+		DWORD ng = 0, nc = 0;
+		if (!dc || !dc(L"hypervisorPlatform", &gs, &ng, &cs, &nc) || !nc) {
+			lkr_log("能力 hypervisorPlatform の SID を作れません (err %lu)", GetLastError());
+			return -1;
+		}
+		sb_kvm_cap.Sid = cs[0];
+		sb_kvm_cap.Attributes = SE_GROUP_ENABLED;
+		sb_proc_caps.Capabilities = &sb_kvm_cap;
+		sb_proc_caps.CapabilityCount = 1;
+	}
 	return 0;
 }
 
@@ -116,6 +137,33 @@ void sandbox_set_native_gpu(int on)
 static void native_gpu_env(void)
 {
 	SetEnvironmentVariableA("YDK_NATIVE_GPU", sb_native && sb_gpu ? "1" : "0");
+	/* /dev/kvm (runtime/kvm.c)。Linux のプログラムからは変えられない */
+	SetEnvironmentVariableA("YDK_KVM", sb_kvm ? "1" : "0");
+}
+
+/* /dev/kvm を見せて、ydkproc に WHP を使わせる (ydk.conf の kvm。serve.c が WHP を確かめてから) */
+void sandbox_set_kvm(int on)
+{
+	sb_kvm = on;
+}
+
+/*
+ * WHP が使えるか (Windows の機能「Windows ハイパーバイザー プラットフォーム」が有効で、ハイパーバイザーが動いている)。
+ * DLL は System32 から、ydkproc と同じ順に読む (runtime/kvm.c の whp_load。WinHvPlatform.dll だけをその形で読むと
+ * 失敗したことがある)。ydkd は閉じ込めていないので、能力なしで確かめられる
+ */
+int sandbox_whp_present(void)
+{
+	static const char *const dlls[] = {"cfgmgr32.dll", "devobj.dll", "vid.dll", "winhvplatform.dll"};
+	HMODULE m = NULL;
+	for (unsigned i = 0; i < sizeof dlls / sizeof dlls[0]; i++)
+		if (!(m = LoadLibraryExA(dlls[i], NULL, LOAD_LIBRARY_SEARCH_SYSTEM32)))
+			return 0;
+	typedef HRESULT(WINAPI * getcap_fn)(UINT32, void *, UINT32, UINT32 *);
+	getcap_fn gc = (getcap_fn)(void *)GetProcAddress(m, "WHvGetCapability");
+	UINT64 cap[8] = {0}; /* WHV_CAPABILITY。0 (WHvCapabilityCodeHypervisorPresent) は BOOL */
+	UINT32 n = 0;
+	return gc && SUCCEEDED(gc(0, cap, sizeof cap, &n)) && (UINT32)cap[0] != 0;
 }
 
 static void *token_info(HANDLE t, TOKEN_INFORMATION_CLASS c)
@@ -219,8 +267,9 @@ static int build_tokens(void)
 		    !SetTokenInformation(sb_gui_primary, TokenDefaultDacl, &dd, sizeof dd) || set_low(sb_gui_primary) < 0)
 			goto out;
 	}
-	/* native_gpu の ydkproc の主のトークン (上の sb_native_primary の注釈) */
-	if (sb_native && sb_gpu &&
+	/* native_gpu の ydkproc の主のトークン (上の sb_native_primary の注釈)。kvm も同じ形にする: WHP の \\.\VidExo は
+	 * 制限の SID が NULL SID の sb_primary では、能力を足しても開けなかった (internal/TODO.md の「/dev/kvm」) */
+	if (((sb_native && sb_gpu) || sb_kvm) &&
 	    (!CreateRestrictedToken(me, DISABLE_MAX_PRIVILEGE, ndn, deny_native, 0, NULL, 0, NULL, &sb_native_primary) ||
 	     !SetTokenInformation(sb_native_primary, TokenDefaultDacl, &dd, sizeof dd) || set_low(sb_native_primary) < 0))
 		goto out;
@@ -356,9 +405,12 @@ int sandbox_start(HANDLE job)
 	sb_ready = 1;
 	lkr_log("閉じ込め: ydkproc を制限トークン (Low、制限の SID は NULL%s) と AppContainer (%s) で、デスクトップ %s に置いて動かします",
 		sb_gpu ? "。GPU を使うので win32k は切らず、別のウィンドウステーションに置きます" : "", sb_appc_str, sb_desktop);
-	if (sb_native_primary)
+	if (sb_native_primary && sb_native && sb_gpu)
 		lkr_log("閉じ込め: native_gpu なので、ydkproc のトークンは UWP のアプリと同じ形 (グループは有効、制限の SID は無し) "
 			"にし、Windows の d3d12.dll を Linux のプログラムに渡します");
+	if (sb_kvm)
+		lkr_log("閉じ込め: kvm なので、ydkproc のトークンは UWP のアプリと同じ形 (グループは有効、制限の SID は無し) にし、"
+			"能力 hypervisorPlatform を足して /dev/kvm を WHP で動かします");
 	return 0;
 }
 
@@ -483,6 +535,11 @@ out:
 const SECURITY_CAPABILITIES *sandbox_caps(void)
 {
 	return sb_ready == 1 ? &sb_caps : NULL;
+}
+
+const SECURITY_CAPABILITIES *sandbox_proc_caps(void)
+{
+	return sb_ready == 1 ? &sb_proc_caps : NULL;
 }
 
 /*

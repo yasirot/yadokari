@@ -90,6 +90,33 @@ static int on_kstack(u64 top)
 	return sp <= top && sp > top + 64 - KSTACK_SIZE;
 }
 
+/*
+ * 処理用のスタックから、中で SEH や C++ の例外を投げて自分で受ける Windows の DLL (WHP の WinHvPlatform.dll など) を
+ * 呼ぶ間だけ、TEB の StackBase を処理用のスタックの上端まで広げる。Windows は例外の受け手を探すとき、フレームが
+ * StackLimit〜StackBase の中にあるかを確かめ、外なら探すのをやめる。StackBase は Linux のスタックか Windows の
+ * スタックの上端 (thread.c の set_stack_bounds) で、別に確保した処理用のスタックはその上にあることがあり、受け手が
+ * 見つからずに ydkproc ごと終わった (/dev/kvm の KVM_RUN でゲストが予約だけのページに触ったとき、0xe06d7363)。
+ * いつも広げると、StackBase をこのスレッドの Windows のスタックの範囲として読むもの (sys.c の pvm_touchable) が
+ * 狂うので、呼ぶ間だけにする。kstack_seh_leave には返した値を渡す
+ */
+void *kstack_seh_enter(void)
+{
+	NT_TIB *tib;
+	__asm__("mov %%gs:0x30, %0" : "=r"(tib));
+	void *old = tib->StackBase;
+	u64 top = kstack_top();
+	if (top && on_kstack(top) && (u64)old < top + 64)
+		tib->StackBase = (void *)(top + 64);
+	return old;
+}
+
+void kstack_seh_leave(void *old)
+{
+	NT_TIB *tib;
+	__asm__("mov %%gs:0x30, %0" : "=r"(tib));
+	tib->StackBase = old;
+}
+
 /* fn(arg) を sp (16 バイト境界) のスタックで呼ぶ (rcx = arg, rdx = fn, r8 = sp) */
 LONG lkr_call_on_stack(void *arg, LONG (*fn)(void *), u64 sp);
 __asm__(".text\n"
@@ -329,6 +356,51 @@ static void log_invalid_handle(EXCEPTION_POINTERS *ep)
 		"%llx %llx %llx %llx %llx %llx %llx",
 		base, nt, kb, GetCurrentProcessId(), GetCurrentThreadId(), fr[0], fr[1], fr[2], fr[3], fr[4], fr[5], fr[6],
 		fr[7], fr[8], fr[9], fr[10], fr[11]);
+}
+
+/* Linux のコードの例外 (シグナルにして送るか、それで終わる): 調べるときの手がかりとして、領域、命令、レジスタ、
+ * スタックにあるファイルの写像を指す値 (戻り先の候補) を出す */
+static void log_linux_fault(CONTEXT *c, u64 ip, u64 addr, DWORD code, int scode, const char *name, const char *what)
+{
+	MEMORY_BASIC_INFORMATION mi = {0};
+	VirtualQuery((void *)addr, &mi, sizeof mi);
+	u8 b[16] = {0};
+	uc_copy(b, (void *)ip, sizeof b);
+	lkr_log("%s %s (例外 0x%08lx、si_code %d) rip=0x%llx rsp=0x%llx addr=0x%llx (状態 0x%lx 保護 0x%lx "
+		"種類 0x%lx) gs=0x%llx fs=0x%llx 命令 %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+		name, what, (unsigned long)code, scode, (unsigned long long)ip, (unsigned long long)c->Rsp,
+		(unsigned long long)addr, mi.State, mi.Protect, mi.Type, (unsigned long long)gs_get(),
+		(unsigned long long)trap_get_fsbase(), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10],
+		b[11]);
+	char nm[64];
+	u64 off;
+	if (maps_lookup(ip, nm, sizeof nm, &off))
+		lkr_log("  rip は %s+0x%llx", nm, (unsigned long long)off);
+	lkr_log("  rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx",
+		(unsigned long long)c->Rax, (unsigned long long)c->Rbx, (unsigned long long)c->Rcx,
+		(unsigned long long)c->Rdx, (unsigned long long)c->Rsi, (unsigned long long)c->Rdi, (unsigned long long)c->Rbp);
+	u64 st[256] = {0};
+	uc_copy(st, (void *)c->Rsp, sizeof st);
+	for (int k = 0, shown = 0; k < 256 && shown < 16; k++) {
+		if (st[k] <= 0x10000)
+			continue;
+		HMODULE hm = NULL;
+		char mod[MAX_PATH];
+		if (in_pe_image(st[k]) &&
+		    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				       (const char *)st[k], &hm) &&
+		    GetModuleFileNameA(hm, mod, sizeof mod)) {
+			lkr_log("  [rsp+0x%x] %s+0x%llx", k * 8, strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod,
+				(unsigned long long)(st[k] - (u64)hm));
+			shown++;
+		} else if (maps_lookup(st[k], nm, sizeof nm, &off) && nm[0]) {
+			lkr_log("  [rsp+0x%x] %s+0x%llx", k * 8, nm, (unsigned long long)off);
+			shown++;
+		}
+	}
+	if (lkr_cur)
+		lkr_log("  in_sys %d in_kvm %p 処理用のスタックの上端 0x%llx", (int)lkr_cur->in_sys, lkr_cur->in_kvm,
+			(unsigned long long)kstack_top());
 }
 
 /*
@@ -634,34 +706,8 @@ static LONG veh_body(void *arg)
 		if (!in_pe_image(ip) && sig_handled(sig)) {
 			/* 調べるときの手がかり。わざと起こすプログラム (JVM、wasm のガードページ) もあるので最初の数回だけ */
 			static volatile LONG nlogged;
-			if (InterlockedIncrement(&nlogged) <= 4) {
-				MEMORY_BASIC_INFORMATION mi = {0};
-				VirtualQuery((void *)addr, &mi, sizeof mi);
-				u8 b[16] = {0};
-				uc_copy(b, (void *)ip, sizeof b);
-				lkr_log("%s を送ります (例外 0x%08lx、si_code %d) rip=0x%llx rsp=0x%llx addr=0x%llx (状態 0x%lx 保護 0x%lx "
-					"種類 0x%lx) gs=0x%llx fs=0x%llx 命令 %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
-					name, (unsigned long)code, scode, (unsigned long long)ip, (unsigned long long)c->Rsp,
-					(unsigned long long)addr, mi.State, mi.Protect, mi.Type, (unsigned long long)gs_get(),
-					(unsigned long long)trap_get_fsbase(), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
-					b[9], b[10], b[11]);
-				char nm[64];
-				u64 off;
-				if (maps_lookup(ip, nm, sizeof nm, &off))
-					lkr_log("  rip は %s+0x%llx", nm, (unsigned long long)off);
-				lkr_log("  rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx",
-					(unsigned long long)c->Rax, (unsigned long long)c->Rbx, (unsigned long long)c->Rcx,
-					(unsigned long long)c->Rdx, (unsigned long long)c->Rsi, (unsigned long long)c->Rdi,
-					(unsigned long long)c->Rbp);
-				/* スタックにある、ファイルの写像を指す値 (戻り先の候補) */
-				u64 st[64] = {0};
-				uc_copy(st, (void *)c->Rsp, sizeof st);
-				for (int k = 0, shown = 0; k < 64 && shown < 10; k++)
-					if (st[k] > 0x10000 && maps_lookup(st[k], nm, sizeof nm, &off) && strstr(nm, ".so")) {
-						lkr_log("  [rsp+0x%x] %s+0x%llx", k * 8, nm, (unsigned long long)off);
-						shown++;
-					}
-			}
+			if (InterlockedIncrement(&nlogged) <= 4)
+				log_linux_fault(c, ip, addr, code, scode, name, "を送ります");
 			sig_force(c, sig, scode, addr);
 			return resume();
 		}
@@ -686,6 +732,8 @@ static LONG veh_body(void *arg)
 			(unsigned long long)rdfsbase());
 		if (hm)
 			log_pe_fault(ep);
+		else
+			log_linux_fault(c, ip, addr, code, scode, name, "で終わります");
 		lk_sigexit(sig);
 	}
 	return EXCEPTION_CONTINUE_SEARCH;

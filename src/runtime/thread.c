@@ -477,10 +477,14 @@ int lkr_novfork; /* YDK_NOVFORK (sys_init が読む): fork で代わりにする
 
 int thread_vfork_ok(u64 flags, u64 newsp)
 {
-	/* 終了シグナル、tid を書く場所、TLS、CLONE_FS (root と作業ディレクトリは LKL の中) のほか (CLONE_NEW*、CLONE_PARENT、
-	 * CLONE_FILES など) は fork のまま。Chrome のサンドボックスは clone(CLONE_VM|CLONE_FS|CLONE_VFORK) の子に chroot させる */
-	const u64 ok = 0xff | 0x100 /* CLONE_VM */ | 0x200 /* CLONE_FS */ | 0x4000 /* CLONE_VFORK */ | CLONE_SETTLS |
-		       CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+	/* 終了シグナル、tid を書く場所、TLS、CLONE_FS と CLONE_FILES (root、作業ディレクトリ、fd の表は LKL の中で、ydkd が
+	 * host_task_clone に渡す) のほか (CLONE_NEW*、CLONE_PARENT など) は fork のまま。Chrome のサンドボックスは
+	 * clone(CLONE_VM|CLONE_FS|CLONE_VFORK) の子に chroot させる。pasta (passt。Podman 5 の rootless の既定の
+	 * ネットワーク) は clone(CLONE_VM|CLONE_VFORK|CLONE_FILES) の子にコンテナの名前空間で netlink のソケットを開かせ、
+	 * 子が書いた fd の値を親が読む。fork で代用すると親のメモリに届かず「Failed to get netlink socket」になった */
+	const u64 ok = 0xff | 0x100 /* CLONE_VM */ | 0x200 /* CLONE_FS */ | 0x400 /* CLONE_FILES */ |
+		       0x4000 /* CLONE_VFORK */ | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID |
+		       CLONE_CHILD_SETTID;
 	struct lthread *me = lkr_cur;
 	/* vfork の子がさらに vfork するときと、トレースされているとき (PTRACE_O_TRACEVFORK などの停止) も fork のまま */
 	if (lkr_novfork || !me || me->vfork || !me->ctx || (flags & ~ok) || lk_ptrace_flags())
@@ -543,6 +547,7 @@ i64 thread_vfork(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, int clear_si
 		t->rpc = rpc;
 		t->tid = tid;
 		t->vfork = 1;
+		t->vfork_files = (flags & 0x400 /* CLONE_FILES */) != 0;
 		t->vfork_done = done;
 		t->sigacts = act;
 		t->cpu_report_at = GetTickCount64();

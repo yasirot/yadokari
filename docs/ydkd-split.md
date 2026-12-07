@@ -60,6 +60,8 @@ ydkproc の権限でもコードを動かせる。守りの強さは、カーネ
 - `gpu = true`（既定）のときは、ydkproc が win32k を持つので、カーネル側の届く範囲もそこまで広がる
 - `native_gpu = true` のときは、ydkproc のトークンが UWP のアプリと同じ形になる（[security.md](security.md) の「残る弱い
   ところ」）ので、カーネル側の届く範囲もそこまで広がる。分けた形で native_gpu を試した記録は無い
+- `kvm = true` のときも同じで、ydkproc は加えて WHP の区画を作れる。WHP を使えるかは broker が確かめ（カーネル側は能力を
+  持たないので確かめられない）、使えるときだけカーネル側に `--kvm` を渡す。分けた形で kvm を試した記録は無い
 - 確かめ方は、[security.md](security.md) の「考え方」にある、失敗しないといけないものの一覧を、`gpu = true` の ydkproc と
   カーネル側の両方から試して、全部失敗すること
 

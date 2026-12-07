@@ -254,8 +254,12 @@ static const char systemd_start[] =
 	 * (hostsock の UDP) が答えない。WSL が resolv.conf を作るのと同じ形 */
 	"grep -q '^nameserver' /etc/resolv.conf 2>/dev/null && ! grep -q '^nameserver 127\\.' /etc/resolv.conf && "
 	"mkdir -p /run/systemd/system && ln -sf /dev/null /run/systemd/system/systemd-resolved.service\n"
-	"setsid unshare --pid --fork --mount --propagation shared --mount-proc env container=yadokari "
-	"/lib/systemd/systemd --show-status=no </dev/null >/dev/null 2>&1 &\n"
+	/* 初期の名前空間の / は共有 (boot.c) なので、写したマウントは初期の側と同じ peer group になり、マウントと
+	 * アンマウントが行き来する。いったん private にして切り離してから、新しい名前空間の中で共有にする (systemd は
+	 * コンテナの中では自分で共有にしない) */
+	"setsid unshare --pid --fork --mount --propagation private --mount-proc sh -c "
+	"'mount --make-rshared / && exec env container=yadokari /lib/systemd/systemd --show-status=no' "
+	"</dev/null >/dev/null 2>&1 &\n"
 	"i=0; while [ $i -lt 300 ]; do for p in /proc/[0-9]*; do "
 	"[ \"$(cat $p/comm 2>/dev/null)\" = systemd ] && grep -qE '^NSpid:[[:space:]]+[0-9]+[[:space:]]+1$' $p/status "
 	"2>/dev/null && echo ${p#/proc/} > " SYSTEMD_PID_FILE " && break 2; done; i=$((i+1)); sleep 0.1; done\n";
@@ -644,6 +648,14 @@ void session_exited(long pid, int status)
 	ReleaseSRWLockShared(&sess_lock);
 }
 
+/* ydk.conf の upper を --no-upper で外して動いている (serve.c) */
+static int upper_skipped;
+
+void session_set_upper_skipped(int on)
+{
+	upper_skipped = on;
+}
+
 /* プロセスを作って動かし始める。失敗ならクライアントに理由を送って -1 */
 /* #! のスクリプトか (先頭の2バイト) */
 static int is_script(const char *path)
@@ -678,6 +690,20 @@ static int start_process(struct session *s, const struct lkc_start *st, uint32_t
 	const char *user = v[0], *cwd = v[1];
 	const char *const *argv = v + 2, *const *xenv = v + 2 + st->argc;
 
+	/* 上の層を重ねているかの食い違い (lkc.h の LKC_F_NOUPPER)。ydk.exe などのクライアントからのものだけ (起動時の
+	 * コマンドは今の形で動く)。システムディストリは重ねに関係しない */
+	if (s->pipe && !(st->flags & LKC_F_SYSTEM) && !s->win32rail) {
+		if ((st->flags & LKC_F_NOUPPER) && boot_upper_active()) {
+			send_error(s, "ydkd は上の層 (upper) を重ねて動いています。元の root で動かすには、ydk --shutdown で止めてから "
+				      "ydk --no-upper で起動してください");
+			return -1;
+		}
+		if (!(st->flags & LKC_F_NOUPPER) && upper_skipped) {
+			send_error(s, "ydkd は上の層 (upper) を重ねずに元の root で動いています (--no-upper)。そのまま使うなら ydk --no-upper を"
+				      "付け、重ねるなら ydk --shutdown で止めてから起動し直してください");
+			return -1;
+		}
+	}
 	if (st->flags & LKC_F_SYSTEM) {
 		if (!boot_system_mounted()) {
 			send_error(s, "システムディストリがありません (ydkd.exe と同じフォルダに system.img を置いてください。tools/image/mksystem.sh で作れます)");

@@ -10,7 +10,7 @@ OUT=$ROOT/build/tests
 mkdir -p "$OUT"
 # hostfs (Windows のファイル) の上で直接リンクすると遅いので /tmp で作ってコピーする
 T=$(mktemp -d)
-for n in clocktest ptracetest nstest maptest dxgtest compattest sigtest thrtest gstest memfdtest privmaptest vforktest keymaptest exectest phmaptest phhinttest sigregtest tunaddrtest procstattest looptest bindertest pvmtest segmaptest jittest; do
+for n in clocktest ptracetest nstest maptest dxgtest compattest sigtest thrtest gstest memfdtest privmaptest vforktest keymaptest exectest phmaptest phhinttest sigregtest tunaddrtest procstattest looptest bindertest pvmtest segmaptest jittest kvmtest; do
 	gcc -O2 -static -pthread -o "$T/$n" "$ROOT/tests/linux/$n.c"
 	gcc -O2 -pthread -o "$T/$n-dyn" "$ROOT/tests/linux/$n.c"
 done

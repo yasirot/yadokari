@@ -30,6 +30,9 @@ int boot_add_disk(const char *spec);
 /* boot_kernel の前に呼ぶ: Windows の GPU の部品を /usr/lib/wsl に見せるか (既定は見せる。ydkd --no-gpu、
  * ydk.conf の gpu = false で止める) */
 void boot_set_gpu(int on);
+/* boot_kernel の前に呼ぶ: /dev/kvm (10:232。パッチ 0039、ioctl は ydkproc の runtime/kvm.c) を作るか (既定は作らない。
+ * ydk.conf の kvm = true) */
+void boot_set_kvm(int on);
 /* boot_kernel の後: /usr/lib/wsl/lib をマウントしたのに ld.so のキャッシュに入っていない (ldconfig を動かす) */
 int boot_gpu_needs_ldconfig(void);
 /* boot_kernel の後: d3d12 の OpenGL を既定にするなら、Mesa に選ばせる GPU の名前 (要らなければ "")。しないなら NULL
@@ -48,6 +51,16 @@ int boot_memory_return(void);
 /* boot_kernel の前に呼ぶ: rootfs のイメージを読み取り専用で使う (ydkd --ro-root。ydk --import が system.img を / に
  * するとき)。/tmp は tmpfs になり、GPU の部品は見せない */
 void boot_set_root_ro(int on);
+/* boot_kernel の前に呼ぶ: / に OverlayFS を重ねる (ydk.conf の upper。Windows の Write Filter のような形)。rootfs の
+ * イメージは読むだけの下の層になり、書いたものは上の層に入る。spec は上の層の ext4 のディスク (イメージか VHDX。
+ * 分けたときは broker が開いた "@<16 進>")。NULL か "" なら重ねない。長すぎれば負。ext4 のイメージの root だけで
+ * 使え、ほかの root では boot_kernel が失敗する。メモリ (tmpfs) には置けない (boot.c の upper_path の説明) */
+int boot_set_upper(const char *spec);
+/* boot_kernel の前に呼ぶ: 重ねを通さないパス (ydk.conf の upper-direct。空白で区切った絶対パス、8 個まで)。上の層の
+ * ディスクの direct/<パス> をそこへ bind する (Podman や Docker の overlay の置き場)。形が違えば負 */
+int boot_set_upper_direct(const char *list);
+/* boot_kernel の後: 上の層を重ねて動いている */
+int boot_upper_active(void);
 /* boot_kernel の前に呼ぶ: システムディストリ (system.img。tools/image/mksystem.sh) を読み取り専用で
  * /mnt/ydkg/distro にマウントする。NULL なら使わない */
 void boot_set_system(const char *path);

@@ -4,6 +4,7 @@
  * 使い方: ydk [-n 名前] [-u ユーザー] [--cd ディレクトリ] [-e 名前=値]... [--no-tty]
  *             [--image rootfs.img] [--] [コマンド [引数...]]
  *         ydk [-n 名前] --shutdown
+ *         ydk [-n 名前] --reset-upper | --commit-upper [--yes]   (ydk.conf の upper。src/ydkd/upper.c)
  *         ydk --list
  *         ydk [-n 名前] [-u ユーザー] --desktop [xfce|weston|apps]   (desktop.c)
  *         ydk [-n 名前] --system [コマンド [引数...]]   (システムディストリで root として。wsl --system と同じ)
@@ -227,6 +228,7 @@ static char server_log[MAX_PATH + 8];
  */
 static char start_img[MAX_PATH], start_log[MAX_PATH + 8];
 static int img_given;
+int ydk_no_upper; /* --no-upper: ydk.conf の upper を重ねずに起動する (ydkd serve --no-upper。desktop.h) */
 
 static int can_start(const char *name, const char *img)
 {
@@ -252,6 +254,8 @@ static int start_server(const char *name)
 	strcpy(slash + 1, "ydkd.exe");
 	/* ydk.conf の残り (net、disk、pipe、boot) は ydkd が読む */
 	int len = snprintf(cmd, sizeof cmd, "\"%s\" serve --name %s --log \"%s\"", exe, name, start_log);
+	if (ydk_no_upper)
+		len += snprintf(cmd + len, sizeof cmd - len, " --no-upper");
 	if (img_given)
 		snprintf(cmd + len, sizeof cmd - len, " \"%s\"", start_img);
 	STARTUPINFOA si = {sizeof si};
@@ -381,7 +385,10 @@ static void usage(void)
 	fprintf(stderr, "使い方: ydk [-n 名前] [-u ユーザー] [--cd ディレクトリ] [-e 名前=値]... [--no-tty]\n"
 			"           [--image rootfs.img] [--] [コマンド [引数...]]\n"
 			"       ydk [-n 名前] --shutdown\n"
-			"       ydk [-n 名前] --ps        (Linux のプロセスと ydkproc の Windows の pid の一覧)\n"
+			"       ydk [-n 名前] --no-upper [...]   (ydk.conf の upper を重ねずに、元の root で起動します)\n"
+			"       ydk [-n 名前] --reset-upper [--yes]    (止まっているときに、上の層 (upper) を空にします)\n"
+			"       ydk [-n 名前] --commit-upper [--yes]   (止まっているときに、上の層の中身を元の root に書き込みます)\n"
+			"       ydk [-n 名前] --ps       (Linux のプロセスと ydkproc の Windows の pid の一覧)\n"
 			"       ydk --list               (ydk.conf の名前と、動いている ydkd)\n"
 			"       ydk [-n 名前] [-u ユーザー] --desktop [xfce|weston|apps]   (デスクトップを Windows に出します)\n"
 			"       ydk [-n 名前] --system [コマンド [引数...]]   (システムディストリ system.img で root として)\n"
@@ -523,6 +530,103 @@ static int unregister(const char *name, int yes)
 	return 0;
 }
 
+/* ydkd (名前) が動いているか (名前付きパイプ ydkd-<名前> があるか。つながずに調べる) */
+static int ydkd_running(const char *name)
+{
+	WIN32_FIND_DATAA fd;
+	HANDLE f = FindFirstFileA("\\\\.\\pipe\\*", &fd);
+	int run = 0;
+	if (f == INVALID_HANDLE_VALUE)
+		return 0;
+	do
+		run |= !_strnicmp(fd.cFileName, "ydkd-", 5) && !_stricmp(fd.cFileName + 5, name);
+	while (!run && FindNextFileA(f, &fd));
+	FindClose(f);
+	return run;
+}
+
+/* y か yes なら 1 */
+static int ask_yes(void)
+{
+	fprintf(stderr, "続けますか [y/N]: ");
+	char ans[16] = "";
+	if (fgets(ans, sizeof ans, stdin)) {
+		ans[strcspn(ans, "\r\n")] = 0;
+		if (!_stricmp(ans, "y") || !_stricmp(ans, "yes"))
+			return 1;
+	}
+	fprintf(stderr, "中止しました (確かめずに進めるなら --yes)\n");
+	return 0;
+}
+
+/*
+ * --reset-upper / --commit-upper: ydk.conf の upper (/ に重ねる上の層) を空にする、上の層の中身を元の root (image) に
+ * 書き込んで空にする。ydkd が止まっているときだけ。単発の ydkd (ydkd upper reset|commit。src/ydkd/upper.c) で行う
+ */
+static int upper_op(const char *name, const char *img_opt, int commit, int yes)
+{
+	char raw[MAX_PATH * 3], upper[MAX_PATH], img[MAX_PATH];
+	if (!ydkconf_get(name, "upper", raw, sizeof raw) || !raw[0]) {
+		fprintf(stderr, "ydk: %s の [%s] に upper がありません (上の層を重ねていません)\n", acp_to_utf8(ydkconf_file()), name);
+		return 2;
+	}
+	if (!ydkconf_path(name, "upper", upper, sizeof upper, 0)) {
+		fprintf(stderr, "ydk: [%s] の upper のパスを扱えません: %s\n", name, raw);
+		return 2;
+	}
+	if (commit && !(img_opt ? GetFullPathNameA(img_opt, sizeof img, img, NULL) != 0
+				: ydkconf_path(name, "image", img, sizeof img, 0) != 0)) {
+		fprintf(stderr, "ydk: [%s] に image がありません\n", name);
+		return 2;
+	}
+	if (GetFileAttributesA(upper) == INVALID_FILE_ATTRIBUTES) {
+		fprintf(stderr, "ydk: 上の層のディスク %s がありません (ydk --new-disk で作れます)\n", acp_to_utf8(upper));
+		return 1;
+	}
+	if (ydkd_running(name)) {
+		fprintf(stderr, "ydk: ydkd (%s) が動いています。ydk -n %s --shutdown で止めてから、もう一度実行してください\n", name, name);
+		return 1;
+	}
+	if (!yes) {
+		if (commit) {
+			/* acp_to_utf8 は同じ領域を返すので 1 つずつ */
+			fprintf(stderr, "上の層 %s の中身を", acp_to_utf8(upper));
+			fprintf(stderr, " %s に書き込み、上の層を空にします (元に戻せません)。", acp_to_utf8(img));
+		} else
+			fprintf(stderr, "上の層 %s の中身を消します (元に戻せません)。", acp_to_utf8(upper));
+		if (!ask_yes())
+			return 1;
+	}
+	char exe[MAX_PATH], cmd[3 * MAX_PATH + 64 + 8 * 270], direct[8 * 256 + 64] = "", skips[8 * 270] = "";
+	/* upper-direct のパスは書き込まない (上の層の direct/ にあり、upper/ の同じパスは bind の下に隠れたもの) */
+	if (commit && ydkconf_get(name, "upper-direct", direct, sizeof direct))
+		for (char *t = strtok(direct, " \t,;"); t; t = strtok(NULL, " \t,;")) {
+			size_t l = strlen(skips);
+			snprintf(skips + l, sizeof skips - l, " --skip \"%s\"", t);
+		}
+	DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
+	char *slash = strrchr(exe, '\\');
+	if (!n || !slash)
+		return 1;
+	strcpy(slash + 1, "ydkd.exe");
+	if (commit)
+		snprintf(cmd, sizeof cmd, "\"%s\" upper commit%s \"%s\" \"%s\"", exe, skips, img, upper);
+	else
+		snprintf(cmd, sizeof cmd, "\"%s\" upper reset \"%s\"", exe, upper);
+	STARTUPINFOA si = {sizeof si};
+	PROCESS_INFORMATION pi;
+	if (!CreateProcessA(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+		fprintf(stderr, "ydk: %s を起動できません (err %lu)\n", acp_to_utf8(exe), GetLastError());
+		return 1;
+	}
+	DWORD code = 1;
+	WaitForSingleObject(pi.hProcess, INFINITE);
+	GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hProcess);
+	CloseHandle(pi.hThread);
+	return (int)code;
+}
+
 /* ydk --import / --install / --unregister (argv は UTF-8、ansi はパスに使う ANSI のもの) */
 static int distro_command(int argc, char **argv, char **ansi)
 {
@@ -584,7 +688,7 @@ int main(int argc, char **argv)
 {
 	const char *name = ydkconf_default_name(), *user = "", *cwd = "", *img = getenv("YDK_IMAGE");
 	const char *env[256];
-	int envc = 0, notty = 0, shutdown = 0, ps = 0, system = 0, ai = 1;
+	int envc = 0, notty = 0, shutdown = 0, ps = 0, system = 0, ai = 1, upper_cmd = 0, yes = 0;
 	const char *desktop = NULL;
 	if (img && !*img)
 		img = NULL;
@@ -616,6 +720,14 @@ int main(int argc, char **argv)
 			img = ansi[++ai];
 		else if (!strcmp(a, "--no-tty"))
 			notty = 1;
+		else if (!strcmp(a, "--no-upper"))
+			ydk_no_upper = 1;
+		else if (!strcmp(a, "--reset-upper"))
+			upper_cmd = 1;
+		else if (!strcmp(a, "--commit-upper"))
+			upper_cmd = 2;
+		else if (!strcmp(a, "--yes") || !strcmp(a, "-y"))
+			yes = 1;
 		else if (!strcmp(a, "--shutdown"))
 			shutdown = 1;
 		else if (!strcmp(a, "--ps"))
@@ -642,6 +754,11 @@ int main(int argc, char **argv)
 		/* --desktop の後ろにコマンドは書けない */
 		if (ai < argc)
 			usage();
+	}
+	if (upper_cmd) {
+		if (ai < argc || desktop || shutdown || ps)
+			usage();
+		return upper_op(name, img, upper_cmd == 2, yes);
 	}
 	/* --shutdown と --ps は ydkd を起動しない */
 	pipe_h = connect_pipe(name, !shutdown && !ps && can_start(name, img));
@@ -745,7 +862,8 @@ int main(int argc, char **argv)
 		return 255;
 	}
 	struct lkc_start *st = calloc(1, len);
-	st->flags = (tty ? LKC_F_TTY : 0) | (cmdc == 0 ? LKC_F_LOGIN : 0) | (system ? LKC_F_SYSTEM : 0);
+	st->flags = (tty ? LKC_F_TTY : 0) | (cmdc == 0 ? LKC_F_LOGIN : 0) | (system ? LKC_F_SYSTEM : 0) |
+		    (ydk_no_upper ? LKC_F_NOUPPER : 0);
 	st->argc = cmdc;
 	st->envc = envc;
 	if (tty)

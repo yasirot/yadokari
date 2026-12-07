@@ -10,6 +10,9 @@
  *   (Windows のアプリが貼り付けるときに Linux のアプリに頼む形は、X のアプリが相手だと XWM の処理を待つことに
  *   なり、Windows の側を止めるので取らない)
  * - 改行は Windows では CRLF、Linux では LF にする
+ * - 読むのをやめたパイプは閉じずに読み捨てる。書いている側が Weston の中 (clipboard.c の控え、XWM) だと、閉じた読み口への
+ *   write の SIGPIPE で Weston ごと落ちる (Firefox で 2 度コピーすると落ちた。GTK は前の選択を捨ててから新しいものを
+ *   選ぶので、選択が一度空になり、clipboard.c が控えを選択にし直す。その知らせで同じ控えを 2 度読み始め、1 度目を閉じていた)
  * - Weston の ydkproc は、クリップボードの UI の制限の無い別のジョブに入っている (src/ydkd/server.c の gui_job)
  *
  * データソースの寿命は clipboard.c と同じ形にする: cancel では何もせず、選択が変わったのを selection_signal で
@@ -64,12 +67,22 @@ struct w32_clip {
 	bool listening;
 	struct wl_listener selection_listener;
 	struct win_source *source; /* Windows のクリップボードを表す、今の選択 (選択が変わったら NULL) */
-	/* Linux のアプリの選択を読んでいるところ */
+	/* Linux のアプリの選択を読んでいるところ (in_from は読んでいる相手。同じ相手を読み直さないため) */
 	struct wl_event_source *in_src;
 	int in_fd;
 	char *in_buf;
 	size_t in_len, in_cap;
+	struct weston_data_source *in_from;
 	struct wl_list writers;
+	struct wl_list drains;
+};
+
+/* 読むのをやめたパイプ: 閉じると、書いている側が Weston の中 (clipboard.c の控え、XWM) なら SIGPIPE で Weston ごと
+ * 落ちる (Weston は SIGPIPE を無視していない)。書き終わるまで読み捨ててから閉じる */
+struct drain {
+	struct wl_list link;
+	struct wl_event_source *src;
+	int fd;
 };
 
 /* --- 文字の変換 ------------------------------------------------------------------------------------- */
@@ -334,17 +347,55 @@ static struct win_source *src_create(struct w32_clip *clip)
 
 /* --- Linux のアプリの選択を読む (コピー) -------------------------------------------------------------- */
 
-static void read_cancel(struct w32_clip *clip)
+static void drain_free(struct drain *d)
+{
+	if (d->src)
+		wl_event_source_remove(d->src);
+	close(d->fd);
+	wl_list_remove(&d->link);
+	free(d);
+}
+
+static int drain_ready(int fd, uint32_t mask, void *data)
+{
+	struct drain *d = data;
+	char buf[4096];
+	ssize_t n;
+	while ((n = read(fd, buf, sizeof buf)) > 0)
+		;
+	if (n == 0 || (errno != EAGAIN && errno != EINTR))
+		drain_free(d);
+	return 1;
+}
+
+/* 読むのをやめる。done (読み終えた) でなければ、パイプは閉じずに読み捨てに回す (上の struct drain) */
+static void read_cancel_(struct w32_clip *clip, bool done)
 {
 	if (clip->in_src)
 		wl_event_source_remove(clip->in_src);
-	if (clip->in_fd >= 0)
-		close(clip->in_fd);
 	clip->in_src = NULL;
+	if (clip->in_fd >= 0) {
+		struct drain *d = done ? NULL : zalloc(sizeof *d);
+		if (d) {
+			d->fd = clip->in_fd;
+			d->src = wl_event_loop_add_fd(clip->loop, d->fd, WL_EVENT_READABLE, drain_ready, d);
+			wl_list_insert(&clip->drains, &d->link);
+			if (!d->src)
+				drain_free(d);
+		} else {
+			close(clip->in_fd);
+		}
+	}
 	clip->in_fd = -1;
+	clip->in_from = NULL;
 	free(clip->in_buf);
 	clip->in_buf = NULL;
 	clip->in_len = clip->in_cap = 0;
+}
+
+static void read_cancel(struct w32_clip *clip)
+{
+	read_cancel_(clip, false);
 }
 
 static int read_ready(int fd, uint32_t mask, void *data)
@@ -374,7 +425,7 @@ static int read_ready(int fd, uint32_t mask, void *data)
 	}
 	if (n == 0 && clip->in_len)
 		write_windows_text(clip, clip->in_buf, clip->in_len);
-	read_cancel(clip);
+	read_cancel_(clip, true); /* 終わりまで読んだか、読めない (閉じてよい) */
 	return 1;
 }
 
@@ -400,10 +451,11 @@ static void read_start(struct w32_clip *clip, struct weston_data_source *src)
 	clip->in_fd = p[0];
 	clip->in_src = wl_event_loop_add_fd(clip->loop, p[0], WL_EVENT_READABLE, read_ready, clip);
 	if (!clip->in_src) {
-		read_cancel(clip);
+		read_cancel_(clip, true);
 		close(p[1]);
 		return;
 	}
+	clip->in_from = src;
 	src->send(src, mime, p[1]); /* p[1] は send が持つ (閉じる) */
 }
 
@@ -418,6 +470,10 @@ static void selection_changed(struct wl_listener *l, void *data)
 		src_unref(old);
 	}
 	if (!src || src->accept == src_accept)
+		return;
+	/* 同じ相手をもう読んでいる: Linux のアプリが前の選択を捨ててから新しいものを選ぶと (GTK の Wayland)、選択が一度
+	 * 空になり、clipboard.c が控えを選択にし直す。その知らせの中 (入れ子) とその後の 2 度、同じ控えでここに来る */
+	if (clip->in_src && clip->in_from == src)
 		return;
 	read_start(clip, src);
 }
@@ -456,6 +512,7 @@ struct w32_clip *w32_clip_create(struct weston_seat *seat, w32_handle hwnd)
 	clip->hwnd = hwnd;
 	clip->in_fd = -1;
 	wl_list_init(&clip->writers);
+	wl_list_init(&clip->drains);
 	clip->listening = w32.AddClipboardFormatListener(hwnd) != 0;
 	weston_log("win32: Windows のクリップボードの変化を%s\n", clip->listening ? "受けます" : "受けられません");
 	if (!clip->listening)
@@ -474,10 +531,13 @@ void w32_clip_destroy(struct w32_clip *clip)
 	wl_list_remove(&clip->selection_listener.link);
 	if (clip->listening)
 		w32.RemoveClipboardFormatListener(clip->hwnd);
-	read_cancel(clip);
+	read_cancel_(clip, true);
 	struct writer *wr, *next;
 	wl_list_for_each_safe(wr, next, &clip->writers, link)
 		writer_free(wr);
+	struct drain *d, *dn;
+	wl_list_for_each_safe(d, dn, &clip->drains, link)
+		drain_free(d);
 	if (clip->source) {
 		struct win_source *s = clip->source;
 		clip->source = NULL;

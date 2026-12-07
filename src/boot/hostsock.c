@@ -16,6 +16,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mstcpip.h>
+#include <mswsock.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
 #include <windows.h>
@@ -158,6 +159,10 @@ struct hsock {
 	struct sockaddr_storage peer;
 	int ttl;
 	int last_ttl;               /* 最後に読んだ応答の TTL (recv_ttl) */
+	/* UDP の IP_PKTINFO / IPV6_RECVPKTINFO: WSARecvMsg で受け、最後のデータグラムの宛先を持つ (recv_dst) */
+	int pktinfo;
+	int last_dst_ok;
+	struct sockaddr_storage last_dst;
 	struct icmp_reply *rq, **rq_tail;
 };
 
@@ -944,6 +949,68 @@ static long long hs_send(long long hd, const void *buf, unsigned long long len, 
 	return r;
 }
 
+/*
+ * IP_PKTINFO を付けた UDP のソケットの受け取り。WSARecvMsg で受け、制御データの IN_PKTINFO / IN6_PKTINFO から宛先の
+ * アドレスを h->last_dst に持つ (カーネルが recv_dst で聞く)。切り詰めたときは *flags に LX_MSG_TRUNC。戻り値は recvfrom と
+ * 同じ (失敗は SOCKET_ERROR と WSAGetLastError)
+ */
+static LPFN_WSARECVMSG wsarecvmsg;
+
+static int recv_pktinfo(struct hsock *h, char *buf, int n, int wf, struct sockaddr_storage *wa, int *wl, int *flags)
+{
+	if (!wsarecvmsg) {
+		GUID g = WSAID_WSARECVMSG;
+		LPFN_WSARECVMSG fn = NULL;
+		DWORD got = 0;
+		if (WSAIoctl(h->s, SIO_GET_EXTENSION_FUNCTION_POINTER, &g, sizeof g, &fn, sizeof fn, &got, NULL, NULL) || !fn)
+			return recvfrom(h->s, buf, n, wf, (struct sockaddr *)wa, wl);
+		wsarecvmsg = fn;
+	}
+	char ctl[128];
+	WSABUF wb = {(ULONG)n, buf};
+	WSAMSG msg;
+	memset(&msg, 0, sizeof msg);
+	msg.name = (struct sockaddr *)wa;
+	msg.namelen = *wl;
+	msg.lpBuffers = &wb;
+	msg.dwBufferCount = 1;
+	msg.Control.buf = ctl;
+	msg.Control.len = sizeof ctl;
+	msg.dwFlags = wf;
+	DWORD got = 0;
+	int r = wsarecvmsg(h->s, &msg, &got, NULL, NULL);
+	if (r == SOCKET_ERROR && WSAGetLastError() != WSAEMSGSIZE) {
+		h->last_dst_ok = 0;
+		return SOCKET_ERROR;
+	}
+	h->last_dst_ok = 0;
+	for (WSACMSGHDR *c = WSA_CMSG_FIRSTHDR(&msg); c; c = WSA_CMSG_NXTHDR(&msg, c)) {
+		if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO) {
+			IN_PKTINFO pi;
+			memcpy(&pi, WSA_CMSG_DATA(c), sizeof pi);
+			struct sockaddr_in *d = (struct sockaddr_in *)&h->last_dst;
+			memset(&h->last_dst, 0, sizeof h->last_dst);
+			d->sin_family = AF_INET;
+			d->sin_addr = pi.ipi_addr;
+			h->last_dst_ok = 1;
+		} else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO) {
+			IN6_PKTINFO pi;
+			memcpy(&pi, WSA_CMSG_DATA(c), sizeof pi);
+			struct sockaddr_in6 *d = (struct sockaddr_in6 *)&h->last_dst;
+			memset(&h->last_dst, 0, sizeof h->last_dst);
+			d->sin6_family = AF_INET6;
+			d->sin6_addr = pi.ipi6_addr;
+			h->last_dst_ok = 1;
+		}
+	}
+	*wl = msg.namelen;
+	if (r == SOCKET_ERROR || (msg.dwFlags & MSG_TRUNC)) {
+		*flags = LX_MSG_TRUNC;
+		return n; /* 切り詰められた (hs_recv の WSAEMSGSIZE と同じ) */
+	}
+	return (int)got;
+}
+
 static long long hs_recv(long long hd, void *buf, unsigned long long len, int *flags, void *addr, int *alen)
 {
 	struct hsock *h = H(hd);
@@ -957,8 +1024,15 @@ static long long hs_recv(long long hd, void *buf, unsigned long long len, int *f
 	if (h->type == SOCK_DGRAM) {
 		struct sockaddr_storage wa;
 		int wl = sizeof wa;
+		char dummy;
 		memset(&wa, 0, sizeof wa);
-		r = recvfrom(h->s, buf, n, wf, (struct sockaddr *)&wa, &wl);
+		/* 長さ 0 (pasta はアドレスと宛先だけを覗く): Winsock に NULL を渡さない */
+		if (!buf)
+			buf = &dummy;
+		if (h->pktinfo)
+			r = recv_pktinfo(h, buf, n, wf, &wa, &wl, flags);
+		else
+			r = recvfrom(h->s, buf, n, wf, (struct sockaddr *)&wa, &wl);
 		if (r < 0) {
 			e = WSAGetLastError();
 			/* bind していない UDP: Winsock は WSAEINVAL、Linux は届くまで待つ (待たない呼び出しは EAGAIN)。
@@ -1113,6 +1187,19 @@ static int hs_setsockopt(long long hd, int level, int opt, const void *val, int 
 		}
 		return 0;
 	}
+	/* IP_PKTINFO / IPV6_RECVPKTINFO (UDP): Windows のソケットにも付け、宛先のアドレスを受け取る (hs_recv)。IPv6 の
+	 * ソケットは IPv4 のデータグラムも受けるので両方に付ける。カーネル (パッチ 0006) が制御データにする */
+	if (((level == IPPROTO_IP && opt == 8) || (level == IPPROTO_IPV6 && opt == 49)) && h->type == SOCK_DGRAM &&
+	    len >= 4) {
+		int v;
+		memcpy(&v, val, 4);
+		DWORD on = v != 0;
+		setsockopt(h->s, IPPROTO_IP, IP_PKTINFO, (char *)&on, sizeof on);
+		if (h->family == AF_INET6)
+			setsockopt(h->s, IPPROTO_IPV6, IPV6_PKTINFO, (char *)&on, sizeof on);
+		h->pktinfo = v != 0;
+		return 0;
+	}
 	int m = map_opt(h, level, opt, &wl, &wo);
 	if (m < 0) {
 		unknown_opt(level, opt);
@@ -1130,8 +1217,76 @@ static int hs_setsockopt(long long hd, int level, int opt, const void *val, int 
 		struct linger l = {(u_short)(lv[0] && lv[1] == 0), 0};
 		return setsockopt(h->s, SOL_SOCKET, SO_LINGER, (char *)&l, sizeof l) ? (int)werr() : 0;
 	}
-	if (setsockopt(h->s, wl, wo, val, len))
+	if (setsockopt(h->s, wl, wo, val, len)) {
+		/* TCP_MAXSEG は Windows では読むだけ。Linux は付けられる (pasta が付ける) ので、受け付けて何もしない */
+		if (wl == IPPROTO_TCP && wo == TCP_MAXSEG)
+			return 0;
 		return (int)werr();
+	}
+	return 0;
+}
+
+/*
+ * TCP_INFO (Linux の struct tcp_info。6.12 で 248 バイト)。Windows の SIO_TCP_INFO (TCP_INFO_v0。Windows 10 1703 から) で
+ * 分かるものを埋め、ほかは 0 にする。pasta (passt。Podman 5 の rootless の既定のネットワーク) は外への接続のたびに読み、
+ * 失敗すると接続を閉じていた。pasta が使うのは tcpi_bytes_acked (コンテナのデータに返す ACK)、tcpi_snd_wnd、
+ * tcpi_snd_mss、tcpi_snd_wscale、tcpi_min_rtt。窓の大きさの倍率 (wscale) は Windows が教えないので 0
+ */
+struct win_tcp_info_v0 { /* mstcpip.h の TCP_INFO_v0 (MinGW のヘッダには無い) */
+	int State;
+	ULONG Mss;
+	ULONG64 ConnectionTimeMs;
+	BOOLEAN TimestampsEnabled;
+	ULONG RttUs, MinRttUs, BytesInFlight, Cwnd, SndWnd, RcvWnd, RcvBuf;
+	ULONG64 BytesOut, BytesIn;
+	ULONG BytesReordered, BytesRetrans, FastRetrans, DupAcksIn, TimeoutEpisodes;
+	UCHAR SynRetrans;
+};
+
+static void put32(unsigned char *p, unsigned long long v)
+{
+	unsigned int x = (unsigned int)v;
+	memcpy(p, &x, 4);
+}
+
+static int tcp_info(struct hsock *h, void *val, int *len)
+{
+	/* Windows の TCPSTATE (CLOSED、LISTEN、SYN_SENT、…、TIME_WAIT) から Linux の TCP_* へ */
+	static const unsigned char st[] = {7, 10, 2, 3, 1, 4, 5, 8, 11, 9, 6};
+	unsigned char li[248];
+	struct win_tcp_info_v0 w;
+	DWORD ver = 0, got = 0;
+	memset(li, 0, sizeof li);
+	memset(&w, 0, sizeof w);
+	if (*len < 0)
+		return -LE_INVAL;
+	if (!WSAIoctl(h->s, SIO_TCP_INFO, &ver, sizeof ver, &w, sizeof w, &got, NULL, NULL) &&
+	    got >= offsetof(struct win_tcp_info_v0, SynRetrans)) {
+		unsigned long long acked = w.BytesOut > w.BytesInFlight ? w.BytesOut - w.BytesInFlight : 0;
+		li[0] = w.State >= 0 && w.State < (int)sizeof st ? st[w.State] : 7; /* tcpi_state */
+		li[5] = w.TimestampsEnabled ? 1 : 0;                                /* tcpi_options: TCPI_OPT_TIMESTAMPS */
+		put32(li + 16, w.Mss);                                              /* tcpi_snd_mss */
+		put32(li + 20, w.Mss);                                              /* tcpi_rcv_mss */
+		put32(li + 60, w.Mss ? w.Mss + (h->family == AF_INET6 ? 60 : 40) : 0); /* tcpi_pmtu */
+		put32(li + 68, w.RttUs);                                            /* tcpi_rtt */
+		put32(li + 80, w.Mss ? w.Cwnd / w.Mss : 0);                         /* tcpi_snd_cwnd (セグメントの数) */
+		put32(li + 84, w.Mss);                                              /* tcpi_advmss */
+		put32(li + 100, w.FastRetrans + w.TimeoutEpisodes);                 /* tcpi_total_retrans */
+		memcpy(li + 120, &acked, 8);                                        /* tcpi_bytes_acked */
+		memcpy(li + 128, &w.BytesIn, 8);                                    /* tcpi_bytes_received */
+		put32(li + 148, w.MinRttUs);                                        /* tcpi_min_rtt */
+		memcpy(li + 200, &w.BytesOut, 8);                                   /* tcpi_bytes_sent */
+		unsigned long long re = w.BytesRetrans;
+		memcpy(li + 208, &re, 8);                                           /* tcpi_bytes_retrans */
+		put32(li + 228, w.SndWnd);                                          /* tcpi_snd_wnd */
+		put32(li + 232, w.RcvWnd);                                          /* tcpi_rcv_wnd */
+	} else {
+		/* つないでいない (Windows は SIO_TCP_INFO を断る) */
+		li[0] = h->listening ? 10 /* TCP_LISTEN */ : 7 /* TCP_CLOSE */;
+	}
+	if (*len > (int)sizeof li)
+		*len = sizeof li;
+	memcpy(val, li, *len);
 	return 0;
 }
 
@@ -1157,6 +1312,15 @@ static int hs_getsockopt(long long hd, int level, int opt, void *val, int *len)
 	if (h->family == AF_INET && level != LX_SOL_SOCKET && level != IPPROTO_IP &&
 	    level != (h->type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP))
 		return -LE_OPNOTSUPP;
+	if (level == IPPROTO_TCP && opt == 11 /* TCP_INFO */ && h->type == SOCK_STREAM)
+		return tcp_info(h, val, len);
+	if (((level == IPPROTO_IP && opt == 8) || (level == IPPROTO_IPV6 && opt == 49)) && h->type == SOCK_DGRAM) {
+		int v = h->pktinfo;
+		if (*len > 4)
+			*len = 4;
+		memcpy(val, &v, *len);
+		return 0;
+	}
 	int m = map_opt(h, level, opt, &wl, &wo);
 	if (m != 0) {
 		if (m < 0)
@@ -1274,7 +1438,17 @@ static int hs_recv_ttl(long long hd)
 	return h->icmp ? h->last_ttl : -1;
 }
 
+/* 最後に受け取ったデータグラムの宛先 (IP_PKTINFO / IPV6_PKTINFO の制御データ。カーネルが聞く) */
+static int hs_recv_dst(long long hd, void *addr, int len)
+{
+	struct hsock *h = H(hd);
+	if (h->icmp || !h->last_dst_ok)
+		return -LE_NOPROTOOPT;
+	return addr_to_lx(&h->last_dst, addr, len);
+}
+
 static struct lkl_hostsock_ops ops = {
+	.recv_dst = hs_recv_dst,
 	.recv_ttl = hs_recv_ttl,
 	.init = hs_init,
 	.socket = hs_socket,

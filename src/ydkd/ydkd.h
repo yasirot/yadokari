@@ -92,6 +92,8 @@ int host0_drain_signals(void);
 
 /* serve.c: ydkd serve / service ... */
 int serve_command(int argc, char **argv);
+/* upper.c: ydkd upper reset|commit ... (/ に重ねる上の層を空にする、下の層に書き込む) */
+int upper_command(int argc, char **argv);
 /* split.c: broker とカーネル側に分ける (docs/ydkd-split.md)。split_broker はカーネル側を起動して終わりを待ち、その
  * 終了コードを返す。split_kernel_start はカーネル側で、broker のハンドル (--kernel の値) を見張り始める */
 int split_broker(const char *const *args, int nargs, HANDLE *inherit, int ninherit, int net);
@@ -138,6 +140,10 @@ SECURITY_ATTRIBUTES *pipe_user_sa(void);
 void sandbox_set(int on, int gpu);
 /* ydk.conf の native_gpu: Linux のプログラムに Windows の d3d12.dll を直接呼ばせる (トークンを UWP の形にする。sandbox.c) */
 void sandbox_set_native_gpu(int on);
+/* ydk.conf の kvm: ydkproc に WHP を使わせる (/dev/kvm。トークンを native_gpu の形にし、能力 hypervisorPlatform を足す。
+ * YDK_KVM で知らせる)。sandbox_whp_present は WHP の DLL を読めてハイパーバイザーがあるか (ydkd で確かめる) */
+void sandbox_set_kvm(int on);
+int sandbox_whp_present(void);
 int sandbox_start(HANDLE job);
 DWORD64 sandbox_mitigation(void);
 /* 分けたとき: ydkproc の記述子と既定の DACL にカーネル側の SID を足す (sandbox_start の前に)。カーネル側のトークンを作る */
@@ -145,6 +151,9 @@ void sandbox_split_sids(const char *inst, const char *kpkg);
 int sandbox_kernel_tokens(const char *inst, HANDLE *primary, HANDLE *init, PSID *pkg, char *pkgstr, size_t n,
 			  SID_AND_ATTRIBUTES *caps, DWORD ncaps);
 const SECURITY_CAPABILITIES *sandbox_caps(void);
+/* ふつうの ydkproc (GUI でないもの) に付ける AppContainer と能力 (kvm のときは hypervisorPlatform も)。閉じ込めが有効で
+ * なければ NULL */
+const SECURITY_CAPABILITIES *sandbox_proc_caps(void);
 BOOL sandbox_create_process(const char *exe, char *cmd, DWORD flags, STARTUPINFOA *si, PROCESS_INFORMATION *pi);
 /* win32-rail の GUI の ydkproc: ユーザーのデスクトップ (WinSta0\Default) に置き、win32k を切らない。トークンは
  * 制限の SID の無いもの (IME のため。ログオンの SID は有効。Low と AppContainer は同じ)。ジョブは別 (server.c の gui_job) で、
@@ -158,6 +167,8 @@ int session_run_detached(const char *cmd);
 int session_run_system(const char *cmd, const char *const *envs);
 /* ホストの ydk.conf の env = 名前=値。セッションのプロセスに足す (同じ名前は置き換える。ydk -e が優先) */
 int session_add_env(const char *kv);
+/* ydk.conf の upper を --no-upper で外して動いている。LKC_F_NOUPPER の無いセッションを断る (lkc.h) */
+void session_set_upper_skipped(int on);
 /* Linux 側の /etc/ydk.conf を読む ([user] default を覚える)。[boot] command を返す (malloc。無ければ NULL) */
 char *session_linux_conf(void);
 /* main の wait4 が受け取ったプロセスの終了を知らせる */

@@ -138,11 +138,44 @@ struct fsec {
 	int disk;
 	HANDLE file;
 	volatile LONG dstale;
+	/*
+	 * 作ってリストに入れたが、まだ中身を読んでいる (file_section がロックの外で読む)。同じファイルを写す file_section は
+	 * 読み終わるのを待ち (fsec_cv)、fsec_gc と file_remap は触らない。読む間のファイルへの write は shm_file_written が
+	 * ビューにコピーする (file-cache の写しなら dstale にする)
+	 */
+	int loading;
+	/*
+	 * ロックの外で使っている数 (fsec_writeback が I/O の間、書き戻す区画と、借りた参照の持ち主に付ける)。付いている間は
+	 * 捨てず (fsec_gc、shm_file_cache_flush)、ref も手放さない (差し替えた古い参照は drop に積み、外れたときに手放す)
+	 */
+	int pin;
+	long long *drop;
+	int ndrop;
+	/* 誰も写していないときに全部書き戻せた (fsec_gc が同じ区画を書き戻し直さないため)。ハンドルを渡したら 0 */
+	int wbdone;
 };
+/*
+ * fsec_lock を持ったまま、ユーザーのファイルに LKL の syscall (読み書き、開き直し、statfs) を出さない。FUSE のファイルなら
+ * その syscall は FUSE のデーモン (Linux のプロセス) の返事を待つが、デーモンの read や write も shm_file_reading と
+ * shm_file_written でこのロックを取るので、待ち合って止まる (fuse-overlayfs のコンテナで exec すると全体が止まった)。
+ * 読み書きの間は、区画に loading か pin を付けてロックを手放す
+ */
 static struct fsec *fsecs;
 static SRWLOCK fsec_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE fsec_cv = CONDITION_VARIABLE_INIT; /* loading が外れた */
 /* 区画の数、そのうち書き込める写像があったものの数、ファイルの参照を持つものの数、MAP_SHARED で写されたものの数 */
 static volatile LONG nfsec, nwfsec, nfref, nsfsec;
+/*
+ * shm_file_written が走った回数を、ファイルの鍵で 64 の組に分けて数える。ロックの外でファイルを読んで区画に入れるもの
+ * (file_section の読み込み、shm_file_written の読み直し) は、読む間にその組の write が走ったら読み直す (読んだ古い中身が、
+ * 後の write のコピーより後に入らないように。FUSE の READ の返事は、後から来た WRITE より遅れることがある)
+ */
+static volatile LONG64 fsec_wseq[64];
+
+static volatile LONG64 *wseq_of(const struct fkey *k)
+{
+	return &fsec_wseq[(k->ino ^ (k->ino >> 6) ^ k->dev) & 63];
+}
 
 #define HOST_FILE_HOLD 0
 #define HOST_FILE_RELEASE 1
@@ -161,6 +194,7 @@ static long long host_file(int op, long long arg, void *buf, u64 len, u64 pos)
 static void fsec_set_writable(struct fsec *f)
 {
 	f->ch_ok = 0;
+	f->wbdone = 0;
 	if (!f->writable) {
 		f->writable = 1;
 		InterlockedIncrement(&nwfsec);
@@ -415,6 +449,7 @@ static void fsec_free(struct fsec **p)
 		InterlockedDecrement(&nwfsec);
 	if (f->shared)
 		InterlockedDecrement(&nsfsec);
+	free(f->drop); /* pin の無いものしか捨てないので空 */
 	free(f->path);
 	free(f);
 	InterlockedDecrement(&nfsec);
@@ -429,28 +464,71 @@ static void fsec_unkeep(struct fsec *f)
 	}
 }
 
+/* 区画 f の参照 r を手放す。f に pin が付いていれば (ロックの外で使っているかもしれない)、外れるまで延ばす。
+ * fsec_lock (排他) の下で */
+static void fsec_release_ref(struct fsec *f, long long r)
+{
+	if (f->pin) {
+		long long *d = realloc(f->drop, (size_t)(f->ndrop + 1) * sizeof *d);
+		if (d) {
+			f->drop = d;
+			d[f->ndrop++] = r;
+		}
+		return; /* 積めなければ漏らす (使っている途中で手放すよりよい) */
+	}
+	host_file(HOST_FILE_RELEASE, r, NULL, 0, 0);
+}
+
+/* fsec_lock (排他) の下で */
+static void fsec_unpin(struct fsec *f)
+{
+	if (--f->pin || !f->ndrop)
+		return;
+	for (int i = 0; i < f->ndrop; i++)
+		host_file(HOST_FILE_RELEASE, f->drop[i], NULL, 0, 0);
+	free(f->drop);
+	f->drop = NULL;
+	f->ndrop = 0;
+}
+
 /*
  * 区画を渡すときに、fd のファイルを LKL に開いたまま持たせる (まだ持っていなければ。file_section)。hostfs は除く
  * (上の「ファイル」)。古い lkl.dll (host_file が無い) では持たず、パスで書き戻す。w は fd が書ける (O_RDWR) か。
  * 読むだけの fd から持った参照は、書ける fd が来たらその参照に替える (HOST_FILE_HOLD は fd と同じ開き方で開くので、
- * 読むだけの参照では書き戻せない。Python の test_mmap は読むだけの写像を残したまま書ける写像を作る)。fsec_lock (排他) の下で
+ * 読むだけの参照では書き戻せない。Python の test_mmap は読むだけの写像を残したまま書ける写像を作る)。
+ * 持つかどうかを fsec_need_ref で見て (ロックの下)、fsec_take_ref で取り (ロックの外。LKL がファイルを開き直すので、
+ * FUSE なら OPEN を頼む)、fsec_set_ref で区画に付ける (ロックの下)
  */
-static void fsec_hold(struct fsec *f, long long fd, int w)
+static int fsec_need_ref(const struct fsec *f, int w)
 {
-	if (f->ref && (f->ref_w || !w))
-		return;
-	u64 st[16]; /* struct statfs。f_type が先頭 */
-	if (S6(__lkl__NR_fstatfs, fd, (long long)st, 0, 0, 0, 0) < 0 || (u32)st[0] == HOSTFS_MAGIC)
-		return;
+	return !f->ref || (w && !f->ref_w);
+}
+
+static long long fsec_take_ref(long long fd, int hostfs)
+{
+	if (hostfs)
+		return 0;
 	long long r = host_file(HOST_FILE_HOLD, fd, NULL, 0, 0);
 	if (r <= 0) {
-		static int warned;
-		if (!warned++)
+		static volatile LONG warned;
+		if (!InterlockedExchange(&warned, 1))
 			lkr_log("ファイルの参照を持てません (%lld)。書き戻しはパスで開き直します", r);
+		return 0;
+	}
+	return r;
+}
+
+/* fsec_lock (排他) の下で。要らなくなった r (ほかのスレッドが先に付けた) は手放す */
+static void fsec_set_ref(struct fsec *f, long long r, int w)
+{
+	if (!r)
+		return;
+	if (!fsec_need_ref(f, w)) {
+		host_file(HOST_FILE_RELEASE, r, NULL, 0, 0);
 		return;
 	}
 	if (f->ref)
-		host_file(HOST_FILE_RELEASE, f->ref, NULL, 0, 0);
+		fsec_release_ref(f, f->ref);
 	else if (InterlockedIncrement(&nfref) == 1)
 		shm_gc_start();
 	f->ref = r;
@@ -460,33 +538,36 @@ static void fsec_hold(struct fsec *f, long long fd, int w)
 /*
  * ydkproc が誰も持っていない区画を捨てる (書き込める写像があったなら先に書き戻す)。区画を作るとき、munmap で
  * 最後の写像が外れたとき (file_sync)、ファイルの参照がある間は 1 秒ごと (shm_gc_thread) に走る。参照を早く
- * 手放さないと、ファイルのあるファイルシステムを umount できない。fsec_lock (排他) の下で
+ * 手放さないと、ファイルのあるファイルシステムを umount できない。fsec_lock (排他) の下で。書き戻す間はロックを手放す
+ * (fsec_writeback) ので、その後は頭からたどり直す (書き戻した区画は wbdone か kept になり、次は書き戻さない)
  */
 static void fsec_gc(void)
 {
 	u64 now = GetTickCount64();
+again:
 	for (struct fsec **p = &fsecs; *p;) {
 		struct fsec *f = *p;
+		if (f->loading || f->pin) {
+			p = &f->next;
+			continue;
+		}
 		if (handle_count(f->h) > 1) {
 			fsec_unkeep(f);
 			fsec_uncache(f);
 			p = &f->next;
 			continue;
 		}
-		if (f->writable && !fsec_newer(f)) {
+		if (f->writable && !f->wbdone && !fsec_newer(f)) {
 			if (f->kept && now - f->checked < KEPT_CHECK_MS) {
 				p = &f->next;
 				continue;
 			}
 			f->checked = now;
-			if (fsec_writeback(f, 0, f->size) != 1) {
-				if (!f->kept) {
-					f->kept = ++kept_seq;
-					kept_bytes += f->size;
-				}
-				p = &f->next;
-				continue;
+			if (fsec_writeback(f, 0, f->size) != 1 && !f->kept) {
+				f->kept = ++kept_seq;
+				kept_bytes += f->size;
 			}
+			goto again;
 		}
 		/* 読むだけの区画は少しの間残す (FCACHE) */
 		if (fcache_keep(f, now)) {
@@ -498,7 +579,7 @@ static void fsec_gc(void)
 	while (kept_bytes > KEPT_MAX) {
 		struct fsec **old = NULL;
 		for (struct fsec **p = &fsecs; *p; p = &(*p)->next)
-			if ((*p)->kept && (!old || (*p)->kept < (*old)->kept))
+			if ((*p)->kept && !(*p)->pin && !(*p)->loading && (!old || (*p)->kept < (*old)->kept))
 				old = p;
 		if (!old)
 			break;
@@ -533,7 +614,7 @@ void shm_file_cache_flush(void)
 	AcquireSRWLockExclusive(&fsec_lock);
 	fsec_gc();
 	for (struct fsec **p = &fsecs; *p;) {
-		if ((*p)->cached && handle_count((*p)->h) <= 1)
+		if ((*p)->cached && !(*p)->pin && !(*p)->loading && handle_count((*p)->h) <= 1)
 			fsec_free(p);
 		else
 			p = &(*p)->next;
@@ -580,8 +661,8 @@ static int read_file(long long fd, u8 *dst, u64 off, u64 n, struct chash *ch)
  * MAP_SHARED や書ける写像の区画があれば今まで通り (書き込みを区画にコピーする道に乗せる)
  */
 #define FC_MIN (256ull << 10)
+#define FC_BUF (1u << 20) /* 読んだ中身を書くまでの置き場の大きさ */
 static char fc_dir[MAX_PATH];
-static u8 fc_buf[1 << 20]; /* 読んだ中身を書くまでの置き場。fsec_lock (排他) の下でだけ使う */
 
 void shm_set_file_cache(const char *dir)
 {
@@ -608,13 +689,10 @@ void shm_set_file_cache(const char *dir)
 		lkr_log("file-cache の前の写しを %d 個消しました (%s)", n, fc_dir);
 }
 
-/* ディスクのファイルシステムか (statfs の f_type)。ramfs (memfd、tmpfs)、/proc などの写しは置かない */
-static int fc_fs_ok(long long fd)
+/* ディスクのファイルシステムか (statfs の f_type。取れなければ 0)。ramfs (memfd、tmpfs)、/proc、FUSE などの写しは置かない */
+static int fc_fs_ok(u32 fstype)
 {
-	u64 st[16]; /* struct statfs。f_type が先頭 */
-	if (S6(__lkl__NR_fstatfs, fd, (long long)st, 0, 0, 0, 0) < 0)
-		return 0;
-	switch ((u32)st[0]) {
+	switch (fstype) {
 	case 0xEF53:     /* ext2、ext3、ext4 */
 	case 0x794c7630: /* overlayfs */
 	case 0xE0F5E1E2: /* erofs */
@@ -628,28 +706,33 @@ static int fc_fs_ok(long long fd)
 }
 
 /* f (鍵と racy は決めたもの) の写しを file-cache に置くか。fsec_lock (排他) の下で */
-static int fc_usable(const struct fsec *f, long long fd, u64 fsize)
+static int fc_usable(const struct fsec *f, u32 fstype, u64 fsize)
 {
 	if (!fc_dir[0] || split_is_kernel() || f->racy || fsize < FC_MIN)
 		return 0;
 	for (const struct fsec *g = fsecs; g; g = g->next)
 		if (same_key(&g->k, &f->k) && (g->shared || g->writable))
 			return 0;
-	return fc_fs_ok(fd);
+	return fc_fs_ok(fstype);
 }
 
 /*
  * f の写しを file-cache のファイルに作る: fd のファイルの [0, fsize) を読んで書き、want バイトに延ばし (先は 0)、そのファイルを
- * 写す区画を f->h に置く。ch が NULL でなければ読んだ中身をハッシュに足す。全部読めたら 1、途中で終わったら 0 (残りは 0)、
- * 作れなければ -1 (何も残さない。呼ぶ側はページファイルの区画にする)。fsec_lock (排他) の下で
+ * 写す区画を返す (*file はそのファイル)。ch が NULL でなければ読んだ中身をハッシュに足す。*full は全部読めたら 1、途中で
+ * 終わったら 0 (残りは 0)。作れなければ NULL (何も残さない。呼ぶ側はページファイルの区画にする)。fsec_lock の外で
+ * (f は loading で、鍵と世代は変わらない)
  */
-static int fc_create(struct fsec *f, long long fd, u64 want, u64 fsize, struct chash *ch)
+static HANDLE fc_create(const struct fsec *f, long long fd, u64 want, u64 fsize, struct chash *ch, HANDLE *file,
+			int *full)
 {
 	char path[MAX_PATH + 96];
 	if (snprintf(path, sizeof path, "%s\\ydkd-fc-%lu-%llx-%llx-%llx-%x-%d", fc_dir, GetCurrentProcessId(),
 		     (unsigned long long)f->k.dev, (unsigned long long)f->k.ino, (unsigned long long)f->k.bt, f->k.btn,
 		     f->gen) >= (int)sizeof path)
-		return -1;
+		return NULL;
+	u8 *buf = malloc(FC_BUF);
+	if (!buf)
+		return NULL;
 	/* 実行の権限は ydkproc が実行で写すため。FILE_ATTRIBUTE_TEMPORARY は付けない (書いたページがディスクに書かれず、
 	 * 捨てられないまま残る)。FILE_FLAG_DELETE_ON_CLOSE も使わない (写している区画があるうちに消すことになる。消すのは
 	 * fsec_free で、どの ydkproc も区画を持たなくなってから) */
@@ -659,27 +742,29 @@ static int fc_create(struct fsec *f, long long fd, u64 want, u64 fsize, struct c
 		static volatile LONG logged;
 		if (InterlockedIncrement(&logged) <= 5)
 			lkr_log("file-cache に写しを作れません (%s、err %lu)。ページファイルの区画にします", path, GetLastError());
-		return -1;
+		free(buf);
+		return NULL;
 	}
 	u64 done = 0;
 	int ok = 1;
 	while (done < fsize) {
-		u64 c = fsize - done < sizeof fc_buf ? fsize - done : sizeof fc_buf;
-		long long k = S6(__lkl__NR_pread64, fd, (long long)fc_buf, (long long)c, (long long)done, 0, 0);
+		u64 c = fsize - done < FC_BUF ? fsize - done : FC_BUF;
+		long long k = S6(__lkl__NR_pread64, fd, (long long)buf, (long long)c, (long long)done, 0, 0);
 		if (k <= 0)
 			break; /* 縮んだ: 残りは 0 (下で延ばす) */
 		if (ch)
-			ch_update(ch, fc_buf, (u64)k);
+			ch_update(ch, buf, (u64)k);
 		OVERLAPPED ov = {0};
 		ov.Offset = (DWORD)done;
 		ov.OffsetHigh = (DWORD)(done >> 32);
 		DWORD wr = 0;
-		if (!WriteFile(h, fc_buf, (DWORD)k, &wr, &ov) || wr != (DWORD)k) {
+		if (!WriteFile(h, buf, (DWORD)k, &wr, &ov) || wr != (DWORD)k) {
 			ok = 0;
 			break;
 		}
 		done += (u64)k;
 	}
+	free(buf);
 	FILE_END_OF_FILE_INFO eof;
 	eof.EndOfFile.QuadPart = (LONGLONG)want;
 	HANDLE s = NULL;
@@ -693,15 +778,14 @@ static int fc_create(struct fsec *f, long long fd, u64 want, u64 fsize, struct c
 		FILE_DISPOSITION_INFO di = {TRUE};
 		SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di);
 		CloseHandle(h);
-		return -1;
+		return NULL;
 	}
 	static volatile LONG told;
 	if (!InterlockedExchange(&told, 1))
 		lkr_log("読むだけの MAP_PRIVATE に写すファイルの写しを %s に置きます (file-cache)", fc_dir);
-	f->h = s;
-	f->file = h;
-	f->disk = 1;
-	return done == fsize;
+	*file = h;
+	*full = done == fsize;
+	return s;
 }
 
 static u64 fsec_gid(const struct fsec *f)
@@ -720,7 +804,7 @@ static u64 fsec_gid(const struct fsec *f)
  */
 static long long reopen_by_key(const struct fkey *k, int flags)
 {
-	static u8 buf[8192]; /* getdents64 の作業場所。fsec_lock (排他) の下でだけ使う */
+	u8 buf[8192]; /* getdents64 の作業場所 */
 	long long dfd = S6(__lkl__NR_openat, LKL_AT_FDCWD, (long long)"/proc/self/fd",
 			   LKL_O_RDONLY | 0200000 /* DIRECTORY */ | 02000000, 0, 0, 0);
 	if (dfd < 0)
@@ -779,21 +863,22 @@ static long long wb_pwrite(const struct wb_io *io, const void *buf, u64 n, u64 p
 
 /*
  * 参照の無いファイル (hostfs) を開き直す。区画を作ったときのパスか、呼んだサーバースレッドのタスクの fd から
- * (そのタスクの権限で)。書くためには開けなければ、読めるなら比べるだけ (*ro)。開けなければ負
+ * (そのタスクの権限で)。書くためには開けなければ、読めるなら比べるだけ (*ro)。開けなければ負。fd から見つけたときは、
+ * 次から使う名前を *newpath に返す (区画の path に入れるのは呼ぶ側がロックの下で)。fsec_lock の外で
  */
-static long long fsec_reopen(struct fsec *f, u64 *fsize, int *ro)
+static long long fsec_reopen(const struct fkey *key, const char *path, u64 *fsize, int *ro, char **newpath)
 {
-	long long fd = f->path ? open_same(f->path, LKL_O_RDWR, &f->k, fsize) : -1;
+	long long fd = path ? open_same(path, LKL_O_RDWR, key, fsize) : -1;
 	if (fd >= 0)
 		return fd;
 	/* パスが無い・消えた・別のファイルになった: fd から探す。見つかったら、次からはその名前を使う */
-	fd = reopen_by_key(&f->k, LKL_O_RDWR);
+	fd = reopen_by_key(key, LKL_O_RDWR);
 	if (fd < 0) {
 		*ro = 1;
-		fd = f->path ? open_same(f->path, LKL_O_RDONLY, &f->k, fsize) : -1;
+		fd = path ? open_same(path, LKL_O_RDONLY, key, fsize) : -1;
 		if (fd >= 0)
 			return fd;
-		fd = reopen_by_key(&f->k, LKL_O_RDONLY);
+		fd = reopen_by_key(key, LKL_O_RDONLY);
 	}
 	struct fkey k;
 	if (fd < 0 || file_key(fd, NULL, &k, fsize) < 0) {
@@ -806,85 +891,153 @@ static long long fsec_reopen(struct fsec *f, u64 *fsize, int *ro)
 	long long tl = S6(__lkl__NR_readlinkat, LKL_AT_FDCWD, (long long)lpath, (long long)target, sizeof target - 1, 0, 0);
 	if (tl > 0 && target[0] == '/') {
 		target[tl] = 0;
-		if (!strstr(target, " (deleted)")) {
-			free(f->path);
-			f->path = _strdup(target);
-		}
+		if (!strstr(target, " (deleted)"))
+			*newpath = _strdup(target);
 	}
 	return fd;
 }
+
+/* 書き戻したページの範囲 (fsec_writeback がロックを取り直してから、ほかの世代にコピーする) */
+struct wb_span {
+	u64 pos, len;
+};
 
 /*
  * 区画 f の [off, off + len) で、ファイルと違うページをファイルに書く (ファイルの終わりより先は書かない。
  * Linux でもファイルの終わりを越えた写像への書き込みは残らない)。書いたページは同じファイルのほかの世代にも
  * コピーする。ファイルの参照は f のものか、同じファイルのほかの世代のもの (mremap で書けるようになった世代は持たない)。
  * 戻り値: 書き戻した後、[off, off + len) のファイルの中身が区画と同じなら 1。開けない、または書けないページが
- * あれば 0 (写像に書いた内容は区画にしか無い)。fsec_lock (排他) の下で
+ * あれば 0 (写像に書いた内容は区画にしか無い)。
+ * fsec_lock (排他) を持って呼ぶ。ファイルの読み書きの間はロックを手放す (上の fsec_lock の注釈) ので、戻ったときには
+ * ほかの区画が増えたり消えたりしているかもしれない (f は pin を付けているので残る)。その間も、f と借りた参照の持ち主には
+ * pin を付けておき、捨てられず参照も手放されない
  */
 static int fsec_writeback(struct fsec *f, u64 off, u64 len)
 {
 	/* 同じファイルの世代の中で書ける参照を先に使う (読むだけの参照しか無ければ、書けずに比べるだけになる) */
-	struct wb_io io = {f->ref_w ? f->ref : 0, -1};
-	for (int pass = 0; pass < 2 && !io.ref; pass++)
-		for (struct fsec *g = fsecs; g && !io.ref; g = g->next)
+	struct fsec *rf = f->ref && f->ref_w ? f : NULL;
+	for (int pass = 0; pass < 2 && !rf; pass++)
+		for (struct fsec *g = fsecs; g && !rf; g = g->next)
 			if (g->ref && (pass || g->ref_w) && same_key(&g->k, &f->k))
-				io.ref = g->ref;
+				rf = g;
+	struct wb_io io = {rf ? rf->ref : 0, -1};
+	struct fkey key = f->k;
+	char *path = f->path ? _strdup(f->path) : NULL, *newpath = NULL;
+	u8 *view = f->view;
+	u64 size = f->size;
+	/* 誰も写していない (ydkproc はビューに書けない) ときに全部書き戻せたら、もう書き戻さなくてよい (wbdone) */
+	int idle = handle_count(f->h) <= 1;
+	f->pin++;
+	if (rf && rf != f)
+		rf->pin++;
+	ReleaseSRWLockExclusive(&fsec_lock);
+
 	u64 fsize = 0;
 	int ro = 0; /* 書けない (読んで比べるだけ) */
+	u64 written = 0, failed = 0;
+	struct wb_span *spans = NULL;
+	size_t nspan = 0, cap = 0;
+	u64 lo = ~0ull, hi = 0;
+	int over = 0;
+	u8 *buf = malloc(1 << 16);
 	long long sz = io.ref ? host_file(HOST_FILE_SIZE, io.ref, NULL, 0, 0) : -1;
 	if (sz >= 0) {
 		fsize = (u64)sz;
 	} else {
 		io.ref = 0;
-		io.fd = fsec_reopen(f, &fsize, &ro);
-		if (io.fd < 0) {
-			if (lkr_verbose)
-				lkr_log("書き戻せません: %s を開けません", f->path ? f->path : "(パス無し)");
-			return 0;
-		}
+		io.fd = fsec_reopen(&key, path, &fsize, &ro, &newpath);
 	}
-	u64 end = off + len;
-	if (end > fsize)
-		end = fsize;
-	if (end > f->size)
-		end = f->size;
-	off &= ~(u64)4095;
-	static u8 buf[1 << 16]; /* fsec_lock (排他) の下でだけ使う */
-	u64 written = 0, failed = 0;
-	for (u64 pos = off; pos < end;) {
-		u64 n = end - pos < sizeof buf ? end - pos : sizeof buf;
-		long long got = wb_pread(&io, buf, n, pos);
-		if (got < 0) {
-			failed += end - pos;
-			break;
-		}
-		if ((u64)got < n)
-			memset(buf + got, 0, n - got);
-		for (u64 q = 0; q < n; q += 4096) {
-			u64 c = n - q < 4096 ? n - q : 4096;
-			if (!memcmp(buf + q, f->view + pos + q, c))
-				continue;
-			if (ro || wb_pwrite(&io, f->view + pos + q, c, pos + q) != (long long)c) {
-				failed += c;
-				continue;
+	if (!buf || (!io.ref && io.fd < 0)) {
+		if (lkr_verbose)
+			lkr_log("書き戻せません: %s を%s", path ? path : "(パス無し)", buf ? "開けません" : "書き戻す場所がありません");
+		failed = 1;
+	} else {
+		u64 end = off + len;
+		if (end > fsize)
+			end = fsize;
+		if (end > size)
+			end = size;
+		off &= ~(u64)4095;
+		for (u64 pos = off; pos < end;) {
+			u64 n = end - pos < (1 << 16) ? end - pos : (1 << 16);
+			long long got = wb_pread(&io, buf, n, pos);
+			if (got < 0) {
+				failed += end - pos;
+				break;
 			}
-			written += c;
-			for (struct fsec *g = fsecs; g; g = g->next) {
-				if (g == f || !same_key(&g->k, &f->k))
+			if ((u64)got < n)
+				memset(buf + got, 0, n - got);
+			for (u64 q = 0; q < n; q += 4096) {
+				u64 c = n - q < 4096 ? n - q : 4096;
+				if (!memcmp(buf + q, view + pos + q, c))
 					continue;
-				if (g->disk)
-					__atomic_store_n(&g->dstale, 1, __ATOMIC_RELAXED);
-				else if (pos + q + c <= g->size)
-					memcpy(g->view + pos + q, f->view + pos + q, c);
+				if (ro || wb_pwrite(&io, view + pos + q, c, pos + q) != (long long)c) {
+					failed += c;
+					continue;
+				}
+				written += c;
+				if (pos + q < lo)
+					lo = pos + q;
+				hi = pos + q + c;
+				if (nspan && spans[nspan - 1].pos + spans[nspan - 1].len == pos + q) {
+					spans[nspan - 1].len += c;
+					continue;
+				}
+				if (nspan == cap && !over) {
+					size_t nc = cap ? cap * 2 : 16;
+					struct wb_span *ns = realloc(spans, nc * sizeof *ns);
+					if (ns) {
+						spans = ns;
+						cap = nc;
+					} else {
+						over = 1; /* 覚えきれない: [lo, hi) を全部コピーする */
+					}
+				}
+				if (!over) {
+					spans[nspan].pos = pos + q;
+					spans[nspan].len = c;
+					nspan++;
+				}
 			}
+			pos += n;
 		}
-		pos += n;
 	}
+	struct wb_span one = {lo, hi - lo}, *use = spans;
+	if (over) {
+		use = &one;
+		nspan = written ? 1 : 0;
+	}
+	free(buf);
 	if (io.fd >= 0)
 		S6(__lkl__NR_close, io.fd, 0, 0, 0, 0, 0);
 	if (lkr_verbose && (written || failed))
 		lkr_log("写像への書き込みを %s に書き戻しました (%llu バイト、書けなかった %llu バイト)",
-			f->path ? f->path : "(パス無し)", (unsigned long long)written, (unsigned long long)failed);
+			path ? path : "(パス無し)", (unsigned long long)written, (unsigned long long)failed);
+	free(path);
+
+	AcquireSRWLockExclusive(&fsec_lock);
+	if (newpath) {
+		free(f->path);
+		f->path = newpath;
+	}
+	/* 書いたページを同じファイルのほかの世代にもコピーする (今の f のビューから) */
+	for (size_t i = 0; i < nspan; i++)
+		for (struct fsec *g = fsecs; g; g = g->next) {
+			if (g == f || !same_key(&g->k, &f->k))
+				continue;
+			if (g->disk) {
+				__atomic_store_n(&g->dstale, 1, __ATOMIC_RELAXED);
+			} else if (use[i].pos < g->size) {
+				u64 c = use[i].len < g->size - use[i].pos ? use[i].len : g->size - use[i].pos;
+				memcpy(g->view + use[i].pos, f->view + use[i].pos, c);
+			}
+		}
+	free(spans);
+	if (rf && rf != f)
+		fsec_unpin(rf);
+	fsec_unpin(f);
+	if (!failed && idle && off == 0 && len >= size)
+		f->wbdone = 1;
 	return failed == 0;
 }
 
@@ -894,8 +1047,9 @@ static long long file_sync(u64 gid, u64 off, u64 len)
 	for (struct fsec *f = fsecs; f; f = f->next)
 		if (fsec_gid(f) == gid) {
 			/* file-cache の写しには書ける写像が無い (区画が書き込み時コピーしか許さない)。ydkproc が頼んでも書き戻さない
-			 * (ydkd はビューを持たない) */
-			if (f->disk)
+			 * (ydkd はビューを持たない)。読んでいる途中の世代も書き戻さない (まだ渡していないので、捨てた前の世代と鍵と
+			 * 世代が同じものへの遅れた知らせ。ビューの残りは 0) */
+			if (f->disk || f->loading)
 				break;
 			fsec_set_writable(f);
 			if (!fsec_newer(f))
@@ -954,19 +1108,21 @@ static long long file_remap(struct server *s, u64 gid, u64 need, u64 have, HANDL
 	AcquireSRWLockShared(&fsec_lock);
 	struct fsec *cur = NULL, *best = NULL;
 	for (struct fsec *f = fsecs; f; f = f->next)
-		if (fsec_gid(f) == gid && same_object(mine, f->h))
+		if (!f->loading && fsec_gid(f) == gid && same_object(mine, f->h))
 			cur = f;
 	CloseHandle(mine);
-	/* file-cache の写しは書ける写像には渡さない (区画も書き込み時コピーしか許さない)。書き換えを知った写しも使わない */
+	/* file-cache の写しは書ける写像には渡さない (区画も書き込み時コピーしか許さない)。書き換えを知った写しも使わない。
+	 * 読んでいる途中の世代も渡さない */
 	if (cur)
 		for (struct fsec *f = fsecs; f; f = f->next)
-			if (same_key(&f->k, &cur->k) && f->size >= need && (!best || f->gen > best->gen) &&
+			if (!f->loading && same_key(&f->k, &cur->k) && f->size >= need && (!best || f->gen > best->gen) &&
 			    !(f->disk && ((acc & SECTION_MAP_WRITE) || __atomic_load_n(&f->dstale, __ATOMIC_RELAXED))))
 				best = f;
 	long long r = cur ? -LX_ENOMEM : -LX_EACCES;
 	if (best && acc) {
 		HANDLE p = GetCurrentProcess();
 		if (DuplicateHandle(p, best->h, p, out, acc, FALSE, 0)) {
+			best->wbdone = 0;
 			if (cur->writable && (acc & SECTION_MAP_WRITE))
 				fsec_set_writable(best);
 			if (acc & SECTION_MAP_WRITE)
@@ -1074,11 +1230,15 @@ static long long file_section(long long fd, u64 need, int w, int ro, int direct,
 		return r;
 	long long mt_s = last_mt_s;
 	u32 mt_ns = last_mt_ns;
-	int hostfs = 0;
-	if (ro || fsize >= HFILE_MIN) {
+	/* ファイルシステムの種類 (hostfs、file-cache に置けるか、参照を持つか)。FUSE なら STATFS を頼むので、ロックの前に
+	 * 1 度だけ聞く */
+	u32 fstype = 0;
+	{
 		u64 st[16]; /* struct statfs。f_type が先頭 */
-		hostfs = S6(__lkl__NR_fstatfs, fd, (long long)st, 0, 0, 0, 0) == 0 && (u32)st[0] == HOSTFS_MAGIC;
+		if (S6(__lkl__NR_fstatfs, fd, (long long)st, 0, 0, 0, 0) == 0)
+			fstype = (u32)st[0];
 	}
+	int hostfs = fstype == HOSTFS_MAGIC;
 	if (hostfs && fsize >= HFILE_MIN) {
 		int fit = need <= ((fsize + 4095) & ~4095ull);
 		int can = direct && !w && (ro || acc == 0 /* O_RDONLY */) && fit;
@@ -1099,11 +1259,18 @@ static long long file_section(long long fd, u64 need, int w, int ro, int direct,
 		return -LX_ENOSYS;
 	}
 	AcquireSRWLockExclusive(&fsec_lock);
-	fsec_gc();
-	struct fsec *last = NULL;
-	for (struct fsec *f = fsecs; f; f = f->next)
-		if (same_key(&f->k, &k) && (!last || f->gen > last->gen))
-			last = f;
+	struct fsec *last;
+	for (;;) {
+		fsec_gc();
+		last = NULL;
+		for (struct fsec *f = fsecs; f; f = f->next)
+			if (same_key(&f->k, &k) && (!last || f->gen > last->gen))
+				last = f;
+		/* 読んでいる途中の世代 (いつも一番新しい) があれば、読み終わるのを待って探し直す */
+		if (!last || !last->loading)
+			break;
+		SleepConditionVariableSRW(&fsec_cv, &fsec_lock, INFINITE, 0);
+	}
 	/* MAP_SHARED に使われていない区画は write をコピーしていないので、ファイルが変わっていたら使わない (作り直す。
 	 * 前の世代の中身は引き継がない)。file-cache に置いた写しも、書き換えを知ったら (dstale) 使わない */
 	int stale = last && !last->shared &&
@@ -1144,20 +1311,12 @@ static long long file_section(long long fd, u64 need, int w, int ro, int direct,
 			f->racy = mt_s + 2 > now;
 		}
 		/* ファイル全体を初めから読むときだけ、中身のハッシュを取る (時刻の新しすぎるものは使い回さないので取らない)。
-		 * 使うのは走査の結果をディスクに残すときだけなので、それが開いていて ELF のときだけ */
+		 * 使うのは走査の結果をディスクに残すときだけなので、それが開いていて ELF のときだけ (ELF かはロックの外で見る) */
 		struct chash ch;
-		int hash = !inherit && !f->racy && fsize && fsize <= want && scan_disk_on();
-		if (hash) {
-			u8 magic[4] = {0};
-			hash = S6(__lkl__NR_pread64, fd, (long long)magic, 4, 0, 0, 0) == 4 && !memcmp(magic, "\177ELF", 4);
-		}
-		if (hash)
-			ch_init(&ch);
+		int hash = ro && !inherit && !f->racy && fsize && fsize <= want && scan_disk_on();
+		int usefc = ro && !inherit && fc_usable(f, fstype, fsize);
 		u64 from = 0;
-		int got = ro && !inherit && fc_usable(f, fd, fsize) ? fc_create(f, fd, want, fsize, hash ? &ch : NULL) : -1;
-		if (got < 0) {
-			if (hash)
-				ch_init(&ch); /* fc_create が途中まで足したかもしれない */
+		if (!usefc) {
 			/* 名前は調べるとき用 (名前で開くところは無い)。分けたときのカーネル側は閉じ込められていて名前付きのものを
 			 * 作れないので付けない (docs/ydkd-split.md の「確かめが要ること」の 2) */
 			f->h = new_section(want, split_is_kernel() ? NULL : name);
@@ -1173,25 +1332,106 @@ static long long file_section(long long fd, u64 need, int w, int ro, int direct,
 				from = last->size < want ? last->size : want;
 				memcpy(f->view, last->view, from);
 			}
-			got = fsize > from ? read_file(fd, f->view + from, from, fsize - from, hash ? &ch : NULL) : 1;
+		} else {
+			f->disk = 1; /* 読む間に write が来たら dstale にする (shm_file_written) */
 		}
-		if (!got)
-			hash = 0;
 		f->size = want;
+		/*
+		 * 先にリストに入れてからロックの外で読む (上の fsec_lock の注釈)。読む間のファイルへの write は、shm_file_written が
+		 * このビューにもコピーする (ページキャッシュからのコピーは LKL の中で 1 ページずつ書き込みと前後するので、
+		 * 古い中身が後から上書きすることはない)。MAP_SHARED に使うものは今から shared にして、write をコピーさせる
+		 */
+		f->loading = 1;
+		if (!ro) {
+			f->shared = 1;
+			InterlockedIncrement(&nsfsec);
+		}
+		f->next = fsecs;
+		fsecs = f;
+		InterlockedIncrement(&nfsec);
+		ReleaseSRWLockExclusive(&fsec_lock);
+
+		if (hash) {
+			u8 magic[4] = {0};
+			hash = S6(__lkl__NR_pread64, fd, (long long)magic, 4, 0, 0, 0) == 4 && !memcmp(magic, "\177ELF", 4);
+		}
+		if (hash)
+			ch_init(&ch);
+		int got = -1;
+		HANDLE fch = NULL, fcfile = NULL;
+		if (usefc) {
+			int full = 0;
+			fch = fc_create(f, fd, want, fsize, hash ? &ch : NULL, &fcfile, &full);
+			if (fch)
+				got = full;
+		}
+		if (got < 0 && usefc) {
+			/* file-cache に置けない: ページファイルの区画にする。ビューを付けて disk を外すのはロックの下で (その後の
+			 * write は shm_file_written がビューにコピーし、その前の write は下で読む中身に入っている) */
+			if (hash)
+				ch_init(&ch); /* fc_create が途中まで足したかもしれない */
+			HANDLE h = new_section(want, split_is_kernel() ? NULL : name);
+			u8 *view = h ? MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
+			AcquireSRWLockExclusive(&fsec_lock);
+			if (!view) {
+				if (h)
+					CloseHandle(h);
+				for (struct fsec **p = &fsecs; *p; p = &(*p)->next)
+					if (*p == f) {
+						f->loading = 0;
+						fsec_free(p);
+						break;
+					}
+				WakeAllConditionVariable(&fsec_cv);
+				ReleaseSRWLockExclusive(&fsec_lock);
+				return -LX_ENOMEM;
+			}
+			f->h = h;
+			f->view = view;
+			f->disk = 0;
+			ReleaseSRWLockExclusive(&fsec_lock);
+		}
+		/* 読む間に同じ組の write が走ったら読み直す (wseq_of の注釈。2 度まで) */
+		if (got < 0)
+			for (int t = 0; t < 3; t++) {
+				LONG64 seq = __atomic_load_n(wseq_of(&k), __ATOMIC_SEQ_CST);
+				if (t && hash)
+					ch_init(&ch);
+				got = fsize > from ? read_file(fd, f->view + from, from, fsize - from, hash ? &ch : NULL) : 1;
+				if (__atomic_load_n(wseq_of(&k), __ATOMIC_SEQ_CST) == seq)
+					break;
+			}
 		/* 書き戻すときに開き直すパス (呼んだタスクから見たもの) */
-		char lpath[FD_PATH_LEN], target[LKP_PATH_MAX];
-		snprintf(lpath, sizeof lpath, "/proc/self/fd/%lld", fd);
-		long long tl = S6(__lkl__NR_readlinkat, LKL_AT_FDCWD, (long long)lpath, (long long)target,
-				  sizeof target - 1, 0, 0);
-		if (tl > 0 && target[0] == '/') {
-			target[tl] = 0;
-			if (!strstr(target, " (deleted)"))
-				f->path = _strdup(target);
+		char *fpath = NULL;
+		{
+			char lpath[FD_PATH_LEN], target[LKP_PATH_MAX];
+			snprintf(lpath, sizeof lpath, "/proc/self/fd/%lld", fd);
+			long long tl = S6(__lkl__NR_readlinkat, LKL_AT_FDCWD, (long long)lpath, (long long)target,
+					  sizeof target - 1, 0, 0);
+			if (tl > 0 && target[0] == '/') {
+				target[tl] = 0;
+				if (!strstr(target, " (deleted)"))
+					fpath = _strdup(target);
+			}
 		}
 		/* memory-return: 読んだ分は区画にあるので、LKL のページキャッシュから落とす (二重に持たない。空いたページは
 		 * Windows に返る。boot.c の mem_discard)。汚れたページと ramfs (memfd) のページは落ちない */
 		if (boot_memory_return() && fsize > from)
 			S6(__lkl__NR_fadvise64, fd, (long long)from, (long long)(fsize - from), 4 /* POSIX_FADV_DONTNEED */, 0, 0);
+		/* 区画の参照 (下の注釈)。新しい区画はまだ持っていない */
+		long long nref = fsec_take_ref(fd, hostfs);
+
+		AcquireSRWLockExclusive(&fsec_lock);
+		if (fch) {
+			f->h = fch;
+			f->file = fcfile;
+		}
+		f->path = fpath;
+		if (!got) {
+			/* 途中までしか読めなかった (縮んだ、SIGKILL で止められた): 残りは 0 なので、この写像の後は使い回さない */
+			hash = 0;
+			f->racy = 1;
+		}
 		if (hash) {
 			ch_final(&ch, f->ch);
 			f->ch_ok = 1;
@@ -1199,9 +1439,9 @@ static long long file_section(long long fd, u64 need, int w, int ro, int direct,
 		if (lkr_verbose)
 			lkr_log("ファイルの共有の区画 %s (%llu バイト、ファイル %llu バイト%s)", name, (unsigned long long)want,
 				(unsigned long long)fsize, f->disk ? "、file-cache" : "");
-		f->next = fsecs;
-		fsecs = f;
-		InterlockedIncrement(&nfsec);
+		f->loading = 0;
+		WakeAllConditionVariable(&fsec_cv);
+		fsec_set_ref(f, nref, rw);
 		last = f;
 	}
 	fsec_unkeep(last);
@@ -1211,9 +1451,16 @@ static long long file_section(long long fd, u64 need, int w, int ro, int direct,
 	 * i ノードが使い回され、同じ時刻の刻みに作られた同じ大きさと更新時刻のファイルが、鍵の同じ古い区画 (消したファイルの
 	 * 中身) を受け取った (ext4 の / で 50 回中 43 回。build\ffbench\sec-ino.c)。ほかのユーザーや root のプロセスに偽の中身を
 	 * 読ませられる。Linux の写像もファイルを開いたまま持つ。読むだけの区画で持てなければ (hostfs は ydkproc が頼まない)
-	 * 渡さず、ydkproc は私有のコピーにする
+	 * 渡さず、ydkproc は私有のコピーにする。参照を取るのはロックの外で (fsec_need_ref の注釈)、その間は pin を付けておく
 	 */
-	fsec_hold(last, fd, rw);
+	if (!hostfs && fsec_need_ref(last, rw)) {
+		last->pin++;
+		ReleaseSRWLockExclusive(&fsec_lock);
+		long long nref = fsec_take_ref(fd, hostfs);
+		AcquireSRWLockExclusive(&fsec_lock);
+		fsec_unpin(last);
+		fsec_set_ref(last, nref, rw);
+	}
 	if (ro && !last->ref) {
 		ReleaseSRWLockExclusive(&fsec_lock);
 		return -LX_ENOSYS;
@@ -1230,6 +1477,7 @@ static long long file_section(long long fd, u64 need, int w, int ro, int direct,
 		last->maywrite = 1; /* MAP_SHARED (ro なら rw は 0) に書けるハンドルを渡す */
 	HANDLE cur = GetCurrentProcess();
 	BOOL ok = DuplicateHandle(cur, last->h, cur, out, rw ? 0 : SECTION_RO, FALSE, rw ? DUPLICATE_SAME_ACCESS : 0);
+	last->wbdone = 0;
 	*gid = fsec_gid(last);
 	*size = last->size;
 	*fsz = last->fsz;
@@ -1473,6 +1721,9 @@ void shm_file_written(struct server *s, long long nr, const long long *a, long l
 	u64 fsize;
 	if (file_key(fd, path, &k, &fsize) < 0)
 		return;
+	volatile LONG64 *ws = wseq_of(&k);
+	__atomic_add_fetch(ws, 1, __ATOMIC_SEQ_CST);
+	u64 rend = 0; /* REREAD: 読み直す範囲の終わり (区画のどれかに入る所まで) */
 	AcquireSRWLockShared(&fsec_lock);
 	for (struct fsec *f = fsecs; f; f = f->next) {
 		if (!same_key(&f->k, &k))
@@ -1491,6 +1742,12 @@ void shm_file_written(struct server *s, long long nr, const long long *a, long l
 		if (off >= f->size)
 			continue;
 		u64 n = len < f->size - off ? len : f->size - off;
+		if (how == REREAD) {
+			/* ファイルを読むのはロックの外で (上の fsec_lock の注釈) */
+			if (off + n > rend)
+				rend = off + n;
+			continue;
+		}
 		if (how == DATA) {
 			memcpy(f->view + off, (const void *)a[1], n);
 		} else if (how == IOV) {
@@ -1506,11 +1763,36 @@ void shm_file_written(struct server *s, long long nr, const long long *a, long l
 				memcpy(f->view + off + done, (const void *)base, c);
 				done += c;
 			}
-		} else {
-			read_file(fd, f->view + off, off, n, NULL);
 		}
 	}
 	ReleaseSRWLockShared(&fsec_lock);
+	if (how != REREAD || rend <= off)
+		return;
+	/* 読み直す: 1MB ずつ読んで、その範囲を持つ区画にコピーする (読む間に区画が増えたり消えたりしてもよい。その間の
+	 * write は、それぞれの shm_file_written が後でコピーする) */
+	u8 *buf = malloc(1 << 20);
+	if (!buf)
+		return;
+	for (u64 pos = off; pos < rend;) {
+		u64 c = rend - pos < (1 << 20) ? rend - pos : (1 << 20);
+		/* 読んだ後にほかの write のコピーが先に入ると、古い中身で上書きしてしまう。その間に shm_file_written が
+		 * 走り始めていたら読み直す (何度も重なるなら、そのままコピーする)。コピーは排他で: 確かめた後に走り始めた
+		 * shm_file_written は、ロックを待ってからコピーするので、新しい中身が後に入る */
+		for (int t = 0;; t++) {
+			LONG64 seq = __atomic_load_n(ws, __ATOMIC_SEQ_CST);
+			read_file(fd, buf, pos, c, NULL);
+			AcquireSRWLockExclusive(&fsec_lock);
+			if (t >= 3 || __atomic_load_n(ws, __ATOMIC_SEQ_CST) == seq)
+				break;
+			ReleaseSRWLockExclusive(&fsec_lock);
+		}
+		for (struct fsec *f = fsecs; f; f = f->next)
+			if (!f->disk && same_key(&f->k, &k) && pos < f->size)
+				memcpy(f->view + pos, buf, c < f->size - pos ? c : f->size - pos);
+		ReleaseSRWLockExclusive(&fsec_lock);
+		pos += c;
+	}
+	free(buf);
 }
 
 /* --- SysV ------------------------------------------------------------------------

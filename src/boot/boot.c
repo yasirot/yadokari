@@ -56,6 +56,7 @@ static int win_has_ipv6(void)
 static int remote(void);
 static int wenv_ipv6(void);
 static int gpu_enabled = 1; /* boot_set_gpu */
+static void make_kvm_node(void);
 
 /*
  * lo に「外とつながっている」ことを示す番地を足す。初期のネットワーク名前空間のソケットは hostsock で Windows の
@@ -632,6 +633,180 @@ int boot_add_disk(const char *spec)
 	return 0;
 }
 
+/*
+ * / に重ねる OverlayFS の上の層 (boot_set_upper。ydk.conf の upper)。元の root のイメージは読むだけの下の層に
+ * なる。上の層は ext4 のディスク (upper_path) で、中の upper/ と work/ を使う。upper_on は重ねて起動できた
+ * (boot_upper_active)。
+ * メモリ (tmpfs) には置けない: LKL の tmpfs は ramfs (MMU が無く shmem が入らない) で拡張属性が無く、OverlayFS が
+ * opaque の印を付けられないので、下の層にあるディレクトリを消すと EIO になる
+ */
+static char upper_path[MAX_PATH];
+static int upper_on;
+static struct lkl_disk upper_disk;
+static int upper_id = -1;
+
+int boot_set_upper(const char *spec)
+{
+	upper_path[0] = 0;
+	if (!spec || !*spec)
+		return 0;
+	if (snprintf(upper_path, sizeof upper_path, "%s", spec) >= (int)sizeof upper_path) {
+		upper_path[0] = 0;
+		return -1;
+	}
+	return 0;
+}
+
+int boot_upper_active(void)
+{
+	return upper_on;
+}
+
+/*
+ * 重ねを通さないパス (boot_set_upper_direct。ydk.conf の upper-direct)。上の層のディスクの direct/<パス> を、重ねの中の
+ * 同じパスに bind する。そこへの書き込みは ext4 に直接入るので、Podman や Docker のカーネルの overlay の置き場に使える
+ * (OverlayFS の upperdir は OverlayFS の上に置けない)。上の層の一部なので ydk --reset-upper で一緒に消え、
+ * ydk --commit-upper では書き込まない
+ */
+#define MAX_DIRECT 8
+static char direct[MAX_DIRECT][256];
+static int ndirect;
+
+int boot_set_upper_direct(const char *list)
+{
+	char buf[MAX_DIRECT * 256 + 64];
+	ndirect = 0;
+	if (!list)
+		return 0;
+	if (snprintf(buf, sizeof buf, "%s", list) >= (int)sizeof buf)
+		return -1;
+	for (char *t = strtok(buf, " \t,;"); t; t = strtok(NULL, " \t,;")) {
+		size_t n = strlen(t);
+		while (n > 1 && t[n - 1] == '/')
+			t[--n] = 0;
+		/* 絶対パスで、/ そのものでなく、. と .. を含まないもの */
+		if (ndirect == MAX_DIRECT || t[0] != '/' || n < 2 || n >= sizeof direct[0] || strstr(t, "/./") ||
+		    strstr(t, "/../") || (n >= 2 && !strcmp(t + n - 2, "/.")) || (n >= 3 && !strcmp(t + n - 3, "/..")))
+			return -1;
+		strcpy(direct[ndirect++], t);
+	}
+	return 0;
+}
+
+/* path (絶対パス) のディレクトリを、無い所から作る。作ったものの持ち主は、いちばん近くにある親と同じにし、
+ * モードは root なら 0755、ほかは 0700。最後のディレクトリの持ち主とモードを *st に返す。失敗なら負 */
+static long long mkdir_owned(const char *path, struct lkl_stat *st)
+{
+	char p[512];
+	if (snprintf(p, sizeof p, "%s", path) >= (int)sizeof p)
+		return -36;
+	long long r = L(__lkl__NR_newfstatat, LKL_AT_FDCWD, "/", st, 0);
+	for (char *c = p + 1;; c++) {
+		if (*c != '/' && *c)
+			continue;
+		char save = *c;
+		*c = 0;
+		struct lkl_stat cur;
+		if (L(__lkl__NR_newfstatat, LKL_AT_FDCWD, p, &cur, 0) == 0) {
+			*st = cur;
+		} else {
+			unsigned mode = st->st_uid ? 0700 : 0755;
+			if ((r = L(__lkl__NR_mkdirat, LKL_AT_FDCWD, p, mode, 0)) < 0)
+				return r;
+			long long a[6] = {LKL_AT_FDCWD, (long long)p, st->st_uid, st->st_gid, 0, 0};
+			lkl_syscall(__lkl__NR_fchownat, a);
+			L(__lkl__NR_fchmodat, LKL_AT_FDCWD, p, mode, 0);
+			st->st_mode = 040000 | mode;
+		}
+		*c = save;
+		if (!save)
+			break;
+	}
+	return 0;
+}
+
+/* path が無いか、空のディレクトリ */
+static int dir_absent_or_empty(const char *path)
+{
+	long long fd = L(__lkl__NR_openat, LKL_AT_FDCWD, path, LKL_O_RDONLY | LKL_O_DIRECTORY | LKL_O_CLOEXEC, 0);
+	if (fd < 0)
+		return fd == -2 /* ENOENT */;
+	char buf[512];
+	long long n = L(__lkl__NR_getdents64, fd, buf, sizeof buf, 0);
+	L(__lkl__NR_close, fd, 0, 0, 0);
+	/* linux_dirent64: d_ino 8、d_off 8、d_reclen 2、d_type 1、d_name */
+	for (long long off = 0; off < n;) {
+		unsigned short reclen = *(unsigned short *)(buf + off + 16);
+		const char *name = buf + off + 19;
+		if (strcmp(name, ".") && strcmp(name, ".."))
+			return 0;
+		off += reclen;
+	}
+	return n >= 0;
+}
+
+/*
+ * 重ねる前 (上の層をまだ OverlayFS に渡していないとき) に呼ぶ: 除外を足す前に重ねの中で作ったもの (上の層の upper/<パス>) を、
+ * direct/<パス> がまだ無ければそこへ移す (同じディスクの中の rename)。下の層 (lower) のそのパスに中身があれば移さない
+ * (upper/ にあるのは差分 (白抜き、opaque の印) だけで、それだけを移すと中身が違ってしまう。bind の下に隠れて残る)
+ */
+static void move_to_direct(const char *umnt, const char *lower)
+{
+	for (int i = 0; i < ndirect; i++) {
+		char src[400], old[400], low[400];
+		struct lkl_stat st;
+		snprintf(src, sizeof src, "%.64s/direct%.255s", umnt, direct[i]);
+		snprintf(old, sizeof old, "%.64s/upper%.255s", umnt, direct[i]);
+		snprintf(low, sizeof low, "%.64s%.255s", lower, direct[i]);
+		if (L(__lkl__NR_newfstatat, LKL_AT_FDCWD, src, &st, 0) == 0 ||
+		    L(__lkl__NR_newfstatat, LKL_AT_FDCWD, old, &st, 0x100 /* AT_SYMLINK_NOFOLLOW */) < 0 || !LKL_S_ISDIR(st.st_mode))
+			continue;
+		if (!dir_absent_or_empty(low)) {
+			lkr_log("upper-direct: %s は元の root にも中身があるので、今の中身を移しません (除外の下に隠れます)", direct[i]);
+			continue;
+		}
+		char parent[400];
+		snprintf(parent, sizeof parent, "%s", src);
+		*strrchr(parent, '/') = 0;
+		struct lkl_stat pst;
+		long long r = mkdir_owned(parent, &pst);
+		if (r == 0)
+			r = L(__lkl__NR_renameat2, LKL_AT_FDCWD, old, LKL_AT_FDCWD, src); /* flags は 0 */
+		if (r < 0)
+			lkr_log("upper-direct: %s の今の中身を移せません (%lld)", direct[i], r);
+		else
+			lkr_log("upper-direct: %s の今の中身を除外の置き場に移しました", direct[i]);
+	}
+}
+
+/* 重ね (/ovl) の中の除外のパスに、上の層のディスク (umnt) の direct/<パス> を bind する */
+static void bind_direct(const char *umnt)
+{
+	for (int i = 0; i < ndirect; i++) {
+		char dst[300], src[400];
+		struct lkl_stat st, sst;
+		snprintf(dst, sizeof dst, "/ovl%.255s", direct[i]);
+		snprintf(src, sizeof src, "%.64s/direct%.255s", umnt, direct[i]);
+		long long r = mkdir_owned(dst, &st);
+		if (r < 0 || !LKL_S_ISDIR(st.st_mode)) {
+			lkr_log("upper-direct: %s を作れません (%lld)", direct[i], r < 0 ? r : -20);
+			continue;
+		}
+		/* direct/ の中は、初めて作るときに重ねの中の同じパスと同じ持ち主とモードにする (後で変えたものは残す) */
+		if (L(__lkl__NR_newfstatat, LKL_AT_FDCWD, src, &sst, 0) < 0) {
+			if ((r = mkdir_owned(src, &sst)) < 0) {
+				lkr_log("upper-direct: 上の層のディスクに %s を作れません (%lld)", direct[i], r);
+				continue;
+			}
+			long long a[6] = {LKL_AT_FDCWD, (long long)src, st.st_uid, st.st_gid, 0, 0};
+			lkl_syscall(__lkl__NR_fchownat, a);
+			L(__lkl__NR_fchmodat, LKL_AT_FDCWD, src, st.st_mode & 07777, 0);
+		}
+		if ((r = L(__lkl__NR_mount, src, dst, 0, 4096 /* MS_BIND */)) < 0)
+			lkr_log("upper-direct: %s を bind できません (%lld)", direct[i], r);
+	}
+}
+
 /* システムディストリ (boot_set_system)。読み取り専用のディスクとして足す */
 static char system_path[MAX_PATH];
 static struct lkl_disk system_disk;
@@ -723,6 +898,44 @@ void boot_unmount_disks(void)
 			unmount_rw(extra[i].path, extra[i].mnt, 1);
 	if (root_rw)
 		unmount_rw("rootfs", "/", 0);
+	/* 重ねたときの上の層は外さない (重ねの下に隠れている。serve は / も外さず sync だけで終わり、次の起動の読み書きの
+	 * マウントでジャーナルを再生する) */
+}
+
+/*
+ * 元の root (mnt にマウントした読むだけの下の層) に上の層を重ねて、重ねたものを /ovl に置く。上の層のディスクは
+ * /mnt/xxxx (lkl_mount_dev) にマウントし、その中の upper/ と work/ を使う (term の upper.vhdx と同じ形)。
+ * redirect_dir、metacopy、index は切る (上の層の中身がふつうのファイルと白抜きと opaque の印だけになり、
+ * ydk --commit-upper で下の層に写せる。src/ydkd/upper.c)。成功なら 0 で、mnt を "/ovl" にする
+ */
+static int mount_upper(char *mnt, size_t mntlen)
+{
+	char umnt[64];
+	long long r = lkl_mount_dev(upper_id, 0, "ext4", 0, "discard", umnt, sizeof umnt);
+	if (r < 0) {
+		lkr_log("上の層 %s をマウントできません (%lld)", upper_path, r);
+		return -1;
+	}
+	char up[96], work[96];
+	snprintf(up, sizeof up, "%s/upper", umnt);
+	snprintf(work, sizeof work, "%s/work", umnt);
+	L(__lkl__NR_mkdirat, LKL_AT_FDCWD, up, 0755, 0);
+	L(__lkl__NR_mkdirat, LKL_AT_FDCWD, work, 0755, 0);
+	move_to_direct(umnt, mnt);
+	/* mount の data は 1 ページの領域から写される (boot_hostfs と同じく静的な 1 ページに置く) */
+	static char data[4096];
+	snprintf(data, sizeof data, "lowerdir=%s,upperdir=%s,workdir=%s,redirect_dir=off,metacopy=off,index=off", mnt, up,
+		 work);
+	L(__lkl__NR_mkdirat, LKL_AT_FDCWD, "/ovl", 0755, 0);
+	long long mp[6] = {(long long)"overlay", (long long)"/ovl", (long long)"overlay", 0, (long long)data, 0};
+	if ((r = lkl_syscall(__lkl__NR_mount, mp)) < 0) {
+		lkr_log("上の層 %s を / に重ねられません (%lld)", upper_path, r);
+		return -1;
+	}
+	bind_direct(umnt);
+	snprintf(mnt, mntlen, "/ovl");
+	upper_on = 1;
+	return 0;
 }
 
 /*
@@ -755,6 +968,8 @@ static void boot_hostfs_rules(const char *imgpath)
 		hostfs_rule(extra[i].path, HOSTFS_DENY, HOSTFS_OWNER_USER, 0);
 	if (system_path[0])
 		hostfs_rule(system_path, HOSTFS_DENY, HOSTFS_OWNER_USER, 0);
+	if (upper_path[0] && upper_path[0] != '@')
+		hostfs_rule(upper_path, HOSTFS_DENY, HOSTFS_OWNER_USER, 0);
 }
 
 void boot_hostfs_deny(const char *win)
@@ -858,6 +1073,12 @@ int boot_kernel(const char *imgpath, int verbose)
 			imgpath = NULL;
 		}
 	}
+	/* 重ねるのは ext4 のイメージの root だけ (ディレクトリの root、--ram-root、--ro-root とは一緒に使えない) */
+	if (upper_path[0] && (!imgpath || rootdir || root_ro)) {
+		lkr_log("上の層 (upper) を重ねられるのは、ext4 のイメージ (.img、.vhdx) の root だけです%s",
+			rootdir ? " (ディレクトリの root では使えません)" : root_ro ? " (--ro-root とは一緒に使えません)" : "");
+		return -1;
+	}
 	static struct lkl_disk disk;
 	int disk_id = -1;
 	if (imgpath) {
@@ -871,6 +1092,15 @@ int boot_kernel(const char *imgpath, int verbose)
 	}
 	if (add_extra_disks() < 0)
 		return -1;
+	/* 上の層のディスク (ydk.conf の upper)。ほかの ydkd と分け合わない (読み書き) */
+	if (upper_path[0]) {
+		if (open_disk(upper_path, 0, FILE_SHARE_READ, &upper_disk) < 0)
+			return -1;
+		if ((upper_id = lkl_disk_add(&upper_disk)) < 0) {
+			lkr_log("%s: lkl_disk_add に失敗しました (%d)", upper_path, upper_id);
+			return -1;
+		}
+	}
 	/* --net: eth0 を libslirp につなぐ (netslirp.c。カーネルの起動の前に足す) */
 	if (netslirp_add() < 0)
 		return -1;
@@ -915,6 +1145,10 @@ int boot_kernel(const char *imgpath, int verbose)
 			L(__lkl__NR_mkdirat, LKL_AT_FDCWD, mnt, 0755, 0);
 			long long mp[6] = {(long long)data, (long long)mnt, (long long)"hostfs", 0, (long long)data, 0};
 			r = lkl_syscall(__lkl__NR_mount, mp);
+		} else if (upper_path[0]) {
+			/* 重ねる下の層は読むだけでマウントする。イメージは読み書きで開いているので、ジャーナルが残っていれば
+			 * 再生する (noload にすると、前に重ねずに起動して書いた分が見えないことがある) */
+			r = lkl_mount_dev(disk_id, 0, "ext4", 1 /* MS_RDONLY */, NULL, mnt, sizeof mnt);
 		} else {
 			/* 読み取り専用はジャーナルも再生しない (--disk の :ro と同じ) */
 			r = root_ro ? lkl_mount_dev(disk_id, 0, "ext4", 1 /* MS_RDONLY */, "noload", mnt, sizeof mnt)
@@ -924,6 +1158,10 @@ int boot_kernel(const char *imgpath, int verbose)
 			lkr_log("rootfs をマウントできません (%lld)", r);
 			return -1;
 		}
+		/* 上の層を重ねて、重ねたものを / にする (setns で入ったプロセスにも、ふつうのディストリと同じく重ねが根に
+		 * 見える。下の層と上の層のマウントは、初めの ramfs の下に隠れる) */
+		if (upper_path[0] && mount_upper(mnt, sizeof mnt) < 0)
+			return -1;
 		/* rootfs を初期の ramfs の "/" の上に移してから chroot する (initramfs の switch_root と同じ)。/mnt/xxxx に
 		 * 置いたまま chroot すると、マウント名前空間の根が ramfs のまま残り、setns(CLONE_NEWNS) で入ったプロセス
 		 * (docker exec、nsenter) の root が空の ramfs になった (setns は名前空間の根から "/" に重なったマウントを
@@ -933,7 +1171,7 @@ int boot_kernel(const char *imgpath, int verbose)
 			lkr_log("rootfs を / に移せません");
 			return -1;
 		}
-		root_rw = !rootdir && !root_ro;
+		root_rw = !rootdir && !root_ro && !upper_on; /* 重ねたとき / は overlay で、下の層は読むだけ */
 	} else {
 		/* 空の ramfs。マウント先と /tmp を作る (ext4 の rootfs にはあるもの) */
 		L(__lkl__NR_mkdirat, LKL_AT_FDCWD, "/proc", 0555, 0);
@@ -989,6 +1227,7 @@ int boot_kernel(const char *imgpath, int verbose)
 			  i < 0 ? (10 << 8) | 237 : (7 << 8) | i);
 			L(__lkl__NR_fchmodat, LKL_AT_FDCWD, node, 0660, 0);
 		}
+		make_kvm_node();
 		L(__lkl__NR_mkdirat, LKL_AT_FDCWD, "/dev/pts", 0755, 0);
 		L(__lkl__NR_mkdirat, LKL_AT_FDCWD, "/dev/shm", 01777, 0);
 		L(__lkl__NR_fchmodat, LKL_AT_FDCWD, "/dev/shm", 01777, 0);
@@ -1041,6 +1280,12 @@ int boot_kernel(const char *imgpath, int verbose)
 	boot_hostfs();
 	boot_gpu();
 	boot_system();
+	/* マウントの伝播を共有にする (systemd が PID 1 のホストと同じ。systemd の mount_setup の mount --make-rshared /)。
+	 * Docker の rslave の bind (distrobox の /dev:/dev:rslave など) は、元が shared か slave でないと
+	 * 「not a shared or slave mount」でコンテナが起動しない。上の bind (システムディストリの /dev と、/mnt/ydkg を
+	 * 自分の下へ) より後にするので、それぞれ別の peer group になり、後のマウントが写し合わない */
+	if ((r = L(__lkl__NR_mount, "none", "/", 0, 16384 | 1048576 /* MS_REC | MS_SHARED */)) < 0)
+		lkr_log("/ のマウントの伝播を共有にできません (%lld)", r);
 	return 0;
 }
 
@@ -1180,6 +1425,57 @@ void boot_set_gpu(int on)
 	gpu_enabled = on;
 }
 
+static int kvm_enabled; /* boot_set_kvm */
+
+void boot_set_kvm(int on)
+{
+	kvm_enabled = on;
+}
+
+/* /etc/group の名前 name の gid (無ければ -1) */
+static long group_gid(const char *name)
+{
+	char buf[16384];
+	long long fd = L(__lkl__NR_openat, LKL_AT_FDCWD, "/etc/group", 0 /* O_RDONLY */, 0);
+	if (fd < 0)
+		return -1;
+	long long n = L(__lkl__NR_read, fd, buf, sizeof buf - 1, 0);
+	L(__lkl__NR_close, fd, 0, 0, 0);
+	if (n <= 0)
+		return -1;
+	buf[n] = 0;
+	size_t nl = strlen(name);
+	for (char *line = buf; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
+		/* 名前:パスワード:gid:メンバー */
+		if (strncmp(line, name, nl) || line[nl] != ':')
+			continue;
+		char *p = strchr(line + nl + 1, ':');
+		return p ? strtol(p + 1, NULL, 10) : -1;
+	}
+	return -1;
+}
+
+/*
+ * /dev/kvm。WSL2 と同じく root:kvm の 0660 (kvm のグループが無ければ 0666)。使う一般ユーザーは kvm のグループに入れる
+ * (WSL2 も同じ)。libvirt の QEMU (libvirt-qemu) は kvm のグループに入っている
+ */
+static void make_kvm_node(void)
+{
+	if (!kvm_enabled)
+		return;
+	long gid = group_gid("kvm");
+	long long r = L(__lkl__NR_mknodat, LKL_AT_FDCWD, "/dev/kvm", 020000 | 0660, (10 << 8) | 232);
+	if (r < 0 && r != -17 /* EEXIST */) {
+		lkr_log("/dev/kvm を作れません (%lld)", r);
+		return;
+	}
+	if (gid >= 0) {
+		long long p[6] = {LKL_AT_FDCWD, (long long)"/dev/kvm", 0, gid, 0, 0};
+		lkl_syscall(__lkl__NR_fchownat, p);
+	}
+	L(__lkl__NR_fchmodat, LKL_AT_FDCWD, "/dev/kvm", gid >= 0 ? 0660 : 0666, 0);
+}
+
 /* Windows のパス ("C:\Program Files\WSL\lib") を boot_hostfs のマウントから見たパスにする。
  * overlayfs のオプションの区切り (',' と ':') は '\' で逃がす (esc が 1 のとき) */
 static int lkl_path_of(const char *win, char *out, size_t n, int esc)
@@ -1308,6 +1604,18 @@ static void boot_gpu(void)
 	if (L(__lkl__NR_faccessat, LKL_AT_FDCWD, "/etc/ld.so.conf.d", 0, 0) == 0 &&
 	    (read_file("/etc/ld.so.conf.d/ld.wsl.conf", cur, sizeof cur) < 0 || strcmp(cur, conf)))
 		write_file("/etc/ld.so.conf.d/ld.wsl.conf", conf);
+	/* ログインシェルの PATH の最後にも足す (nvidia-smi のため)。ydk はコマンドの PATH に足すが、Debian の /etc/profile は
+	 * PATH を固定の値で作り直すので、シェルに入ると消えていた。/etc/profile は最後に /etc/profile.d を読む */
+	static const char prof[] =
+		"# yadokari: Windows の GPU の部品 (nvidia-smi など) を PATH の最後に足す (ydkd が書く)\n"
+		"case \":$PATH:\" in\n"
+		"*:/usr/lib/wsl/lib:*) ;;\n"
+		"*) [ -d /usr/lib/wsl/lib ] && PATH=\"$PATH:/usr/lib/wsl/lib\" ;;\n"
+		"esac\n";
+	static char pcur[sizeof prof + 16];
+	if (L(__lkl__NR_faccessat, LKL_AT_FDCWD, "/etc/profile.d", 0, 0) == 0 &&
+	    (read_file("/etc/profile.d/ydk-wsl-lib.sh", pcur, sizeof pcur) < 0 || strcmp(pcur, prof)))
+		write_file("/etc/profile.d/ydk-wsl-lib.sh", prof);
 }
 
 const char *boot_gpu_gl(void)

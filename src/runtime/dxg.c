@@ -763,7 +763,7 @@ static void knowndlls_inherit(void)
 	}
 	free(s);
 	if (!known)
-		lkr_log("/dev/dxg: native_gpu: \\KnownDlls のハンドルを継承するものにできません (fork の子で DLL を読み込めません)");
+		lkr_log("/dev/dxg: \\KnownDlls のハンドルを継承するものにできません (fork の子で DLL を読み込めません)");
 	/* IFEO のキーはローダーがプロセスの初めに読んだときだけ開いている (無ければ子も自分で開くので困らない) */
 	if (!ifeo && lkr_verbose)
 		lkr_log("/dev/dxg: native_gpu: Image File Execution Options のキーのハンドルがありません");
@@ -819,10 +819,17 @@ static DWORD WINAPI nls_warm(void *arg)
 	return 0;
 }
 
-/* native_gpu: fork の前に親で呼ぶ (rpc.c の lk_fork。fork の錠を取る前)。用意は最初の fork のときだけ */
+/* fork の子で Windows の DLL を読み込むことがあるか: native_gpu と、/dev/kvm (kvm.c。QEMU は -daemonize で fork した子で
+ * /dev/kvm を開いて WHP の DLL を読む。libvirt は QEMU の能力をそうして調べる) */
+static int fork_dll_env(void)
+{
+	return native_env() || kvm_on();
+}
+
+/* native_gpu と kvm: fork の前に親で呼ぶ (rpc.c の lk_fork。fork の錠を取る前)。用意は最初の fork のときだけ */
 void dxg_fork_before(void)
 {
-	if (views_taken || !native_env())
+	if (views_taken || !fork_dll_env())
 		return;
 	views_taken = 1;
 	HANDLE t = CreateThread(NULL, 0, nls_warm, NULL, 0, NULL);
@@ -842,10 +849,10 @@ void dxg_fork_before(void)
 	}
 }
 
-/* native_gpu: fork の子で、Linux のコードに戻る前に呼ぶ (rpc.c の lk_fork) */
+/* native_gpu と kvm: fork の子で、Linux のコードに戻る前に呼ぶ (rpc.c の lk_fork) */
 void dxg_fork_child(void)
 {
-	if (!native_env())
+	if (!fork_dll_env())
 		return;
 	views_restore();
 	/* ローダーは DLL を読み込むたびに、kernel32 が登録した関数で DLL のマニフェストを調べ、あれば活性化コンテキスト

@@ -1024,7 +1024,8 @@ static int spawn_ydkproc2(const char *fmt, const u64 *v, int nv, HANDLE *list, i
 	/* 子プロセスを作らせないポリシー (PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY) は fork の RtlCloneUserProcess も
 	 * 止める (STATUS_CHILD_PROCESS_BLOCKED) ので付けない */
 	DWORD64 mitig = gui ? sandbox_mitigation_gui() : sandbox_mitigation();
-	const SECURITY_CAPABILITIES *caps = sandbox_caps();
+	/* win32-rail の Weston には kvm の能力を付けない */
+	const SECURITY_CAPABILITIES *caps = gui ? sandbox_caps() : sandbox_proc_caps();
 	SIZE_T asz = 0;
 	BOOL ok = FALSE, inited = FALSE;
 	DWORD gle = 0;

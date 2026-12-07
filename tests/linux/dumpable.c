@@ -4,9 +4,13 @@
  *   dumpable victim UID     : exec せずに uid を下げ、pid を出して 20 秒待つ
  *   dumpable tracer PID     : PTRACE_ATTACH を試す
  *   dumpable child          : 子に sleep を exec させ、親が PTRACE_ATTACH を試す (Yama の ptrace_scope 1 でも通る形)
+ *   dumpable nsopen [PROG]  : 子が dumpable 0 になって待ち (PROG があれば PROG sleep を exec する)、親が /proc/子/ns/mnt を開く
+ *                             (runc の mount source thread の形。ユーザー名前空間の中で動かす)
+ *   dumpable sleep          : 3 秒待つ
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,6 +76,30 @@ int main(int argc, char **argv)
 			ptrace(PTRACE_DETACH, c, 0, 0);
 			printf("attach: ok\n");
 		}
+		kill(c, SIGKILL);
+		waitpid(c, 0, 0);
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "sleep")) {
+		sleep(3);
+		return 0;
+	}
+	if ((argc == 2 || argc == 3) && !strcmp(argv[1], "nsopen")) {
+		pid_t c = fork();
+		if (c == 0) {
+			if (argc == 3) {
+				execl(argv[2], argv[2], "sleep", (char *)0);
+				_exit(127);
+			}
+			prctl(PR_SET_DUMPABLE, 0);
+			sleep(3);
+			_exit(0);
+		}
+		usleep(300000);
+		char path[64];
+		snprintf(path, sizeof path, "/proc/%d/ns/mnt", (int)c);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		printf("nsopen: %s\n", fd < 0 ? strerror(errno) : "ok");
 		kill(c, SIGKILL);
 		waitpid(c, 0, 0);
 		return 0;

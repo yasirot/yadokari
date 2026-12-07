@@ -299,7 +299,7 @@ i64 lk_dxg_size(i64 fd);
 i64 dxg_nthandle_ioctl(i64 fd, i64 arg);
 /* native_gpu: Windows の D3D12 の入口の関数を Linux のプログラムに渡したか (trap.c: その DLL の中の例外は SEH に任せる) */
 int dxg_native_used(void);
-/* native_gpu: fork の子で Windows の DLL を使えるように、親は fork の前に用意し (NLS を使っておく、KnownDlls の
+/* native_gpu と kvm: fork の子で Windows の DLL を使えるように、親は fork の前に用意し (NLS を使っておく、KnownDlls の
  * ハンドルを継承させる、子に写らない区画を写す)、子は区画を戻す (rpc.c の lk_fork) */
 void dxg_fork_before(void);
 void dxg_fork_child(void);
@@ -316,6 +316,20 @@ int vgpu_is_fd(i64 fd);
 int vgpu_ioctl(i64 fd, u64 cmd, i64 arg, i64 *ret);
 void vgpu_fd_op(u64 nr, const i64 *a, i64 r);
 int vgpu_mmap_fd(i64 fd, i64 off, i64 *nfd);
+/* kvm.c: /dev/kvm (patches/lkl/0039) の ioctl を WHP で答える (YDK_KVM=1 のプロセスだけ)。kvm_ioctl は扱ったら 1 (*ret)、
+ * kvm_fd_op は close、dup、close_range を追う、kvm_mmap_check は vCPU の fd の mmap なら 1 (sys.c が匿名の写像にして
+ * kvm_mmap_done で知らせる。0 は関係なし、負はエラー)、kvm_cancel_thread は監視スレッドが KVM_RUN の中のスレッドを
+ * 止める (止めたら 1) */
+struct lthread;
+int kvm_on(void);
+int kvm_ioctl(i64 fd, u64 cmd, i64 arg, i64 *ret);
+void kvm_fd_op(u64 nr, const i64 *a, i64 r);
+int kvm_mmap_check(i64 fd, i64 off, u64 len);
+void kvm_mmap_done(i64 fd, u64 addr);
+int kvm_cancel_thread(struct lthread *t);
+void kvm_after_fork(void); /* sys_after_fork から */
+/* kvm_irq.c: write(2) が KVM_IRQFD の eventfd なら GSI を鳴らす (write はそのまま続ける) */
+int kvm_write_hook(i64 fd, i64 buf, i64 len);
 /* binder.c: binder の写像 (patches/lkl/0037、internal/android.md)。binder_is_dev は binderfs のデバイスか、binder_map は
  * sys.c が予約だけの匿名の写像を作った後でカーネルに知らせる、binder_unmap は munmap と MAP_FIXED の上書き、
  * binder_overlaps は写像にかかるか (mprotect の PROT_WRITE、mremap を断る)、binder_write_read は BINDER_WRITE_READ */
@@ -482,6 +496,7 @@ struct lthread {
 	HANDLE futex_evt;         /* futex の待ちを起こす (起こされたとき、シグナルが来たとき) */
 	HANDLE futex_timer;       /* futex の時間切れ */
 	volatile int in_futex;    /* futex で待っている (監視スレッドが見る) */
+	void *volatile in_kvm;    /* KVM_RUN でゲストを動かしている vCPU (kvm.c。監視スレッドが止める) */
 	volatile int in_sys;      /* syscall の処理中 (戻るときに local_sig を受け取る。監視スレッドが見る) */
 	volatile int exiting;     /* 終わろうとしている (監視スレッドを止める) */
 	int dying;                /* 終わりの処理に入った (thread_post_local が選ばない。一覧のロックの下で立てる) */
@@ -529,6 +544,7 @@ struct lthread {
 	 * (signal.c。NULL ならプロセスのもの)
 	 */
 	int vfork;
+	int vfork_files;           /* vfork の子が CLONE_FILES で fd の表を親と共有している */
 	volatile int vfork_ending; /* 片付けに入った (スロットの dead を見ても入れ子にしない) */
 	HANDLE vfork_done;         /* 子が execve か終わったら鳴らす (親が持つ)。clone(CLONE_THREAD|CLONE_VFORK) のスレッドも */
 	struct lthread *vnext;     /* vfork の子の一覧 (fork の子がそのスロットを外すため) */
@@ -556,6 +572,10 @@ void trap_reset_thread(void);         /* FS base と処理用のスタックの 
 /* Linux のスレッド t の CPU 時間 (100ns。h はその Windows のスレッド)。使い回した Windows のスレッドの前の分を引く */
 int thread_times(struct lthread *t, HANDLE h, u64 *k, u64 *u);
 u64 kstack_top(void);                 /* 呼んだスレッドの処理用のスタックの上端 (16 バイト境界)。0 なら無し */
+/* 処理用のスタックから、中で例外を投げて受ける Windows の DLL を呼ぶ間、TEB の StackBase を処理用のスタックまで広げる
+ * (例外の受け手を探せるように。trap.c)。leave には enter が返した値を渡す */
+void *kstack_seh_enter(void);
+void kstack_seh_leave(void *old);
 
 /* 最初の Linux のスレッド (呼んだスレッド) を登録する。rpc は通信路 */
 void thread_init_main(void *rpc);
