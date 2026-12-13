@@ -54,6 +54,7 @@ static volatile LONG spinners;
 #define SYNC_ALIGN 64
 struct lkl_sem {
 	volatile LONG count;
+	volatile LONG sleepers; /* WaitOnAddress で眠っている (眠ろうとしている) スレッドの数。sem_post はこれが 0 なら起こさない */
 	unsigned fails, probe; /* 続けて回り切った回数と、回らなかった回数 (競合しても目安なので守らない) */
 } __attribute__((aligned(SYNC_ALIGN)));
 
@@ -75,11 +76,16 @@ static int sem_try(struct lkl_sem *s)
 	return 0;
 }
 
+/* 初めのこの長さ (TSC のサイクル。約 1µs) は _mm_pause を挟まずに見る (src/lkp.h の LKP_SPIN_TIGHT と同じ。Core Ultra 7 155H の P コアでは
+ * pause が 1 回 380 サイクルほどかかり、LKL の CPU が空いてから取るまでがその分遅れていた) */
+#define SPIN_TIGHT 3000ull
+
 static int spin_for(struct lkl_sem *s, unsigned long long cycles)
 {
-	unsigned long long t0 = __rdtsc();
-	while (__rdtsc() - t0 < cycles) {
-		_mm_pause();
+	unsigned long long t0 = __rdtsc(), dt;
+	while ((dt = __rdtsc() - t0) < cycles) {
+		if (dt > SPIN_TIGHT)
+			_mm_pause();
 		if (s->count > 0 && sem_try(s))
 			return 1;
 	}
@@ -103,19 +109,28 @@ static void sem_wait(struct lkl_sem *s, int mutex)
 		if (allowed && s->fails < SPIN_FAILS) /* 回る数の上限で回れなかったときは数えない */
 			s->fails++;
 	}
+	InterlockedIncrement(&s->sleepers);
 	for (;;) {
 		if (sem_try(s))
-			return;
+			break;
 		LONG zero = 0;
 		/* 数が 0 の間だけ眠る (比べてから眠るまでに増えたらすぐ戻る)。偽りの起床もあるので数え直す */
 		WaitOnAddress(&s->count, &zero, sizeof zero, INFINITE);
 	}
+	InterlockedDecrement(&s->sleepers);
 }
 
+/*
+ * 眠っているスレッドがいるときだけ起こす。WakeByAddressSingle は待つ人がいなくても 1 回約 50 サイクルかかり、LKL の
+ * syscall 1 回で CPU のロック (cpu.c の cpu.lock) の解放に 2 回呼ばれていた。sem_wait は sleepers を増やしてから数を
+ * 見直して眠り、こちらは数を増やしてから sleepers を見る (どちらも原子操作で順序が付く) ので、どちらかが相手を見る。
+ * 眠る直前に増えた数は WaitOnAddress が比べて見つける
+ */
 static void sem_post(struct lkl_sem *s)
 {
 	InterlockedIncrement(&s->count);
-	WakeByAddressSingle((void *)&s->count);
+	if (__atomic_load_n(&s->sleepers, __ATOMIC_SEQ_CST))
+		WakeByAddressSingle((void *)&s->count);
 }
 
 static void *sync_alloc(size_t size)

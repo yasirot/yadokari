@@ -29,7 +29,7 @@ for path in sys.argv[1:]:
         a = int(m.group(1), 16)
         ins = m.group(2).strip()
         # x86_sweep はゼロ埋めを命令として扱わないので、比較から外す
-        if ins.startswith("add    %al,(%rax)"):
+        if ins.startswith("add    %al,(%rax)") or ins.startswith("add    %al,(%eax)"):
             continue
         ref.add(a)
         if ins.startswith("syscall"):

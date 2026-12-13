@@ -108,12 +108,29 @@ void lk_native_wait(int on)
 {
 }
 
+void lk_thread_poke(void *rpc)
+{
+}
+
 void *lk_thread_sigevent(void *rpc)
 {
 	return NULL;
 }
 
 void lk_thread_exit(void *rpc, int code)
+{
+}
+
+int lk_thread_exit_call(void *rpc, int code, u64 utime_ns, u64 stime_ns)
+{
+	return 0;
+}
+
+void lk_thread_detach(void *rpc)
+{
+}
+
+void lk_thread_close(void *rpc)
 {
 }
 
@@ -159,6 +176,16 @@ u64 lk_shm_fsize(void)
 	return 0;
 }
 
+u64 lk_shm_lazy(void)
+{
+	return 0;
+}
+
+u64 lk_shm_nowrite(void)
+{
+	return 0;
+}
+
 i64 lk_shm_remap(u64 gid, u64 need, HANDLE have, HANDLE *section, u64 *ngid, u64 *size)
 {
 	return -38;
@@ -166,6 +193,14 @@ i64 lk_shm_remap(u64 gid, u64 need, HANDLE have, HANDLE *section, u64 *ngid, u64
 
 i64 lk_shm_detached(void)
 {
+	return -38;
+}
+
+i64 lk_shm_fault(u64 gid, u64 off, u64 len)
+{
+	(void)gid;
+	(void)off;
+	(void)len;
 	return -38;
 }
 

@@ -8,6 +8,55 @@
 #include <lkl.h>
 #include <lkl_host.h>
 #include "runtime.h"
+#include "../tt.h"
+
+#ifdef YDK_TT
+/* 性能の内訳を取る時刻の印 (src/tt.h)。ファイルの形: "YDKTT1\0\0"、pid、名前 (16 バイト)、TSC と QPC の組を 2 つ
+ * (始めと書き出す時。TSC の周波数を出す)、数、印の並び */
+struct tt_ev *tt_buf;
+volatile long tt_pos;
+static char tt_who[16];
+static uint64_t tt_tsc0, tt_qpc0;
+
+void tt_init(const char *who)
+{
+	char d[MAX_PATH];
+	if (tt_buf || !GetEnvironmentVariableA("YDK_TT_DIR", d, sizeof d))
+		return;
+	strncpy(tt_who, who, sizeof tt_who - 1);
+	LARGE_INTEGER q;
+	QueryPerformanceCounter(&q);
+	tt_qpc0 = (uint64_t)q.QuadPart;
+	tt_tsc0 = __rdtsc();
+	tt_buf = VirtualAlloc(NULL, TT_N * sizeof *tt_buf, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+void tt_dump(void)
+{
+	char d[MAX_PATH], path[MAX_PATH + 64];
+	struct tt_ev *b = tt_buf;
+	if (!b || !GetEnvironmentVariableA("YDK_TT_DIR", d, sizeof d))
+		return;
+	tt_buf = NULL;
+	long n = tt_pos < (long)TT_N ? tt_pos : (long)TT_N;
+	LARGE_INTEGER q, f;
+	QueryPerformanceCounter(&q);
+	QueryPerformanceFrequency(&f);
+	uint64_t hdr[8] = {0x3154544b4459ull /* "YDKTT1" */, GetCurrentProcessId(), 0, 0, tt_tsc0, tt_qpc0, __rdtsc(),
+			   (uint64_t)q.QuadPart};
+	memcpy(&hdr[2], tt_who, 16);
+	uint64_t tail[2] = {(uint64_t)f.QuadPart, (uint64_t)n};
+	snprintf(path, sizeof path, "%s\\tt-%s-%lu.bin", d, tt_who, GetCurrentProcessId());
+	HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return;
+	DWORD w;
+	WriteFile(h, hdr, sizeof hdr, &w, NULL);
+	WriteFile(h, tail, sizeof tail, &w, NULL);
+	WriteFile(h, b, (DWORD)(n * sizeof *b), &w, NULL);
+	CloseHandle(h);
+}
+#endif
 
 int lkr_verbose;
 const char *lkr_progname = "ydkrun";

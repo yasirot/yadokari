@@ -15,7 +15,9 @@
 #include <lkl_host.h>
 #include "ydkd.h"
 #include "../split.h"
+#include "../interop.h"
 #include "../runtime/runtime.h"
+#include "../tt.h"
 
 int hostsync_thread_has_task(void); /* src/boot/hostsync.c */
 
@@ -252,7 +254,7 @@ void server_init(HANDLE j)
 		else
 			job = (HANDLE)(uintptr_t)h[0];
 	} else if (sandbox_start(job) < 0) {
-		lkr_log("閉じ込めを用意できません。Linux のプログラムは動かしません (閉じ込めずに動かすなら ydk.conf に "
+		lkr_log("サンドボックスを用意できません。Linux のプログラムは動かしません (サンドボックスに入れずに動かすなら ydk.conf に "
 			"sandbox = false と書いてください。docs/security.md)");
 	}
 	lkl_host_ops.ptrace_access = ptrace_access;
@@ -323,9 +325,16 @@ static int slot_open(unsigned idx, struct slot_set *o)
 {
 	SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE}; /* ydkproc に引き継ぐ */
 	o->idx = idx;
-	o->section = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, (DWORD)LKP_SLOT_SIZE, NULL);
+	/* 予約だけにして、頭を含む最初の区切りだけをコミットする (lkp.h の lkp_slot_commit) */
+	o->section = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE | SEC_RESERVE, 0, (DWORD)LKP_SLOT_SIZE, NULL);
 	if (o->section)
 		o->sh = MapViewOfFileEx(o->section, FILE_MAP_ALL_ACCESS, 0, 0, 0, lkp_slot_addr(idx));
+	if (o->sh && !VirtualAlloc(o->sh, LKP_COMMIT_CHUNK, MEM_COMMIT, PAGE_READWRITE)) {
+		UnmapViewOfFile(o->sh);
+		o->sh = NULL;
+	}
+	if (o->sh)
+		o->sh->committed = 1;
 	DWORD err = GetLastError();
 	o->req = CreateEventA(&sa, FALSE, FALSE, NULL);
 	o->resp = CreateEventA(&sa, FALSE, FALSE, NULL);
@@ -361,6 +370,118 @@ static void slot_swap(struct server *s, const struct slot_set *n, struct slot_se
 	ReleaseSRWLockExclusive(&slot_lock);
 }
 
+/*
+ * 使い回すスロット。ydkproc はスレッドが終わるときにスロットのビューとハンドルを取っておくと exit の要求で知らせ
+ * (ydkproc/rpc.c の exit_call。1 プロセス KEEP_PER_PROC 個まで、データ部のコミットが 128KB までのもの)、ydkd は同じ
+ * ydkproc の次のスレッドの作成でそれを渡す (do_clone_thread の kept_take)。スロットの作成と写像、ydkproc へのハンドルの複製 4 回、ydkproc の写像と
+ * 最初に触るときのページフォールト、終わったときのビューの外しとハンドルを閉じる分 (pthread の create + join の 1 周で
+ * 合わせて 20µs あまり) が無くなる。番号は、その ydkproc が終わるまで別のスロットに使わない (ydkproc はそこにビューを
+ * 写したまま持つ)。終わったら片付け役が閉じる (kept_purge)。番号の slots[] は置き物 (slot_dummy) にする
+ */
+#define KEEP_PER_PROC 4
+struct kept_slot {
+	struct kept_slot *next;
+	struct slot_set ss;
+	DWORD pid;   /* ydkproc の Windows の pid */
+	HANDLE proc; /* その ydkproc (終わったかを見る。持っている間は pid が使い回されない) */
+};
+static struct kept_slot *kept; /* slot_lock の下 */
+static volatile int nkept;
+/* slots[] の置き物。finished と dead が立っていて、slots を走査するところはどれも飛ばす */
+static struct server slot_dummy = {.finished = 1, .dead = 1, .thread_exit = 1, .pid = -1, .tid = -1, .vtid = -1};
+/* 予備のスロット: 作り置きの server から使い回しのスロットと入れ替えて外したもの。まだ誰にも渡していない (slot_lock の下) */
+#define SPARE_SS 8
+static struct slot_set spare_ss[SPARE_SS];
+static int nspare_ss;
+
+/* 終わったスレッドのサーバー s のスロットを、ydkproc の頼み (keep_req) どおり使い回しに取っておく。取っておいたら 1 */
+static int kept_put(struct server *s)
+{
+	HANDLE cur = GetCurrentProcess(), h = NULL;
+	DWORD pid = GetProcessId(s->proc);
+	if (!pid || !DuplicateHandle(cur, s->proc, cur, &h, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0))
+		return 0;
+	struct kept_slot *k = malloc(sizeof *k);
+	if (!k) {
+		CloseHandle(h);
+		return 0;
+	}
+	AcquireSRWLockExclusive(&slot_lock);
+	int n = 0;
+	for (struct kept_slot *e = kept; e; e = e->next)
+		n += e->pid == pid;
+	int ok = n < KEEP_PER_PROC && s->idx < LKP_MAX_SLOTS && slots[s->idx] == s && s->sh;
+	if (ok) {
+		k->ss = (struct slot_set){s->idx, s->sh, s->section, s->req, s->resp, s->sig};
+		k->pid = pid;
+		k->proc = h;
+		k->next = kept;
+		kept = k;
+		nkept++;
+		slots[s->idx] = &slot_dummy;
+		s->idx = LKP_MAX_SLOTS;
+		s->sh = NULL;
+		s->section = s->req = s->resp = s->sig = NULL;
+	}
+	ReleaseSRWLockExclusive(&slot_lock);
+	if (!ok) {
+		CloseHandle(h);
+		free(k);
+	}
+	return ok;
+}
+
+/* s の ydkproc に取っておいたスロットがあれば外して o に入れ、1 を返す (s->proc は動いているので、同じ pid なら同じプロセス) */
+static int kept_take(struct server *s, struct slot_set *o)
+{
+	if (!__atomic_load_n(&nkept, __ATOMIC_RELAXED) || !s->proc)
+		return 0;
+	DWORD pid = GetProcessId(s->proc);
+	struct kept_slot *k = NULL;
+	AcquireSRWLockExclusive(&slot_lock);
+	/* 前のスレッドが exit の応答を読んだもの (exit_ack) だけ。読む前に頭を 0 に戻すと、前のスレッドは応答を見失って止まる */
+	for (struct kept_slot **p = &kept; *p; p = &(*p)->next)
+		if ((*p)->pid == pid && __atomic_load_n(&(*p)->ss.sh->exit_ack, __ATOMIC_ACQUIRE)) {
+			k = *p;
+			*p = k->next;
+			nkept--;
+			break;
+		}
+	ReleaseSRWLockExclusive(&slot_lock);
+	if (!k)
+		return 0;
+	*o = k->ss;
+	CloseHandle(k->proc);
+	free(k);
+	return 1;
+}
+
+/* 終わった ydkproc のために取っておいたスロットを閉じる (片付け役が) */
+static void kept_purge(void)
+{
+	struct kept_slot *gone = NULL;
+	AcquireSRWLockExclusive(&slot_lock);
+	for (struct kept_slot **p = &kept; *p;) {
+		struct kept_slot *k = *p;
+		if (WaitForSingleObject(k->proc, 0) == WAIT_OBJECT_0) {
+			*p = k->next;
+			nkept--;
+			k->next = gone;
+			gone = k;
+		} else {
+			p = &k->next;
+		}
+	}
+	ReleaseSRWLockExclusive(&slot_lock);
+	while (gone) {
+		struct kept_slot *n = gone->next;
+		slot_close(&gone->ss);
+		CloseHandle(gone->proc);
+		free(gone);
+		gone = n;
+	}
+}
+
 /* parked: 作り置きにする (finished と dead を立て、slots を走査するところから見えないようにする) */
 static struct server *server_new_(int parked)
 {
@@ -368,13 +489,27 @@ static struct server *server_new_(int parked)
 	if (!s)
 		return NULL;
 	s->finished = s->dead = parked;
-	unsigned idx = slot_reserve(s);
-	if (idx == LKP_MAX_SLOTS) {
-		free(s);
-		return NULL;
-	}
 	struct slot_set o = {0};
-	int ok = slot_open(idx, &o) == 0;
+	int ok;
+	/* 使い回しで余った、まだ誰にも渡していないスロット (do_clone_thread が作り置きの server から入れ替えて外したもの) があれば使う */
+	AcquireSRWLockExclusive(&slot_lock);
+	int sp = nspare_ss > 0;
+	if (sp) {
+		o = spare_ss[--nspare_ss];
+		slots[o.idx] = s;
+	}
+	ReleaseSRWLockExclusive(&slot_lock);
+	if (sp) {
+		ok = 1;
+	} else {
+		unsigned idx = slot_reserve(s);
+		if (idx == LKP_MAX_SLOTS) {
+			free(s);
+			return NULL;
+		}
+		ok = slot_open(idx, &o) == 0;
+	}
+	unsigned idx = o.idx;
 	s->idx = idx, s->sh = o.sh, s->section = o.section, s->req = o.req, s->resp = o.resp, s->sig = o.sig;
 	if (!ok) {
 		server_free(s);
@@ -449,7 +584,9 @@ static void server_free(struct server *s)
 	futex_cleanup(s);
 	shm_proc_exited();
 	AcquireSRWLockExclusive(&slot_lock);
-	slots[s->idx] = NULL;
+	/* 使い回しに取っておいたスロット (kept_put) は番号ごと手放していて、s->idx は LKP_MAX_SLOTS */
+	if (s->idx < LKP_MAX_SLOTS && slots[s->idx] == s)
+		slots[s->idx] = NULL;
 	ReleaseSRWLockExclusive(&slot_lock);
 	HANDLE hs[] = {s->section, s->req, s->resp, s->sig, s->ready, s->go, s->done, s->proc, s->fx_evt, s->prego, s->vthread};
 	for (size_t i = 0; i < sizeof hs / sizeof hs[0]; i++)
@@ -523,6 +660,7 @@ static int ptrace_access(int pid, unsigned long long addr, void *buf, unsigned l
 	}
 	if (!h)
 		return -5; /* EIO */
+	lkp_slot_commit(buf, len); /* Read/WriteProcessMemory は予約だけのスロットのページで失敗する (lkp.h) */
 	SIZE_T n = 0;
 	BOOL ok;
 	if (write) {
@@ -877,7 +1015,7 @@ static void server_on_spawn(struct bk_slot *c)
 		/* 継がせるのはスロットの区画とイベントだけ (カーネル側の言う値は信用しない。split.c の bk_take) */
 		HANDLE b = bk_take((long long)v[i]);
 		if (b && !bk_handle_type(b, L"Section") && !bk_handle_type(b, L"Event")) {
-			lkr_log("broker: ydkproc に継がせるよう頼まれたハンドルが区画でもイベントでもありません");
+			lkr_log("broker: ydkproc に継がせるよう頼まれたハンドルがセクションでもイベントでもありません");
 			CloseHandle(b);
 			b = NULL;
 		}
@@ -945,7 +1083,7 @@ int server_broker_init(void)
 	if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li))
 		return -1;
 	if (sandbox_start(job) < 0) {
-		lkr_log("閉じ込めを用意できません。Linux のプログラムは動かしません (閉じ込めずに動かすなら ydk.conf に "
+		lkr_log("サンドボックスを用意できません。Linux のプログラムは動かしません (サンドボックスに入れずに動かすなら ydk.conf に "
 			"sandbox = false と書いてください。docs/security.md)");
 		return -1;
 	}
@@ -995,9 +1133,13 @@ static int spawn_ydkproc2(const char *fmt, const u64 *v, int nv, HANDLE *list, i
 	char exe[MAX_PATH];
 	DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
 	char *slash = strrchr(exe, '\\');
-	if (!n || !slash || (size_t)(slash + 1 - exe) + 12 > sizeof exe)
+	if (!n || !slash || (size_t)(slash + 1 - exe) + 14 > sizeof exe)
 		return -1;
-	strcpy(slash + 1, "ydkproc.exe");
+	/* gui が 2 なら i386 の ELF を動かす ydkproc32.exe (TEB を 4GB より下に置く。internal/ia32.md) */
+	int ia32 = gui == 2;
+	if (ia32)
+		gui = 0;
+	strcpy(slash + 1, ia32 ? "ydkproc32.exe" : "ydkproc.exe");
 	/* win32-rail の Weston は別のジョブ (クリップボードの制限が無い)。ジョブの UI の制限は入れ子にすると重なるので、
 	 * ydkproc のジョブには入れない */
 	HANDLE pjob = job;
@@ -1024,6 +1166,10 @@ static int spawn_ydkproc2(const char *fmt, const u64 *v, int nv, HANDLE *list, i
 	/* 子プロセスを作らせないポリシー (PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY) は fork の RtlCloneUserProcess も
 	 * 止める (STATUS_CHILD_PROCESS_BLOCKED) ので付けない */
 	DWORD64 mitig = gui ? sandbox_mitigation_gui() : sandbox_mitigation();
+	/* ydkproc32: AppContainer のプロセスは exe の印に関係なく高エントロピーの ASLR になり、TEB が 4GB より上に置かれた。
+	 * 外して TEB を 4GB より下に置かせる (internal/ia32.md) */
+	if (ia32)
+		mitig |= PROCESS_CREATION_MITIGATION_POLICY_HIGH_ENTROPY_ASLR_ALWAYS_OFF;
 	/* win32-rail の Weston には kvm の能力を付けない */
 	const SECURITY_CAPABILITIES *caps = gui ? sandbox_caps() : sandbox_proc_caps();
 	SIZE_T asz = 0;
@@ -1318,6 +1464,22 @@ int server_spawn(struct server *s, PROCESS_INFORMATION *pi)
 			s->gui = 1;
 		return r;
 	}
+	int ia32 = s->ia32_spawn;
+	s->ia32_spawn = 0;
+	if (ia32) {
+		/* i386 の ELF: 予備 (ydkproc.exe) は使わず ydkproc32.exe を作る */
+		if (split_is_kernel()) {
+			lkr_log("i386: 分けたカーネル側からは ydkproc32 を作りません");
+			return -1;
+		}
+		HANDLE list[6] = {s->section, s->req, s->resp, s->sig};
+		u64 v[5] = {(u64)s->sh, (u64)(uintptr_t)s->section, (u64)(uintptr_t)s->req, (u64)(uintptr_t)s->resp,
+			    (u64)(uintptr_t)s->sig};
+		r = spawn_ydkproc2("", v, 5, list, 4, GetCurrentProcess(), log_w, pi, 2);
+		if (r == 0)
+			s->gui = 0;
+		return r;
+	}
 	if (!use_spare(s, pi)) {
 		/* 引き継ぐのはこのスロットのハンドルと ydkd 自身、標準エラーだけ */
 		HANDLE list[6] = {s->section, s->req, s->resp, s->sig};
@@ -1399,7 +1561,90 @@ static void CALLBACK on_proc_exit(void *arg, BOOLEAN timeout)
 	SetEvent(kill_evt);
 }
 
-/* サーバースレッドの終わり。execve で die にされたものは、した側が待って解放する */
+/*
+ * 片付け役のスレッド: 終わったサーバーの解放 (server_free) と作り置きの補充 (prefab_fill)。前はサーバースレッドが終わった後に
+ * 自分でしていて (スロットの写像を外してハンドルを 11 個閉じ、次のスロットを作ってイベントを 8 個作るので 20〜30µs)、
+ * その間はプールに戻れず、次のスレッドの作成は眠っているプールのスレッドを起こすことになっていた (pthread の create + join の
+ * 遅い回で、プールのスレッドが動き出すまで 10µs 以上)。どちらも LKL は呼ばない。解放を待つ間のサーバーは finished が立って
+ * いて、slots を走査するところは今まで通り見ないか、終わったものとして扱う
+ */
+static SRWLOCK jan_lock = SRWLOCK_INIT;
+static struct server *jan_q;
+static HANDLE jan_evt;
+static volatile LONG jan_sleeping, jan_started;
+
+static DWORD WINAPI jan_thread(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		AcquireSRWLockExclusive(&jan_lock);
+		struct server *q = jan_q;
+		jan_q = NULL;
+		ReleaseSRWLockExclusive(&jan_lock);
+		while (q) {
+			struct server *n = q->jan_next;
+			server_free(q);
+			q = n;
+		}
+		prefab_fill();
+		if (__atomic_load_n(&nkept, __ATOMIC_RELAXED))
+			kept_purge();
+		/* jan_kick は列に積んでから sleeping を見る (lkp_post と同じ形)。使い回しに取っておいたスロットがあれば、その ydkproc が
+		 * 終わったかを 2 秒ごとに見る (スレッドが終わるたびにも見る) */
+		__atomic_store_n(&jan_sleeping, 1, __ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&jan_q, __ATOMIC_SEQ_CST))
+			WaitForSingleObject(jan_evt, __atomic_load_n(&nkept, __ATOMIC_RELAXED) ? 2000 : INFINITE);
+		__atomic_store_n(&jan_sleeping, 0, __ATOMIC_SEQ_CST);
+	}
+	return 0;
+}
+
+/* 片付け役を起こす (始めていなければ始める)。始められなければ 0 (呼んだ側が自分で片付ける) */
+static int jan_kick(void)
+{
+	if (!__atomic_load_n(&jan_started, __ATOMIC_ACQUIRE)) {
+		static SRWLOCK once = SRWLOCK_INIT;
+		AcquireSRWLockExclusive(&once);
+		if (!jan_started) {
+			jan_evt = CreateEventA(NULL, FALSE, FALSE, NULL);
+			HANDLE t = jan_evt ? CreateThread(NULL, 0, jan_thread, NULL, 0, NULL) : NULL;
+			if (t) {
+				CloseHandle(t);
+				__atomic_store_n(&jan_started, 1, __ATOMIC_RELEASE);
+			} else {
+				__atomic_store_n(&jan_started, -1, __ATOMIC_RELEASE);
+			}
+		}
+		ReleaseSRWLockExclusive(&once);
+	}
+	if (__atomic_load_n(&jan_started, __ATOMIC_ACQUIRE) < 0)
+		return 0;
+	if (__atomic_load_n(&jan_sleeping, __ATOMIC_SEQ_CST))
+		SetEvent(jan_evt);
+	return 1;
+}
+
+static void jan_free(struct server *s)
+{
+	AcquireSRWLockExclusive(&jan_lock);
+	s->jan_next = jan_q;
+	jan_q = s;
+	ReleaseSRWLockExclusive(&jan_lock);
+	if (!jan_kick()) {
+		/* 片付け役がいない: 自分で全部解放する */
+		AcquireSRWLockExclusive(&jan_lock);
+		struct server *q = jan_q;
+		jan_q = NULL;
+		ReleaseSRWLockExclusive(&jan_lock);
+		while (q) {
+			struct server *n = q->jan_next;
+			server_free(q);
+			q = n;
+		}
+	}
+}
+
+/* サーバースレッドの終わり。execve で die にされたものは、した側が待って解放する。ほかは片付け役が解放する (jan_free) */
 static void server_release(struct server *s)
 {
 	AcquireSRWLockExclusive(&slot_lock);
@@ -1407,7 +1652,7 @@ static void server_release(struct server *s)
 	int claimed = s->die;
 	ReleaseSRWLockExclusive(&slot_lock);
 	if (!claimed)
-		server_free(s);
+		jan_free(s);
 	else
 		SetEvent(s->done); /* した側が待って解放する (このスレッドはもう s を触らない) */
 }
@@ -1426,10 +1671,17 @@ static void attach(struct server *s, HANDLE proc)
 					    WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD);
 }
 
+/*
+ * サーバースレッドを動かす。proc の終わりの見張り (attach) は、起きたサーバースレッドが要求を受け始める前に自分で登録する
+ * (server_thread)。前はここで登録していて、スレッドの作成の応答を返すまでの間 (pthread の create + join の 1 周の中) に
+ * 1.5µs ほどかかっていた。go はサーバースレッドが眠っているときだけ鳴らす (回っていれば go_set を見る。lkp_post と同じ形)
+ */
 void server_go(struct server *s, HANDLE proc)
 {
-	attach(s, proc);
-	SetEvent(s->go);
+	s->proc = proc;
+	__atomic_store_n(&s->go_set, 1, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&s->go_sleeping, __ATOMIC_SEQ_CST))
+		SetEvent(s->go);
 }
 
 /* --- execve 相当の処理 (LKL のタスクの中で) ---------------------------------- */
@@ -1608,6 +1860,24 @@ static long long exec_open(int dirfd, const char *path, int at_flags)
 }
 
 /*
+ * Windows のアプリ実行エイリアス (%LOCALAPPDATA%\Microsoft\WindowsApps の winget.exe、wt.exe など。再解析ポイントの
+ * IO_REPARSE_TAG_APPEXECLINK) らしいか。hostfs からは 0 バイトの、開くと EACCES になるファイルに見える (中身が無く、
+ * 再解析ポイントをたどれない)。interop を入れていれば、MZ と同じく中継に渡す (中継の CreateProcessW はエイリアスを
+ * 起動できる)。hostfs の上の、名前が .exe の、0 バイトのふつうのファイルで、このタスクが実行してよいものだけ
+ */
+static int app_alias(int dirfd, const char *path)
+{
+	size_t n = strlen(path);
+	if (!interop_enabled() || (dirfd != LKL_AT_FDCWD && path[0] != '/') || n < 4 || _stricmp(path + n - 4, ".exe"))
+		return 0;
+	struct lkl_stat st;
+	struct lkl_statfs sf;
+	return S(__lkl__NR_newfstatat, dirfd, (long long)path, (long long)&st, 0) == 0 && (st.st_mode & 0170000) == 0100000 &&
+	       st.st_size == 0 && S(__lkl__NR_statfs, (long long)path, (long long)&sf, 0, 0) == 0 &&
+	       sf.f_type == 0x00c0ffee /* hostfs */ && S(__lkl__NR_faccessat, dirfd, (long long)path, 1 /* X_OK */, 0) == 0;
+}
+
+/*
  * execve の実行ファイル (host_task_exec_file で開いて LKL が持つもの。patches/lkl/0026) の off から n バイト読む。
  * 読めたバイト数か負のエラー。実行だけ許されたファイルも読める。fd を介さないので、同じプロセスのほかのスレッドに
  * 読まれない
@@ -1651,6 +1921,50 @@ static void exec_fd_give(struct server *s)
  * 無ければ ENOENT、空の名前は EACCES (Linux は作業ディレクトリを開いてしまう)。確かめないと、新しい ydkproc が
  * 読み込みに失敗してプロセスが 127 で終わるだけになる (ローダーの無いバイナリなど)
  */
+/* check_phdrs の i386 の版 (Elf32: phoff は +28、phentsize は +42、phnum は +44、プログラムヘッダは 32 バイト) */
+static long long check_phdrs32(const u8 *eh)
+{
+	u32 phoff;
+	u16 phentsize, phnum;
+	memcpy(&phoff, eh + 28, 4);
+	memcpy(&phentsize, eh + 42, 2);
+	memcpy(&phnum, eh + 44, 2);
+	if (phentsize != 32 || phnum == 0 || (u32)phnum * 32 > 65536)
+		return -LX_ENOEXEC;
+	u8 *ph = malloc((size_t)phnum * 32);
+	long long r = exec_read(ph, (size_t)phnum * 32, phoff);
+	if (r != (long long)phnum * 32) {
+		free(ph);
+		return -LX_ENOEXEC;
+	}
+	r = 0;
+	for (int i = 0; i < phnum && r == 0; i++) {
+		u32 ptype, poff, fsz;
+		memcpy(&ptype, ph + i * 32, 4);
+		memcpy(&poff, ph + i * 32 + 4, 4);
+		memcpy(&fsz, ph + i * 32 + 16, 4);
+		if (ptype != 3 /* PT_INTERP */)
+			continue;
+		if (fsz < 2 || fsz > LKP_PATH_MAX) {
+			r = -LX_ENOEXEC;
+			break;
+		}
+		char interp[LKP_PATH_MAX + 1];
+		if (exec_read(interp, fsz, poff) != (long long)fsz || interp[fsz - 1]) {
+			r = -LX_ENOEXEC;
+			break;
+		}
+		if (!interp[0]) {
+			r = -LX_EACCES;
+			break;
+		}
+		r = S(__lkl__NR_host_task_exec_file, LKL_EXEC_FILE_INTERP, (long long)interp, 0, 0);
+		break;
+	}
+	free(ph);
+	return r;
+}
+
 static long long check_phdrs(const u8 *eh)
 {
 	u64 phoff;
@@ -1805,14 +2119,21 @@ static long long do_execve(struct server *s, uint32_t seq, long long len, int di
 	 * ldconfig を AT_EMPTY_PATH で exec する)。/proc/self/exe も LKL がプロセスの実行ファイルからたどる。頭や
 	 * プログラムヘッダはこれから読み、戻れない地点で LKL がプロセスの実行ファイル (/proc/<pid>/exe) にする */
 	r = exec_open(dirfd, path, at_flags);
-	if (r < 0)
+	/* Windows のアプリ実行エイリアスは開けない (EACCES)。中身を読まずに MZ と同じく中継に渡す (app_alias) */
+	int alias = r == -LX_EACCES && app_alias(dirfd, path);
+	if (r < 0 && !alias)
 		goto fail;
 	const char *cur = fname; /* 今の段の名前 (インタプリタにはスクリプトのパスとして渡す) */
 	for (int depth = 0;; depth++) {
 		char head[256];
-		r = exec_read(head, sizeof head - 1, 0);
-		if (r < 0)
-			goto fail;
+		if (alias && depth == 0) {
+			memcpy(head, "MZ", 3);
+			r = 2;
+		} else {
+			r = exec_read(head, sizeof head - 1, 0);
+			if (r < 0)
+				goto fail;
+		}
 		head[r] = 0;
 		if (r >= 4 && !memcmp(head, "\177ELF", 4)) {
 			/* 戻れなくなる前に、ydkproc が読み込める ELF か確かめる (64 ビット、リトルエンディアン、実行ファイルか
@@ -1820,21 +2141,29 @@ static long long do_execve(struct server *s, uint32_t seq, long long len, int di
 			u16 type, machine;
 			memcpy(&type, head + 16, 2);
 			memcpy(&machine, head + 18, 2);
-			if (r < 64 || head[4] != 2 || head[5] != 1 || (type != 2 && type != 3) || machine != 62) {
+			/* i386 (32 ビット、EM_386) は ydkproc32.exe で動かす (internal/ia32.md) */
+			int ia32 = r >= 52 && head[4] == 1 && head[5] == 1 && (type == 2 || type == 3) && machine == 3;
+			if (!ia32 && (r < 64 || head[4] != 2 || head[5] != 1 || (type != 2 && type != 3) || machine != 62)) {
 				r = -LX_ENOEXEC;
 				goto fail;
 			}
-			r = check_phdrs((const u8 *)head);
+			s->ia32_spawn = ia32;
+			r = ia32 ? check_phdrs32((const u8 *)head) : check_phdrs((const u8 *)head);
 			if (r < 0)
 				goto fail;
 			break;
 		}
-		if (r < 2 || head[0] != '#' || head[1] != '!' || depth == MAX_INTERP) {
+		/* Windows の .exe (MZ): interop を入れていれば、中継 (src/lx/interop.c) を引数なしのインタプリタにする
+		 * (WSL が binfmt_misc で /init にするのと同じ。interop.c)。入れていなければ今まで通り ENOEXEC */
+		int mz = r >= 2 && head[0] == 'M' && head[1] == 'Z' && interop_enabled();
+		if ((!mz && (r < 2 || head[0] != '#' || head[1] != '!')) || depth == MAX_INTERP) {
 			r = depth == MAX_INTERP ? -LX_ELOOP : -LX_ENOEXEC;
 			goto fail;
 		}
 		/* #!インタプリタ [引数1つ]。argv は インタプリタ [引数] スクリプト 元の argv[1..] になる */
 		char *q = head + 2, *e = strchr(head, '\n');
+		if (mz)
+			q = strcpy(head, IX_TOOL), e = NULL;
 		if (e)
 			*e = 0;
 		while (*q == ' ' || *q == '\t')
@@ -2142,14 +2471,24 @@ static void inherit_comm(struct server *s, struct server *c)
  */
 int commit_low(unsigned long long want, const char *what)
 {
+	static volatile LONG64 ok_until;
+	if (want < (16ull << 20)) {
+		unsigned long long now = GetTickCount64();
+		if (now < (unsigned long long)__atomic_load_n(&ok_until, __ATOMIC_RELAXED))
+			return 0;
+	}
 	MEMORYSTATUSEX ms = {sizeof ms};
 	if (!GlobalMemoryStatusEx(&ms))
 		return 0;
 	unsigned long long reserve = ms.ullTotalPageFile / 16;
 	if (reserve < (1ull << 30))
 		reserve = 1ull << 30;
-	if (ms.ullAvailPageFile >= reserve && ms.ullAvailPageFile - reserve >= want)
+	if (ms.ullAvailPageFile >= reserve && ms.ullAvailPageFile - reserve >= want) {
+		if (ms.ullAvailPageFile - reserve >= (256ull << 20))
+			__atomic_store_n(&ok_until, (LONG64)(GetTickCount64() + 50), __ATOMIC_RELAXED);
 		return 0;
+	}
+	__atomic_store_n(&ok_until, 0, __ATOMIC_RELAXED);
 	static volatile LONG64 logged; /* 最後に出した時刻 (GetTickCount64)。10 秒に 1 回まで */
 	unsigned long long now = GetTickCount64(), last = (unsigned long long)logged;
 	if (now - last >= 10000 && InterlockedCompareExchange64(&logged, (LONG64)now, (LONG64)last) == (LONG64)last)
@@ -2174,6 +2513,7 @@ static long long do_fork(struct server *s, unsigned long long cflags)
 	/* GUI の ydkproc の fork の子は、親の複製 (同じトークンとデスクトップ) なので印を受け継ぐ (execve で外れる) */
 	c->gui = s->gui;
 	c->gui_spawn = 0;
+	c->ia32_spawn = 0;
 	c->sc_admin = s->sc_admin; /* seccomp のフィルタは子に受け継がれる */
 	/* 親のサーバースレッド (このスレッド) は LKL の syscall の外にいるので、親のタスクから複製できる */
 	/* ydkproc の clone の flags のうち host_task_clone が受けるもの (CLONE_PARENT、終了シグナル、CLONE_NEW*、
@@ -2224,9 +2564,31 @@ static long long do_fork(struct server *s, unsigned long long cflags)
 /* 同じプロセスのスレッドのタスクとスロットを作る。スロットのハンドルを ydkproc に複製して lkp_fork で返す */
 static long long do_clone_thread(struct server *s)
 {
+	TT(110);
 	struct server *c = server_take();
+	TT(111);
 	if (!c)
 		return -LX_EAGAIN;
+	/* 同じ ydkproc の終わったスレッドのスロットを使い回す (kept_put の注釈)。作り置きのスロットと入れ替え、外したほうは
+	 * 予備にする (まだ誰にも渡していない) */
+	struct slot_set ks;
+	int reuse = kept_take(s, &ks);
+	if (reuse) {
+		/* 頭を新しいスロットと同じにする (コミットした区切りの印は残す)。前のスレッドは応答を読み終えていて (exit_ack)、もう書かない */
+		memset(ks.sh, 0, offsetof(struct lkp_slot, committed));
+		struct slot_set fresh;
+		slot_swap(c, &ks, &fresh);
+		AcquireSRWLockExclusive(&slot_lock);
+		slots[ks.idx] = c;
+		int spare = nspare_ss < SPARE_SS;
+		if (spare) {
+			spare_ss[nspare_ss++] = fresh;
+			slots[fresh.idx] = &slot_dummy;
+		}
+		ReleaseSRWLockExclusive(&slot_lock);
+		if (!spare)
+			slot_close(&fresh);
+	}
 	memcpy(c->exe, s->exe, sizeof c->exe);
 	memcpy(c->cmd, s->cmd, s->cmdlen);
 	c->cmdlen = s->cmdlen;
@@ -2234,20 +2596,26 @@ static long long do_clone_thread(struct server *s)
 	c->sh->flags = s->sh->flags; /* -v、--no-fast */
 	c->gui = s->gui; /* 同じ ydkproc のスレッド */
 	c->gui_spawn = 0;
+	c->ia32_spawn = 0;
 	c->sc_admin = s->sc_admin;
+	TT(112);
 	if (server_launch(c, s->tid, LKL_CLONE_THREAD | LKL_CLONE_SIGHAND | LKL_CLONE_FILES | LKL_CLONE_FS, 0) < 0) {
 		server_free(c);
 		return -LX_EAGAIN;
 	}
-	/* サーバースレッドがタスクを作る間 (起きるまでが長い) に、スロットのハンドルを ydkproc に複製しておく */
+	TT(113);
+	/* サーバースレッドがタスクを作る間 (起きるまでが長い) に、スロットのハンドルを ydkproc に複製しておく (使い回しのスロットなら
+	 * ydkproc はもう持っている) */
 	HANDLE cur = GetCurrentProcess(), h[4] = {c->section, c->req, c->resp, c->sig}, d[4] = {0}, p = NULL;
 	int ok = DuplicateHandle(cur, s->proc, cur, &p, 0, FALSE, DUPLICATE_SAME_ACCESS);
-	for (int i = 0; ok && i < 4; i++)
+	for (int i = 0; ok && !reuse && i < 4; i++)
 		/* 継承可能にしておく: このプロセスが fork したとき、子は複製されたハンドルを閉じてスロットを外す */
 		ok = DuplicateHandle(cur, h[i], s->proc, &d[i], 0, TRUE, DUPLICATE_SAME_ACCESS);
 	if (!ok)
 		lkr_log("スレッドのスロットのハンドルを ydkproc に渡せません (err %lu)", GetLastError());
+	TT(114);
 	long tid = server_started(c);
+	TT(115);
 	if (tid < 0 || !ok) {
 		/* ydkproc に置いた複製は閉じる (-ERESTARTNOINTR はふつうに起きる) */
 		for (int i = 0; i < 4; i++)
@@ -2271,7 +2639,9 @@ static long long do_clone_thread(struct server *s)
 	f->sig = (uint64_t)(uintptr_t)d[3];
 	f->tid = c->vtid;
 	uint32_t pt = ptrace_report_child(s, LKL_PTRACE_ATTACH_CLONE, tid);
+	TT(116);
 	server_go(c, p);
+	TT(117);
 	if (pt & LKL_PTRACE_TRACED)
 		ptrace_report_child(s, LKL_PTRACE_REPORT_CLONE, tid);
 	return c->vtid;
@@ -2673,14 +3043,19 @@ static int srv_wait(struct server *s, uint32_t want, int spin)
 	uint64_t t0 = __rdtsc(), cycles = spin == 2 ? LKP_SPIN_LONG : LKP_SPIN_CYCLES;
 	if (!spin)
 		goto sleep;
-	while (__atomic_load_n(&sh->req_seq, __ATOMIC_ACQUIRE) != want) {
+	for (;;) {
+		/* lkp_wait と同じく、初めの LKP_SPIN_TIGHT は _mm_pause を挟まない */
+		for (int i = 0; i < 16; i++)
+			if (__atomic_load_n(&sh->req_seq, __ATOMIC_ACQUIRE) == want)
+				return 0;
 		if (s->sigcheck)
 			return 1;
-		if (__rdtsc() - t0 > cycles)
+		uint64_t dt = __rdtsc() - t0;
+		if (dt > cycles)
 			goto sleep;
-		_mm_pause();
+		if (dt > LKP_SPIN_TIGHT)
+			_mm_pause();
 	}
-	return 0;
 sleep:
 	for (;;) {
 		__atomic_store_n(&sh->srv_waiting, 1, __ATOMIC_SEQ_CST);
@@ -2699,6 +3074,15 @@ sleep:
 			return 1;
 		if (r == WAIT_TIMEOUT)
 			return 2;
+		/* 要求の無いまま起こされた: ydkproc がこのスレッドを futex の待ちから起こした (lk_thread_poke) か、前の知らせの残り。
+		 * 起きたスレッドはすぐ syscall を出すことが多いので、少し回って待つ */
+		for (uint64_t t1 = __rdtsc(); __rdtsc() - t1 < LKP_SPIN_CYCLES;) {
+			if (__atomic_load_n(&sh->req_seq, __ATOMIC_ACQUIRE) == want)
+				return 0;
+			if (s->sigcheck)
+				return 1;
+			_mm_pause();
+		}
 	}
 }
 
@@ -2885,7 +3269,9 @@ static DWORD WINAPI server_thread(void *arg)
 	struct server *s = arg;
 	struct lkp_slot *sh = s->sh;
 
+	TT(120);
 	long long tid = S(__lkl__NR_host_task_clone, s->from, s->clone_flags, 0, 0);
+	TT(121);
 	if (tid >= 0 && s->exec) {
 		/* 最初のプロセス: 自分のセッションとプロセスグループを持たせる (host0 のものは 0)。
 		 * pty なら fd 0 (従側) を制御端末にする。パイプなら Ctrl-C の SIGINT はこのプロセスグループに送る */
@@ -2938,6 +3324,7 @@ static DWORD WINAPI server_thread(void *arg)
 	sh->wtid = 0; /* ydkproc のスレッドが書く (lk_thread_owner) */
 	sh->native_wait = 0;
 	int is_thread = (s->clone_flags & LKL_CLONE_THREAD) != 0;
+	TT(122);
 	__atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
 	SetEvent(s->ready);
 	if (tid < 0) {
@@ -2947,7 +3334,13 @@ static DWORD WINAPI server_thread(void *arg)
 		SetEvent(s->done); /* 呼んだ側 (do_fork など) が待って解放する */
 		return 1;
 	}
-	for (;;) {
+	/* go を少し回って待ち (スレッドなら親のサーバーがすぐ server_go する)、来なければ眠る */
+	for (uint64_t t0 = __rdtsc(); !__atomic_load_n(&s->go_set, __ATOMIC_ACQUIRE) && __rdtsc() - t0 < LKP_SPIN_CYCLES;)
+		_mm_pause();
+	while (!__atomic_load_n(&s->go_set, __ATOMIC_SEQ_CST)) {
+		__atomic_store_n(&s->go_sleeping, 1, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&s->go_set, __ATOMIC_SEQ_CST))
+			break;
 		HANDLE hs[2] = {s->go, s->prego};
 		if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0)
 			break;
@@ -2955,6 +3348,11 @@ static DWORD WINAPI server_thread(void *arg)
 		if (!s->dead && sig_pending_now())
 			sig_fetch(s, 0);
 	}
+	__atomic_store_n(&s->go_sleeping, 0, __ATOMIC_SEQ_CST);
+	TT(123);
+	/* ydkproc の終わりの見張り (server_go の注釈)。要求を受ける前なので、syscall の途中で終わったものは必ず見つかる */
+	if (s->proc && !s->wait)
+		attach(s, s->proc);
 	if (s->dead) {
 		/* 止まっている間にシグナルで終わった */
 		stop_ydkproc(s, 128 + 9);
@@ -3020,6 +3418,7 @@ static DWORD WINAPI server_thread(void *arg)
 			}
 			break; /* fork の途中の子は out で終わらせる */
 		}
+		TT(100);
 		long long nr = sh->nr;
 		long long a[6], r;
 		memcpy(a, sh->args, sizeof a);
@@ -3117,8 +3516,16 @@ static DWORD WINAPI server_thread(void *arg)
 			int exiting = nr == __lkl__NR_exit || nr == __lkl__NR_exit_group;
 			if (exiting)
 				__atomic_store_n(&s->dead, 1, __ATOMIC_SEQ_CST);
-			if (nr == __lkl__NR_exit)
+			if (nr == __lkl__NR_exit) {
 				s->thread_exit = 1; /* スレッドの終了。ydkproc は続く (最後のスレッドは exit_group にしてくる) */
+				/* ydkproc はスレッドの CPU 時間 (ns) を 2 つ目と 3 つ目の引数に載せてくる (lk_thread_exit_call。前は別の
+				 * 往復の host_task_cputime だった。値はこのタスクのものにしか使われず、ydkproc が host_task_cputime で
+				 * 知らせられるものと同じ) */
+				if (a[1] > 0 || a[2] > 0)
+					S(__lkl__NR_host_task_cputime, a[1], a[2], 0, 0);
+				/* 4 つ目が 1 なら、ydkproc はスロットを使い回しに取っておく (kept_put) */
+				s->keep_req = a[3] == 1;
+			}
 			if (sh->sig_head != __atomic_load_n(&sh->sig_tail, __ATOMIC_ACQUIRE) && may_block(nr)) {
 				sig_requeue(s);
 				s->sigcheck = 1; /* 中断されなかったときも、終わったら取り出し直す */
@@ -3142,7 +3549,9 @@ static DWORD WINAPI server_thread(void *arg)
 				a[pi] = (long long)path;
 				r = lkl_syscall(nr, a);
 			} else if (pi < 0 && !fuse_rw(s, nr, a, &r)) {
+				TT(101);
 				r = client_syscall(s, nr, a);
+				TT(102);
 			}
 			if (nr == __lkl__NR_openat && r >= 0 && !fuse_used) {
 				size_t pl = strlen(path);
@@ -3172,6 +3581,7 @@ static DWORD WINAPI server_thread(void *arg)
 			lkr_log("tid %lld: syscall %lld (0x%llx, 0x%llx, 0x%llx) = %lld", tid, nr,
 				a[0], a[1], a[2], r);
 		sh->ret = r;
+		TT(103);
 		lkp_post(&sh->resp_seq, seq, &sh->cli_waiting, s->resp);
 		seq++;
 		spin = 1;
@@ -3186,6 +3596,10 @@ out:
 	if (s->pending)
 		do_fork_done(s, 0, 0, 0);
 	sh->dead = 1;
+	/* スレッドの終わりで、ydkproc がスロットを取っておくと知らせてきたら、同じ ydkproc の次のスレッドに使い回す。応答は送った後で、
+	 * ydkproc の終わったスレッドが書くのは応答を読んだ印 (exit_ack) だけ。kept_take はそれを見てから渡す */
+	if (s->keep_req && s->thread_exit && !s->die && !s->vshared && s->proc)
+		kept_put(s);
 	/* プロセスの終了なら、ydkproc は応答を受けてすぐ終わる。終わってからスロットを外す
 	 * (スレッドの終了なら ydkproc は続いていて、そのスレッドがスロットを外す。親の ydkproc の中の vfork の子は、
 	 * そのスレッドが応答か dead を見てスロットを外す。応答を返さずに終わったとき (シグナルで死んだなど) のために起こす) */
@@ -3218,9 +3632,17 @@ die:
 #define SPOOL_MAX 32
 struct spool {
 	struct spool *next;
-	HANDLE evt;          /* job が来た */
-	struct server *job;
+	HANDLE evt;          /* job が来た (眠っているときだけ鳴らす) */
+	struct server *volatile job;
+	volatile LONG sleeping; /* evt で眠っている (server_launch が見る) */
 };
+
+/*
+ * 仕事を終えたサーバースレッドが次の仕事を回って待つ長さ (TSC のサイクル。3GHz で約 100µs)。スレッドを作って終わらせる
+ * プログラム (pthread の create + join をくり返すもの、スレッドプールの伸び縮み) では、終わったスレッドのサーバーが
+ * 次の clone の仕事をすぐ受け取れる (眠っていると、起こされて動き出すまで 4µs ほどかかっていた)
+ */
+#define SPOOL_SPIN 300000ull
 static SRWLOCK spool_lock = SRWLOCK_INIT;
 static struct spool *spool_idle;
 static int spool_n;
@@ -3232,7 +3654,9 @@ static DWORD WINAPI pool_thread(void *arg)
 		server_thread(p->job); /* p->job はもう触らない (解放されているかもしれない) */
 		if (hostsync_thread_has_task())
 			break;
-		prefab_fill();
+		/* 作り置きの補充は片付け役に任せる (jan_thread)。片付け役がいなければ自分で */
+		if (__atomic_load_n(&prefab_n, __ATOMIC_RELAXED) < PREFAB_MAX && !jan_kick())
+			prefab_fill();
 		AcquireSRWLockExclusive(&spool_lock);
 		int keep = spool_n < SPOOL_MAX;
 		if (keep) {
@@ -3242,7 +3666,21 @@ static DWORD WINAPI pool_thread(void *arg)
 			spool_n++;
 		}
 		ReleaseSRWLockExclusive(&spool_lock);
-		if (!keep || WaitForSingleObject(p->evt, INFINITE) != WAIT_OBJECT_0)
+		if (!keep)
+			break;
+		/* 次の仕事を少し回って待ち、来なければ眠る。server_launch は job を書いてから sleeping を見るので、どちらかが
+		 * 相手の書き込みを見る (lkp_post と同じ形) */
+		struct server *j = NULL;
+		for (uint64_t t0 = __rdtsc(); !(j = __atomic_load_n(&p->job, __ATOMIC_ACQUIRE)) && __rdtsc() - t0 < SPOOL_SPIN;)
+			_mm_pause();
+		while (!j) {
+			__atomic_store_n(&p->sleeping, 1, __ATOMIC_SEQ_CST);
+			if (!(j = __atomic_load_n(&p->job, __ATOMIC_SEQ_CST)) && WaitForSingleObject(p->evt, INFINITE) != WAIT_OBJECT_0)
+				break;
+			__atomic_store_n(&p->sleeping, 0, __ATOMIC_SEQ_CST);
+			j = __atomic_load_n(&p->job, __ATOMIC_SEQ_CST); /* 前の知らせの残りで起きたなら NULL のまま (眠り直す) */
+		}
+		if (!j)
 			break;
 	}
 	CloseHandle(p->evt);
@@ -3264,8 +3702,13 @@ static int server_launch(struct server *s, long from, unsigned long clone_flags,
 	}
 	ReleaseSRWLockExclusive(&spool_lock);
 	if (p) {
-		p->job = s;
-		SetEvent(p->evt);
+		__atomic_store_n(&p->job, s, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&p->sleeping, __ATOMIC_SEQ_CST)) {
+			TT(130);
+			SetEvent(p->evt);
+		} else {
+			TT(131);
+		}
 	} else {
 		p = calloc(1, sizeof *p);
 		if (p)
@@ -3275,6 +3718,7 @@ static int server_launch(struct server *s, long from, unsigned long clone_flags,
 			return -LX_EAGAIN;
 		}
 		p->job = s;
+		TT(132);
 		/* LKL のカーネルのコードはこのスレッドのスタックで動くので、既定の大きさのままにする */
 		HANDLE t = CreateThread(NULL, 0, pool_thread, p, 0, NULL);
 		if (!t) {

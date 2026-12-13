@@ -183,6 +183,7 @@ i64 lkr_fast_syscall(u64 nr, i64 *args, const u8 *xsave)
 	}
 	lkr_cur->fast_nr = nr;
 	lkr_cur->sys_rsp = (u64)args[11];
+	mem_stack_check(lkr_cur, (u64)args[11]);
 	lkr_cur->sys_ip = (u64)args[10]; /* 戻り先 = syscall 命令の次 (seccomp)。TRAP の SIGSYS は lkr_fast_sigtrap で配送する */
 	i64 r = sys_call(nr, args);
 	if (built) {
@@ -212,6 +213,13 @@ static void xsave_init(void)
 	lkr_xsave_mask = (u32)(xcr0 & 0xe7);
 	__cpuid_count(0xd, 0, a, b, c, d);
 	lkr_xsave_size = ((u64)b + 63 + 64) & ~63ull;
+}
+
+/* i386 の速い経路 (ia32.c) も xsave の大きさを使う */
+void fast_xsave_init(void)
+{
+	if (!lkr_xsave_size)
+		xsave_init();
 }
 
 /*

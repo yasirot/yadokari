@@ -19,6 +19,7 @@
 #include <lkl.h>
 #include <lkl_host.h>
 #include "boot.h"
+#include "wintz.h"
 #include "../runtime/runtime.h"
 
 long long boot_sys(long nr, long long a, long long b, long long c, long long d)
@@ -91,6 +92,7 @@ long long boot_hi_fd(long long fd)
 
 static void boot_hostfs(void);
 static void boot_gpu(void);
+static void boot_lxtools(void);
 static void boot_system(void);
 static void mkdir_p(const char *dir);
 static int lkl_path_of(const char *win, char *out, size_t n, int esc);
@@ -116,6 +118,8 @@ struct winenv {
 	int ndns;
 	int ipv6;                 /* Windows に IPv6 の大域の経路がある */
 	char state[MAX_PATH * 3]; /* %LOCALAPPDATA%\ydk\ydkg (UTF-8。無ければ空) */
+	char tz[128];             /* タイムゾーンの IANA の名前 (wintz_query。無ければ空) */
+	char tzposix[160];        /* 同じく POSIX の TZ 文字列 (作れなければ空) */
 };
 static struct winenv wenv;
 
@@ -362,6 +366,12 @@ unsigned boot_winenv_collect(char *buf, unsigned size)
 	char u[MAX_PATH * 3];
 	if (state_dir(w, u, sizeof u) == 0)
 		ADD("state=%s\n", u);
+	char iana[128], posix[160];
+	if (wintz_query(iana, sizeof iana, posix, sizeof posix) == 0) {
+		if (iana[0])
+			ADD("tz=%s\n", iana);
+		ADD("tzposix=%s\n", posix);
+	}
 #undef ADD
 	return len;
 }
@@ -397,6 +407,10 @@ static void winenv_fetch(void)
 			wenv.ipv6 = atoi(v);
 		else if (!strcmp(line, "state"))
 			snprintf(wenv.state, sizeof wenv.state, "%s", v);
+		else if (!strcmp(line, "tz"))
+			snprintf(wenv.tz, sizeof wenv.tz, "%s", v);
+		else if (!strcmp(line, "tzposix"))
+			snprintf(wenv.tzposix, sizeof wenv.tzposix, "%s", v);
 	}
 }
 
@@ -1014,7 +1028,7 @@ static int hostfs_policy_all(const char *imgpath)
 			hostfs_rule_w(w, HOSTFS_RW, HOSTFS_OWNER_YDKG, 0);
 	}
 	if (hostfs_rules_lost()) {
-		lkr_log("hostfs の守りの規則を入れられません (多すぎるか、メモリがありません)");
+		lkr_log("hostfs のセキュリティの規則を入れられません (多すぎるか、メモリがありません)");
 		return -1;
 	}
 	return 0;
@@ -1279,6 +1293,7 @@ int boot_kernel(const char *imgpath, int verbose)
 	boot_net_files();
 	boot_hostfs();
 	boot_gpu();
+	boot_lxtools();
 	boot_system();
 	/* マウントの伝播を共有にする (systemd が PID 1 のホストと同じ。systemd の mount_setup の mount --make-rshared /)。
 	 * Docker の rslave の bind (distrobox の /dev:/dev:rslave など) は、元が shared か slave でないと
@@ -1474,6 +1489,80 @@ static void make_kvm_node(void)
 		lkl_syscall(__lkl__NR_fchownat, p);
 	}
 	L(__lkl__NR_fchmodat, LKL_AT_FDCWD, "/dev/kvm", gid >= 0 ? 0660 : 0666, 0);
+}
+
+/* --- Linux 側の道具 (src/lx。ydkpath、interop の中継) ----------------------------------------------------- */
+#define LX_DIR "/usr/lib/ydk"
+/* tools/build/build-progs.sh が ELF を埋め込んだもの (lxbin.S) */
+extern const unsigned char lxbin_ydkpath[], lxbin_ydkpath_end[], lxbin_interop[], lxbin_interop_end[], lxbin_ydkopen[],
+	lxbin_ydkopen_end[];
+static const struct {
+	const char *name;
+	const unsigned char *b, *e;
+	int link;          /* /usr/bin からリンクする (interop の中継は ydkd が execve で使うだけ) */
+	const char *alias; /* /usr/bin のこの名前からもリンクする (ydkopen は xdg-open。xdg-utils が無いとき) */
+} lxtools[] = {
+	{"ydkpath", lxbin_ydkpath, lxbin_ydkpath_end, 1, NULL},
+	{"interop", lxbin_interop, lxbin_interop_end, 0, NULL},
+	{"ydkopen", lxbin_ydkopen, lxbin_ydkopen_end, 1, "xdg-open"},
+};
+
+/* /usr/bin/<name> → path のリンクを置く: 無いときと、前に ydkd が置いた (/usr/lib/ydk/ を指す) ときだけ */
+static void lxtool_link(const char *name, const char *path)
+{
+	char link[128], cur[128];
+	snprintf(link, sizeof link, "/usr/bin/%s", name);
+	long long cl = L(__lkl__NR_readlinkat, LKL_AT_FDCWD, link, cur, sizeof cur - 1);
+	cur[cl > 0 ? cl : 0] = 0;
+	if (cl == -2 /* ENOENT */)
+		L(__lkl__NR_symlinkat, path, LKL_AT_FDCWD, link, 0);
+	else if (cl > 0 && !strncmp(cur, LX_DIR "/", strlen(LX_DIR) + 1) && strcmp(cur, path)) {
+		L(__lkl__NR_unlinkat, LKL_AT_FDCWD, link, 0, 0);
+		L(__lkl__NR_symlinkat, path, LKL_AT_FDCWD, link, 0);
+	}
+}
+
+/*
+ * 道具を tmpfs の /usr/lib/ydk に書き出し (イメージには書かないので、いつも ydkd と同じ版。/usr/lib/wsl と同じ形)、
+ * /usr/bin/<名前> からリンクする (PATH を作り直すログインシェル、sudo、cron からも見つかるように。WSL の
+ * /usr/bin/wslpath と同じ)。リンクは、無いときと、前に ydkd が置いた (/usr/lib/ydk/ を指す) ときだけ置く。同じ名前の
+ * ほかのものはユーザーのものとして残す。読み取り専用の / では何もしない
+ */
+static void boot_lxtools(void)
+{
+	if (root_ro)
+		return;
+	mkdir_p(LX_DIR);
+	long long r = L(__lkl__NR_mount, "tmpfs", LX_DIR, "tmpfs", 0);
+	if (r < 0) {
+		lkr_log("%s をマウントできません (%lld)", LX_DIR, r);
+		return;
+	}
+	L(__lkl__NR_fchmodat, LKL_AT_FDCWD, LX_DIR, 0755, 0);
+	for (size_t i = 0; i < sizeof lxtools / sizeof lxtools[0]; i++) {
+		char path[128];
+		snprintf(path, sizeof path, LX_DIR "/%s", lxtools[i].name);
+		long long fd = L(__lkl__NR_openat, LKL_AT_FDCWD, path, LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC, 0755);
+		if (fd < 0)
+			continue;
+		const unsigned char *p = lxtools[i].b;
+		while (p < lxtools[i].e) {
+			long long w = L(__lkl__NR_write, fd, p, lxtools[i].e - p, 0);
+			if (w <= 0)
+				break;
+			p += w;
+		}
+		L(__lkl__NR_close, fd, 0, 0, 0);
+		if (p != lxtools[i].e) {
+			lkr_log("%s を書けません", path);
+			continue;
+		}
+		if (!lxtools[i].link)
+			continue;
+		lxtool_link(lxtools[i].name, path);
+		if (lxtools[i].alias)
+			lxtool_link(lxtools[i].alias, path);
+	}
 }
 
 /* Windows のパス ("C:\Program Files\WSL\lib") を boot_hostfs のマウントから見たパスにする。
@@ -1739,6 +1828,8 @@ static void boot_hosts_entry(void)
 	write_file("/etc/hosts", buf);
 }
 
+static void boot_timezone(void);
+
 /*
  * /etc/resolv.conf: 無いか、前に ydkd が作ったものなら、Windows の DNS サーバーで作り直す (WSL と同じ)。
  * ホスト名は /etc/hostname
@@ -1780,6 +1871,118 @@ void boot_net_files(void)
 			L(__lkl__NR_sethostname, buf, strlen(buf), 0, 0);
 	}
 	boot_hosts_entry();
+	boot_timezone();
+}
+
+/* --- タイムゾーン -------------------------------------------------------------- */
+#define TZ_DIR "/var/lib/ydk"
+#define TZ_LAST TZ_DIR "/localtime-link" /* ydkd が前に /etc/localtime に書いたリンク先 */
+#define TZ_FILE TZ_DIR "/localtime"      /* tzdata の無いときに作る TZif */
+#define ZONEINFO "/usr/share/zoneinfo/"
+
+/* /usr/share/zoneinfo/<name> が TZif か (tzdata が入っていて、その名前があるか) */
+static int zoneinfo_has(const char *name)
+{
+	char path[256], head[8];
+	if (!name || !wintz_name_ok(name))
+		return 0;
+	snprintf(path, sizeof path, ZONEINFO "%s", name);
+	return read_file(path, head, sizeof head) >= 4 && !memcmp(head, "TZif", 4);
+}
+
+/* /etc/localtime が、ydkd が書き換えてよいものか: 無い、リンク先が無い (tzdata の無い ubuntu-base の Etc/UTC など)、
+ * 前に ydkd が書いたリンクのまま、Etc/UTC か UTC (tzdata の既定。選んだものと区別できない) のどれか。ふつうの
+ * ファイル (ゾーンのファイルを写したもの) と、ユーザーがほかのゾーンにしたリンクは、ユーザーが決めたものとして残す。
+ * cur には今のリンク先 (無ければ "") を入れる */
+static int localtime_ours(char *cur, size_t n)
+{
+	long long cl = L(__lkl__NR_readlinkat, LKL_AT_FDCWD, "/etc/localtime", cur, n - 1);
+	cur[cl > 0 ? cl : 0] = 0;
+	if (cl == -2 /* ENOENT */)
+		return 1;
+	if (cl < 0)
+		return 0; /* -EINVAL: リンクでない */
+	char last[256], head[8];
+	if (read_file(TZ_LAST, last, sizeof last) > 0) {
+		last[strcspn(last, "\n")] = 0;
+		if (!strcmp(last, cur))
+			return 1;
+	}
+	if (read_file("/etc/localtime", head, sizeof head) < 0)
+		return 1;
+	static const char *const utc[] = {"Etc/UTC", "UTC", "Etc/Universal", "Universal", "Etc/Zulu", "Zulu"};
+	const char *z = strstr(cur, "zoneinfo/");
+	for (size_t i = 0; z && i < sizeof utc / sizeof utc[0]; i++)
+		if (!strcmp(z + 9, utc[i]))
+			return 1;
+	return 0;
+}
+
+/*
+ * /etc/localtime を Windows のタイムゾーンにする (WSL の [time] useWindowsTimezone と同じく起動のたびに)。tzdata が
+ * あれば /usr/share/zoneinfo/<IANA の名前> へのリンク (名前をリンク先から読むプログラムがあるので 1 段のリンク)、
+ * 無ければ Windows の規則から作った TZif (/var/lib/ydk/localtime) へのリンクにする。ユーザーが自分で決めたもの
+ * (localtime_ours) と、読み取り専用の / では何もしない。/etc/timezone (Debian) は、あれば名前をそろえる
+ */
+static void boot_timezone(void)
+{
+	char iana[128] = "", posix[160] = "";
+	if (root_ro)
+		return;
+	if (remote()) {
+		snprintf(iana, sizeof iana, "%s", wenv.tz);
+		snprintf(posix, sizeof posix, "%s", wenv.tzposix);
+	} else if (wintz_query(iana, sizeof iana, posix, sizeof posix) < 0)
+		posix[0] = 0;
+	if (!posix[0])
+		return;
+	char cur[256];
+	if (!localtime_ours(cur, sizeof cur))
+		return;
+	const char *name = NULL;
+	if (zoneinfo_has(iana))
+		name = iana;
+	else if (wintz_new_name(iana) && zoneinfo_has(wintz_new_name(iana)))
+		name = wintz_new_name(iana);
+	char target[256];
+	mkdir_p(TZ_DIR);
+	if (name)
+		snprintf(target, sizeof target, ZONEINFO "%s", name);
+	else {
+		unsigned char f[512];
+		int n = wintz_tzif(posix, f, sizeof f);
+		if (n < 0)
+			return;
+		long long fd = L(__lkl__NR_openat, LKL_AT_FDCWD, TZ_FILE, LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC, 0644);
+		if (fd < 0)
+			return;
+		long long w = L(__lkl__NR_write, fd, f, n, 0);
+		L(__lkl__NR_close, fd, 0, 0, 0);
+		if (w != n)
+			return;
+		snprintf(target, sizeof target, "%s", TZ_FILE);
+	}
+	if (strcmp(cur, target)) {
+		/* 別名に作ってから置き換える (途中で止まっても /etc/localtime が無くならない) */
+		L(__lkl__NR_unlinkat, LKL_AT_FDCWD, "/etc/.localtime.ydk", 0, 0);
+		long long r = L(__lkl__NR_symlinkat, target, LKL_AT_FDCWD, "/etc/.localtime.ydk", 0);
+		if (r >= 0)
+			r = L(__lkl__NR_renameat2, LKL_AT_FDCWD, "/etc/.localtime.ydk", LKL_AT_FDCWD, "/etc/localtime");
+		if (r < 0) {
+			L(__lkl__NR_unlinkat, LKL_AT_FDCWD, "/etc/.localtime.ydk", 0, 0);
+			lkr_log("/etc/localtime を %s にできません (%lld)", target, r);
+			return;
+		}
+	}
+	char line[300];
+	snprintf(line, sizeof line, "%s\n", target);
+	write_file(TZ_LAST, line);
+	char old[256];
+	if (name && read_file("/etc/timezone", old, sizeof old) >= 0) {
+		snprintf(line, sizeof line, "%s\n", name);
+		if (strcmp(old, line))
+			write_file("/etc/timezone", line);
+	}
 }
 
 /* --- 標準入出力の中継 ------------------------------------------------------- */
@@ -1998,7 +2201,8 @@ static int tty_setup(void)
 	SetConsoleCP(CP_UTF8);
 	SetConsoleOutputCP(CP_UTF8);
 	SetConsoleMode(con_in, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT);
-	SetConsoleMode(con_out, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING |
+	/* ENABLE_WRAP_AT_EOL_OUTPUT: 右端で折り返す (Linux の端末の既定の DECAWM。src/ydk/main.c と同じ) */
+	SetConsoleMode(con_out, ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING |
 					DISABLE_NEWLINE_AUTO_RETURN);
 	tty_resize();
 	tty_mode = 1;

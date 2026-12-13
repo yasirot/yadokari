@@ -37,6 +37,7 @@
 #include "boot.h"
 #include "vhdx-format.h"
 #include "../runtime/runtime.h"
+#include "../lkp.h"
 
 #define KB 1024ull
 #define MB (1024ull * 1024)
@@ -101,13 +102,17 @@ static int checksum_ok(void *buf, size_t n, uint32_t *field)
 static int pread_all(HANDLE h, void *buf, uint64_t len, uint64_t off)
 {
 	uint8_t *p = buf;
+	lkp_slot_commit(buf, (size_t)len); /* O_DIRECT ではユーザーのバッファ (スロット) が来る。ReadFile は予約だけのページで失敗する */
 	while (len) {
 		DWORD chunk = len > (1u << 30) ? 1u << 30 : (DWORD)len, got = 0;
 		OVERLAPPED ov = {0};
 		ov.Offset = (DWORD)off;
 		ov.OffsetHigh = (DWORD)(off >> 32);
-		if (!ReadFile(h, p, chunk, &got, &ov) || got != chunk)
+		if (!ReadFile(h, p, chunk, &got, &ov) || got != chunk) {
+			if (GetLastError() == ERROR_NOACCESS)
+				lkr_log("vhdx: 読み先 %p に書けません (ERROR_NOACCESS)", p);
 			return -1;
+		}
 		p += chunk;
 		off += chunk;
 		len -= chunk;
@@ -118,13 +123,17 @@ static int pread_all(HANDLE h, void *buf, uint64_t len, uint64_t off)
 static int pwrite_all(HANDLE h, const void *buf, uint64_t len, uint64_t off)
 {
 	const uint8_t *p = buf;
+	lkp_slot_commit(buf, (size_t)len);
 	while (len) {
 		DWORD chunk = len > (1u << 30) ? 1u << 30 : (DWORD)len, put = 0;
 		OVERLAPPED ov = {0};
 		ov.Offset = (DWORD)off;
 		ov.OffsetHigh = (DWORD)(off >> 32);
-		if (!WriteFile(h, p, chunk, &put, &ov) || put != chunk)
+		if (!WriteFile(h, p, chunk, &put, &ov) || put != chunk) {
+			if (GetLastError() == ERROR_NOACCESS)
+				lkr_log("vhdx: 書く元 %p を読めません (ERROR_NOACCESS)", p);
 			return -1;
+		}
 		p += chunk;
 		off += chunk;
 		len -= chunk;
@@ -1004,9 +1013,62 @@ static int vhdx_request(struct lkl_disk disk, struct lkl_blk_req *req)
 		} else {
 			AcquireSRWLockShared(&v->lock);
 		}
-		for (int i = 0; r == 0 && i < req->count; i++) {
-			r = vhdx_io(v, write, req->buf[i].iov_base, off, req->buf[i].iov_len);
-			off += req->buf[i].iov_len;
+		if (req->count == 1) {
+			r = vhdx_io(v, write, req->buf[0].iov_base, off, req->buf[0].iov_len);
+		} else {
+			/* scatter-gather (ext4 readahead 等の 4 KiB × N ページ) を最大 256 KiB ごとにまとめて ReadFile/WriteFile を減らす */
+			static __thread uint8_t *sg_buf;
+			if (!sg_buf)
+				sg_buf = malloc(256u << 10);
+			int i = 0;
+			while (r == 0 && i < req->count) {
+				/* メモリ上で連続していればコピーなしでそのまま 1 回にまとめる */
+				uint8_t *base = req->buf[i].iov_base;
+				uint64_t span = req->buf[i].iov_len;
+				int j = i + 1;
+				while (j < req->count && (uint8_t *)req->buf[j].iov_base == base + span) {
+					span += req->buf[j].iov_len;
+					j++;
+				}
+				if (j > i + 1 || !sg_buf || req->buf[i].iov_len >= (256u << 10)) {
+					r = vhdx_io(v, write, base, off, span);
+					off += span;
+					i = j;
+					continue;
+				}
+				/* 非連続の複数 iov を最大 256 KiB までまとめる */
+				uint64_t batch = 0;
+				int k = i;
+				while (k < req->count && batch + req->buf[k].iov_len <= (256u << 10)) {
+					batch += req->buf[k].iov_len;
+					k++;
+				}
+				if (k <= i + 1) {
+					r = vhdx_io(v, write, base, off, req->buf[i].iov_len);
+					off += req->buf[i].iov_len;
+					i++;
+					continue;
+				}
+				if (write) {
+					uint64_t pos = 0;
+					for (int m = i; m < k; m++) {
+						memcpy(sg_buf + pos, req->buf[m].iov_base, req->buf[m].iov_len);
+						pos += req->buf[m].iov_len;
+					}
+					r = vhdx_io(v, 1, sg_buf, off, batch);
+				} else {
+					r = vhdx_io(v, 0, sg_buf, off, batch);
+					if (r == 0) {
+						uint64_t pos = 0;
+						for (int m = i; m < k; m++) {
+							memcpy(req->buf[m].iov_base, sg_buf + pos, req->buf[m].iov_len);
+							pos += req->buf[m].iov_len;
+						}
+					}
+				}
+				off += batch;
+				i = k;
+			}
 		}
 		/* ブロックを足したら、返す前に BAT を書く (LKL は FLUSH を出さないので、ここで書かないと ydkd が強制終了した
 		 * ときに足したブロックが消える。commit_bat) */
@@ -1171,7 +1233,7 @@ static void compact(struct vhdx *v)
 			slot_push(v, old[k]);
 		}
 	if (moved || v->file_size != before)
-		lkr_log("%s: VHDX を詰めました (%llu MB 写し、ファイル %llu MB → %llu MB%s)", v->path,
+		lkr_log("%s: VHDX を詰めました (%llu MB コピーし、ファイル %llu MB → %llu MB%s)", v->path,
 			(unsigned long long)(moved / MB), (unsigned long long)(before / MB), (unsigned long long)(v->file_size / MB),
 			copy_ok && bat_ok ? "" : "。途中で失敗しました");
 	free(u), free(f), free(old), free(buf);

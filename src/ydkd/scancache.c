@@ -255,7 +255,7 @@ static HANDLE open_disk_file(const char *name)
 	HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
 			       NULL);
 	if (h == INVALID_HANDLE_VALUE)
-		lkr_log("走査のキャッシュ: scan-%s.bin を開けません (%lu)。ディスクに残しません", name, GetLastError());
+		lkr_log("スキャンのキャッシュ: scan-%s.bin を開けません (%lu)。ディスクに残しません", name, GetLastError());
 	return h;
 }
 
@@ -339,7 +339,7 @@ void scan_disk_open(const char *name)
 	SetEndOfFile(h);
 	dbytes = pos * 8;
 	dfile = h;
-	lkr_log("走査のキャッシュ: scan-%s.bin から %llu 項目を読みました", name, (unsigned long long)dcount);
+	lkr_log("スキャンのキャッシュ: scan-%s.bin から %llu 項目を読みました", name, (unsigned long long)dcount);
 }
 
 /* 入れた結果をディスクにも残す (初めの名前空間のタスクが入れたもので、区画の中身のハッシュが分かるものだけ) */
@@ -387,7 +387,7 @@ static int disk_fill(long long fd, const u64 *id, u64 key, u64 uid, u64 userns)
 		return 0;
 	put(id, key, d->uid, USERNS_INIT, d->ents, d->n);
 	if (lkr_verbose)
-		lkr_log("走査のキャッシュ: ディスクの項目を使います (i ノード %llu、鍵 %llx、%llu 個)", (unsigned long long)id[1],
+		lkr_log("スキャンのキャッシュ: ディスクの項目を使います (i ノード %llu、鍵 %llx、%llu 個)", (unsigned long long)id[1],
 			(unsigned long long)key, (unsigned long long)d->n);
 	return 1;
 }

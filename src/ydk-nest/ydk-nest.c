@@ -307,7 +307,7 @@ static pid_t child_pid;
 /* ユーザーが子の窓を閉じた (Windows の枠の閉じるボタン)。子のコンポジタは出力が無くなっても動き続けるので終わらせる */
 static void nest_closed(void *data, struct ydk_nest_v1 *nest)
 {
-	LOG("窓が閉じられたので、子のコンポジタを終わらせます\n");
+	LOG("ウィンドウが閉じられたので、子のコンポジタを終わらせます\n");
 	if (child_pid > 0)
 		kill(child_pid, SIGTERM);
 }
@@ -336,7 +336,7 @@ static bool connect_parent(const char *name)
 	wl_registry_add_listener(r, &parent_reg, NULL);
 	wl_display_roundtrip(P.d);
 	if (!P.nest || !P.seat) {
-		LOG("Weston に ydk_nest_v1 がありません (win32-rail でないか、古い Weston)。日本語入力と窓の枠はつなぎません\n");
+		LOG("Weston に ydk_nest_v1 がありません (win32-rail でないか、古い Weston)。日本語入力とウィンドウの枠はつなぎません\n");
 		return false;
 	}
 	ydk_nest_v1_add_listener(P.nest, &nest_listener, NULL);

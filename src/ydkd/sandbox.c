@@ -24,6 +24,7 @@
  *   AppContainer の SID を足す (無いと gdi32 の初期化が失敗する)。プロファイルは消さない (ほかの ydkd も使う)
  */
 #include <windows.h>
+#include <aclapi.h>
 #include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,7 +79,7 @@ static int make_appcontainer(void)
 		hr = dv ? dv(APPC_NAME, &sb_appc) : E_FAIL;
 	char *s = NULL;
 	if (FAILED(hr) || !ConvertSidToStringSidA(sb_appc, &s)) {
-		lkr_log("閉じ込めの AppContainer を作れません (hr %lx)", (unsigned long)hr);
+		lkr_log("サンドボックスの AppContainer を作れません (hr %lx)", (unsigned long)hr);
 		return -1;
 	}
 	snprintf(sb_appc_str, sizeof sb_appc_str, "%s", s);
@@ -287,7 +288,7 @@ static int build_tokens(void)
 	r = 0;
 out:
 	if (r < 0)
-		lkr_log("閉じ込めのトークンを作れません (err %lu)", GetLastError());
+		lkr_log("サンドボックスのトークンを作れません (err %lu)", GetLastError());
 	if (me)
 		CloseHandle(me);
 	if (init_primary)
@@ -341,7 +342,7 @@ static int make_desktop(void)
 		sb_hwinsta = CreateWindowStationA(NULL, 0, GENERIC_ALL, &sa);
 		if (!sb_hwinsta || !prev || !GetUserObjectInformationA(sb_hwinsta, UOI_NAME, wsname, sizeof wsname, NULL) ||
 		    !SetProcessWindowStation(sb_hwinsta)) {
-			lkr_log("閉じ込めのウィンドウステーションを作れません (err %lu)", GetLastError());
+			lkr_log("サンドボックスのウィンドウステーションを作れません (err %lu)", GetLastError());
 			goto out;
 		}
 	}
@@ -381,6 +382,61 @@ int sandbox_limit_gui_job(HANDLE job)
 
 /* server_init から 1 度だけ (予備を作るスレッドより先に)。作れなければ ydkproc を起動しない (閉じ込めずに
  * 動かすことはしない) */
+/*
+ * 32 ビットの Vulkan のブリッジ (internal/vk32.md): ydkproc32 が使い始めたときに読み込む ydkd.exe のフォルダの waydroid\vk32\*.dll
+ * (Mesa の dzn と依存する DLL) に、ydkproc の AppContainer の読むことと実行を許す (無いときだけ足す)。native_gpu の
+ * トークン (制限の SID が無い) でないと、どのみち起動の後に DLL を開けない
+ */
+static void grant_vk32(void)
+{
+	char dir[MAX_PATH], pat[MAX_PATH + 16], path[MAX_PATH * 2 + 16];
+	DWORD n = GetModuleFileNameA(NULL, dir, sizeof dir);
+	char *sl = n && n < sizeof dir ? strrchr(dir, '\\') : NULL;
+	if (!sl)
+		return;
+	*sl = 0;
+	snprintf(pat, sizeof pat, "%s\\waydroid\\vk32\\*.dll", dir);
+	WIN32_FIND_DATAA fd;
+	HANDLE h = FindFirstFileA(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE)
+		return;
+	const DWORD want = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+	do {
+		snprintf(path, sizeof path, "%s\\waydroid\\vk32\\%s", dir, fd.cFileName);
+		PACL dacl = NULL;
+		PSECURITY_DESCRIPTOR sd = NULL;
+		if (GetNamedSecurityInfoA(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd))
+			continue;
+		int have = 0;
+		for (DWORD k = 0; dacl && k < dacl->AceCount && !have; k++) {
+			ACCESS_ALLOWED_ACE *ace;
+			if (GetAce(dacl, k, (void **)&ace) && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+			    EqualSid((PSID)&ace->SidStart, sb_appc) && (ace->Mask & want) == want)
+				have = 1;
+		}
+		if (!have) {
+			EXPLICIT_ACCESS_A ea;
+			memset(&ea, 0, sizeof ea);
+			ea.grfAccessPermissions = want;
+			ea.grfAccessMode = GRANT_ACCESS;
+			ea.grfInheritance = NO_INHERITANCE;
+			ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+			ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+			ea.Trustee.ptstrName = (LPSTR)sb_appc;
+			PACL nd = NULL;
+			DWORD e = SetEntriesInAclA(1, &ea, dacl, &nd);
+			if (!e)
+				e = SetNamedSecurityInfoA(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, nd, NULL);
+			if (nd)
+				LocalFree(nd);
+			if (e)
+				lkr_log("サンドボックス: %s に ydkproc の読む権限を足せません (err %lu)", path, e);
+		}
+		LocalFree(sd);
+	} while (FindNextFileA(h, &fd));
+	FindClose(h);
+}
+
 int sandbox_start(HANDLE job)
 {
 	native_gpu_env();
@@ -392,7 +448,7 @@ int sandbox_start(HANDLE job)
 	if (make_appcontainer() < 0 || build_tokens() < 0)
 		return -1;
 	if (make_desktop() < 0) {
-		lkr_log("閉じ込めのデスクトップを作れません (err %lu)", GetLastError());
+		lkr_log("サンドボックスのデスクトップを作れません (err %lu)", GetLastError());
 		return -1;
 	}
 	if (limit_job(job) < 0) {
@@ -403,13 +459,15 @@ int sandbox_start(HANDLE job)
 	 * Linux のプログラムからは変えられない */
 	SetEnvironmentVariableA("YDK_SANDBOX_GPU", sb_gpu ? "1" : "0");
 	sb_ready = 1;
-	lkr_log("閉じ込め: ydkproc を制限トークン (Low、制限の SID は NULL%s) と AppContainer (%s) で、デスクトップ %s に置いて動かします",
+	lkr_log("サンドボックス: ydkproc を制限トークン (Low、制限の SID は NULL%s) と AppContainer (%s) で、デスクトップ %s に置いて動かします",
 		sb_gpu ? "。GPU を使うので win32k は切らず、別のウィンドウステーションに置きます" : "", sb_appc_str, sb_desktop);
-	if (sb_native_primary && sb_native && sb_gpu)
-		lkr_log("閉じ込め: native_gpu なので、ydkproc のトークンは UWP のアプリと同じ形 (グループは有効、制限の SID は無し) "
+	if (sb_native_primary && sb_native && sb_gpu) {
+		lkr_log("サンドボックス: native_gpu なので、ydkproc のトークンは UWP のアプリと同じ形 (グループは有効、制限の SID は無し) "
 			"にし、Windows の d3d12.dll を Linux のプログラムに渡します");
+		grant_vk32();
+	}
 	if (sb_kvm)
-		lkr_log("閉じ込め: kvm なので、ydkproc のトークンは UWP のアプリと同じ形 (グループは有効、制限の SID は無し) にし、"
+		lkr_log("サンドボックス: kvm なので、ydkproc のトークンは UWP のアプリと同じ形 (グループは有効、制限の SID は無し) にし、"
 			"能力 hypervisorPlatform を足して /dev/kvm を WHP で動かします");
 	return 0;
 }
@@ -620,7 +678,7 @@ static BOOL create_as(HANDLE primary, char *desktop, const char *exe, char *cmd,
 		return FALSE;
 	if (!SetThreadToken(&pi->hThread, sb_init)) {
 		DWORD e = GetLastError();
-		lkr_log("閉じ込め: 起動の間のなりすましを付けられません (err %lu)", e);
+		lkr_log("サンドボックス: 起動の間のなりすましを付けられません (err %lu)", e);
 		TerminateProcess(pi->hProcess, 1);
 		CloseHandle(pi->hThread);
 		CloseHandle(pi->hProcess);

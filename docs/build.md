@@ -41,8 +41,9 @@ tools\build.ps1
    パッチを当ててビルドする（`tools/build/lkl-build.sh`）。ログは `（MSYS2 の場所）\home\<ユーザー>\lkl\lkl-build.log`
 2. `build\host\lkl.dll`（カーネルと LKL のホスト側のライブラリ）と boot テスト（`build\host\boot.exe`）。
    `tools/build/host-build.sh`
-3. `ydkd.exe`、`ydkproc.exe`、`ydkrun.exe`、`ydk.exe`、`ydkrdp.exe`（Weston の RDP の窓）と、試験と調べに使う exe
-   （`tools/build/build-progs.sh`）
+3. `ydkd.exe`、`ydkproc.exe`、`ydkrun.exe`、`ydk.exe`、`ydkrdp.exe`（Weston の RDP のウィンドウ）と、試験と調べに使う exe
+   （`tools/build/build-progs.sh`）。Linux 側の道具（`src/lx/`。ydkpath と interop の中継）は、MSYS2 の clang（`--target=x86_64-linux-gnu`）と
+   ld.lld で libc を使わない静的な ELF にし、ydkd.exe に埋め込む
 
 `tools\build.ps1 build-progs.sh` のように、`tools/` のスクリプトを 1 つだけ動かすこともできる。出力先は環境変数 `OUT`
 で変えられる（例: `$env:OUT = '/c/path/to/yadokari/build/host-new'`）。動いている ydkd の exe を置き換えずに試すときに使う。
@@ -61,7 +62,9 @@ ydk.exe は LKL を含まない）。`lkl.dll` を別のビルドのものに入
   Mesa（`tools/build/mesa-ydk.sh`）。ディストリにコピーして使う Vulkan の Mesa（`tools/build/mesa-dzn.sh`）
 - Waydroid の Android に入れる Mesa（`tools/build/mesa-android.sh`。native_gpu で Windows の d3d12.dll を呼ぶもの）。
   mesa-ydk.sh が作る chroot と Android の NDK（`NDK_ZIP`）を使うので、先に mesa-ydk.sh を 1 度動かす。出力は
-  `build\android-mesa`（`tools/waydroid/gpu.sh` が入れる）
+  `build\android-mesa`。32 ビットのアプリの Vulkan の HAL は `tools/vk32/build-android.sh`（`build\vk32\android`）。どちらも
+  `build-progs.sh` が `build\host\waydroid\vendor` に置き、ydkd が Waydroid の overlay に入れる。dzn（32 ビットのアプリの
+  GPU。`tools/build/mesa-win.sh`）は `build\host\waydroid\vk32`。`mkdist.ps1` は waydroid のフォルダーごと DIST に入れる
 - 外部モジュールをビルドする `linux-headers-<版>_amd64.deb`（`tools/build/lkl-extmod.sh`。`tools\wsl-build.ps1` が
   カーネルの後に作る）。MSYS2 だけでビルドしたときは無く、`mkdist.ps1` は警告して入れない
 - LTP（`tests/ltp/build-ltp.sh`）と、試験用の busybox の rootfs.img（`tools/image/mkrootfs.sh`。[tools/README.md](../tools/README.md)）
@@ -92,7 +95,9 @@ build\host\ydk.exe --image build\ubuntu.img          # 常駐させるなら
   Windows に中継されるので、archive.ubuntu.com にそのまま届く
 - `/etc/resolv.conf` は ydkd が起動時に Windows の DNS から作る（Ubuntu の systemd-resolved へのリンクは外してある）。
   apt は `/etc/apt/apt.conf.d/90lkl` で `APT::Cache-Fallback` にしてある
-- tzdata は入っていない（UTC）。`apt-get install tzdata` で入る
+- tzdata は入っていない（`apt-get install tzdata` で入る）。それでも時刻は ydkd が Windows のタイムゾーンに合わせる
+  （`/etc/localtime` を Windows の規則から作った TZif へのリンクにする。tzdata を入れると、次の起動から
+  `/usr/share/zoneinfo` の名前へのリンクになる）
 - ping は ICMP の SOCK_DGRAM で動く（iputils の ping はまずこれを使う）。SOCK_RAW は未対応
 - LKL が使ったイメージは、debugfs などで外から書き換えない（ジャーナルの再生で壊れる）。変えるなら LKL の中から。
   1 回だけ動かす ydkd は、終わるときに読み書きの `--disk` を外し、/ を読み取り専用にし直してジャーナルを書き出す。
@@ -103,15 +108,15 @@ build\host\ydk.exe --image build\ubuntu.img          # 常駐させるなら
 - **VHDX**: rootfs のイメージ（ydk.conf の `image`）、`--disk`、`disk =` には、ext4 の入った VHDX（可変長と固定長）も
   書ける。WSL2 のディストリの `ext4.vhdx` を、管理者の権限なしで / や `/mnt/xxx` にできる（`src/boot/vhdx.c`）
   - ydkd は開くときに VHDX のログを再生する（`:ro` ならメモリの上で当てる）。書き込みは電源が落ちたときには守られない
-    （生のイメージと同じ）。信用できる VHDX だけを使う（VHDX の形は、既定では閉じ込めていない ydkd が読む）
+    （生のイメージと同じ）。信用できる VHDX だけを使う（VHDX の形は、既定ではサンドボックスに入れていない ydkd が読む）
   - 使えないもの: 差分ディスク（親のある VHDX）、VHD（固定長の VHD は生のイメージとして使える）、中身が NTFS のもの
   - ydk が作った容量可変の VHDX（`--new-disk` と `--import --vhdx`。作り手の名前が yadokari）は、ファイルの大きさが
     使った分になる（上限は仮想ディスクの大きさ）。WSL や Hyper-V、qemu-img が作った VHDX は前のまま（スパースの印も
     付けず、詰めない）。どの VHDX でも、無いブロックへの 0 だけの書き込みではブロックを足さない。ydk のものは、書く形で
     開くとスパースファイルにし、消したブロックは DISCARD（`-o discard` と
-    `fstrim`）で穴にして使い回し、ydkd が終わるときに後ろのブロックを前の空きへ写してファイルを切り詰める（1 回に
-    2GB まで。写したデータをフラッシュしてから BAT を書く）。64GB の VHDX で
-    試した: 作った直後 56MB、1GB を書いて 1081MB、256MB を書いて 1GB を消して終わると 314MB（写したファイルの md5 は
+    `fstrim`）で穴にして使い回し、ydkd が終わるときに後ろのブロックを前の空きへコピーしてファイルを切り詰める（1 回に
+    2GB まで。コピーしたデータをフラッシュしてから BAT を書く）。64GB の VHDX で
+    試した: 作った直後 56MB、1GB を書いて 1081MB、256MB を書いて 1GB を消して終わると 314MB（コピーしたファイルの md5 は
     合う）。1 回の実行の中で消して空いた場所に書き直すと伸びない。`e2fsck -fn` と `qemu-img check` はエラーなし
   - 動いている間に縮むのはディスクで使う量（エクスプローラーの「ディスク上のサイズ」）で、ファイルの大きさが縮むのは
     ydkd が終わるとき。Hyper-V や WSL で開けるかと、詰めている途中で止まったときの扱いは、作りの上ではそうなるように
@@ -187,19 +192,20 @@ LKL のソースはこのリポジトリに含めず、ビルドのときに [LK
 | `src/ydkd/` | LKL を動かすプロセス。ydkproc の起動、スロット、Linux のスレッドごとのサーバースレッド、共有メモリと futex、常駐とセッション |
 | `src/ydk/` | 常駐の ydkd につなぐクライアント ydk.exe（取り決めは `src/lkc.h`） |
 | `src/conf/` | INI の形の設定（ホストの ydk.conf）。ydk.exe と ydkd が使う |
-| `src/ydkproc/` | Linux のプロセスを動かすプロセス。syscall の引数の詰め替えと ydkd との往復 |
+| `src/ydkproc/` | Linux のプロセスを動かすプロセス。syscall の引数の詰め替えと ydkd とのラウンドトリップ |
 | `src/lkp.h`、`src/split.h` | ydkd と ydkproc の取り決め、ydkd を分けたとき（`split = true`）の取り決め |
-| `src/runtime/` | Linux 側の実行部（ELF ローダ、命令デコーダ、syscall の速い経路と変換、VEH、`/dev/dxg` と binder）。ydkproc と ydkrun で共有 |
+| `src/runtime/` | Linux 側の実行部（ELF ローダ、命令デコーダ、syscall のファストパスと変換、VEH、`/dev/dxg` と binder）。ydkproc と ydkrun で共有 |
 | `src/boot/` | LKL の起動、rootfs のマウント（VHDX も）、標準入出力の中継、ソケットの Winsock への中継（hostsock.c）。ydkd と ydkrun で共有 |
-| `src/weston-win32/` | win32-rail の Weston のバックエンド（Linux の窓を Windows の窓にする） |
-| `src/ydk-nest/` | 入れ子のコンポジタ（Hyprland など）を win32-rail の窓 1 枚で動かす ydk-nest |
+| `src/weston-win32/` | win32-rail の Weston のバックエンド（Linux のウィンドウを Windows のウィンドウにする） |
+| `src/ydk-nest/` | 入れ子のコンポジタ（Hyprland など）を win32-rail のウィンドウ 1 枚で動かす ydk-nest |
 | `src/android/` | Android（bionic）の libd3d12.so と libdxcore.so の代わり。Windows の d3d12.dll を呼ぶ |
-| `src/ydkrdp/` | Weston の RDP につなぐ窓 ydkrdp.exe（RDP の ActiveX） |
+| `src/ydkrdp/` | Weston の RDP につなぐウィンドウ ydkrdp.exe（RDP の ActiveX） |
 | `src/ydkrun/` | 単一プロセス版（LKL を直接呼ぶ） |
+| `src/lx/` | Linux 側の道具（libc を使わない静的な ELF。ydkd に埋め込み、起動のたびに `/usr/lib/ydk` に置く）。パスの変換 `ydkpath`、Windows の .exe を動かす中継 `interop` |
 | `src/ydkdbg/` | 調べ用のデバッガ |
 | `patches/` | LKL（`lkl/`）、weston-mirror、Mesa へのパッチ |
-| `tests/` | 試験。ふだんの確認（`phase1-smoke.ps1`）、Linux 側のテストプログラム、端末、サーバー、LTP、互換性、性能、gui = rail と win32-rail、GPU、カーネルモジュール、守りなど（[tools/README.md](../tools/README.md)） |
+| `tests/` | 試験。ふだんの確認（`phase1-smoke.ps1`）、Linux 側のテストプログラム、端末、サーバー、LTP、互換性、性能、gui = rail と win32-rail、GPU、カーネルモジュール、セキュリティなど（[tools/README.md](../tools/README.md)） |
 | `host/` | ホスト側の補助（クラッシュしたときの情報の表示、jmp_buf の差し替え） |
 | `tools/` | `build.ps1`（ビルドのスクリプトを呼ぶ）、ビルド（`build/`）、イメージの作成と Docker・デスクトップの設定（`image/`）、Waydroid の用意と操作（`waydroid/`）（[tools/README.md](../tools/README.md)） |
 | `exp/` | 実験のプログラム（最初の段階のものと、調べるときに作ったもの） |
-| `docs/` | 文書。仕組み、ビルド、守り |
+| `docs/` | 文書。仕組み、ビルド、セキュリティ |

@@ -1,8 +1,8 @@
-From c814d06d1a83d829cf3e82f3c0570d3d7b0676ca Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: yasirot <54184397+yasirot@users.noreply.github.com>
 Date: Mon, 9 Nov 2026 17:31:36 +0900
-Subject: [PATCH 06/27] lkl: add host sockets (pass AF_INET / AF_INET6 through
- to the host)
+Subject: [PATCH] lkl: add host sockets (pass AF_INET / AF_INET6 through to the
+ host)
 
 Applications running on LKL that serve or use the network usually want
 the host's network: a server should be reachable on the host's ports,
@@ -58,10 +58,9 @@ Follow the kernel where the host behaves differently:
   SIOCSIFADDR, SIOCADDRT, ...) are about the kernel's network, so they
   go to inet_ioctl() / inet6_ioctl() as for the kernel's own sockets;
   the others still end up in dev_ioctl();
-- SOCK_RAW fails with EPERM, as the host gives no raw access, except
-  protocol 0, which matches no raw protocol and fails with
-  EPROTONOSUPPORT, also for root, as inet_create() looks the protocol up
-  first;
+- SOCK_RAW sockets are made with the kernel's stack, as the host gives
+  no raw access: they reach the kernel's own networks only (iptables
+  needs no more than the netfilter socket options of a raw socket);
 - binding a TCP or UDP socket to a port below ip_unprivileged_port_start
   requires CAP_NET_BIND_SERVICE in the user namespace of the network
   namespace (EACCES), as __inet_bind() and __inet6_bind() do, once the
@@ -78,16 +77,16 @@ Follow the kernel where the host behaves differently:
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- arch/lkl/include/uapi/asm/host_ops.h |   69 ++
+ arch/lkl/include/uapi/asm/host_ops.h |   73 ++
  arch/lkl/kernel/Makefile             |    1 +
- arch/lkl/kernel/hostsock.c           | 1132 ++++++++++++++++++++++++++
+ arch/lkl/kernel/hostsock.c           | 1187 ++++++++++++++++++++++++++
  net/ipv4/af_inet.c                   |    2 +-
  net/ipv6/af_inet6.c                  |    2 +-
- 5 files changed, 1072 insertions(+), 2 deletions(-)
+ 5 files changed, 1263 insertions(+), 2 deletions(-)
  create mode 100644 arch/lkl/kernel/hostsock.c
 
 diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
-index 673a05951..da4099aae 100644
+index 673a05951..07021c729 100644
 --- a/arch/lkl/include/uapi/asm/host_ops.h
 +++ b/arch/lkl/include/uapi/asm/host_ops.h
 @@ -63,6 +63,74 @@ enum lkl_prot {
@@ -195,10 +194,10 @@ index 80a557a92..92a8c4a5e 100644
 +obj-$(CONFIG_NET) += hostsock.o
 diff --git a/arch/lkl/kernel/hostsock.c b/arch/lkl/kernel/hostsock.c
 new file mode 100644
-index 000000000..971f9a6ea
+index 000000000..9b8c18f97
 --- /dev/null
 +++ b/arch/lkl/kernel/hostsock.c
-@@ -0,0 +1,1177 @@
+@@ -0,0 +1,1187 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Host sockets: pass AF_INET / AF_INET6 sockets through to the host.
@@ -481,11 +480,21 @@ index 000000000..971f9a6ea
 +		break;
 +	case SOCK_RAW:
 +		/*
-+		 * The host gives no raw access; ping falls back to ICMP
-+		 * sockets. As inet_create() does, protocol 0 matches no raw
-+		 * protocol, before any permission check.
++		 * The host gives no raw access, so raw sockets use the kernel's
++		 * TCP/IP stack and reach the kernel's own networks only (the
++		 * loopback, its interfaces, bridges and tunnels). This is what
++		 * iptables (which only needs the netfilter socket options of a
++		 * raw socket) and DHCP and routing daemons on the kernel's
++		 * interfaces need. ping prefers ICMP datagram sockets, which
++		 * still go to the host. inet_create() checks CAP_NET_RAW.
 +		 */
-+		return protocol ? -EPERM : -EPROTONOSUPPORT;
++		if (family == PF_INET)
++			return inet_family_ops.create(net, sock, protocol, kern);
++#if IS_ENABLED(CONFIG_IPV6)
++		return inet6_family_ops.create(net, sock, protocol, kern);
++#else
++		return -EAFNOSUPPORT;
++#endif
 +	default:
 +		return -ESOCKTNOSUPPORT;
 +	}

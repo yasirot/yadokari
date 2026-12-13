@@ -22,7 +22,7 @@ gvisor ^proc_net_(tcp|udp)_test/|^proc_net_test/ProcNetSnmp\.(TcpEstab|UdpIn|Tcp
 gvisor ^socket_netdevice_test/NetdeviceTest\.Netmask # [env] lo に 127.0.0.1/8 と 10.255.255.254/32 がある (外とつながる番地。WSL2 も lo に置く)。試験は lo の IPv4 の番地が 1 つだけとみなし、netlink の最後の番地と SIOCGIFNETMASK (最初の番地) を比べる。WSL2 の基準は新しいネットワーク名前空間 (127.0.0.1 だけ) で取った
 gvisor ^socket_stress_test/ # [hostsock] Windows のポートの上限
 gvisor ^socket_bind_to_device(_sequence|_distribution)?_test/ # [hostsock] SO_BINDTODEVICE は Winsock に無い (tun も使う)
-gvisor ^(raw_socket|raw_socket_icmp|raw_socket_hdrincl|packet_socket|packet_socket_raw|packet_socket_dgram|packet_mmap)_test/ # [hostsock] SOCK_RAW (AF_INET) は Windows の管理者の権限が要るので EPERM。AF_PACKET は LKL の中の lo / eth0 だけ
+gvisor ^(raw_socket|raw_socket_icmp|raw_socket_hdrincl|packet_socket|packet_socket_raw|packet_socket_dgram|packet_mmap)_test/ # [hostsock] SOCK_RAW (AF_INET) は LKL の TCP/IP で作り、届くのは LKL の中の lo / eth0 だけ (パッチ 0006。前は EPERM。外して試してはいない)。AF_PACKET も同じ
 gvisor ^iptables_test/|^ip6tables_test/ # [hostsock] iptables の試験は SOCK_RAW の ICMP を使う (同上)
 gvisor ^socket_netlink(_netfilter|_route)?_test/ # [hostsock] Winsock の側のアドレスは LKL の netlink に出ない。netfilter の一部の式は入れていない
 gvisor ^tuntap_test/TuntapTest\.(SendUdpTriggersArpResolution|SaveRestorePreservesAddressesAndPendingPackets) # [hostsock] 初期の名前空間の UDP の sendto は TAP の経路の宛てでも Winsock に行く (connect はパッチ 0006 で LKL の TCP/IP に回る)

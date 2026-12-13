@@ -301,7 +301,7 @@ static void copy_xattrs(const char *up, const char *lp)
 		long long n = S4(__lkl__NR_lgetxattr, up, name, val, sizeof val);
 		long long r = n < 0 ? n : S5(__lkl__NR_lsetxattr, lp, name, val, n, 0);
 		if (r < 0)
-			fail("拡張属性を写せません", lp, r);
+			fail("拡張属性をコピーできません", lp, r);
 	}
 }
 
@@ -339,7 +339,7 @@ static int copy_file(const char *up, const char *lp)
 	S2(__lkl__NR_close, in, 0);
 	long long c = S2(__lkl__NR_close, out, 0);
 	if (n < 0 || c < 0) {
-		fail("写せません", lp, n < 0 ? n : c);
+		fail("コピーできません", lp, n < 0 ? n : c);
 		return -1;
 	}
 	return 0;

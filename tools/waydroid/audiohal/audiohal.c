@@ -1,6 +1,6 @@
 /*
  * Android の音声の HAL (HIDL の IDevicesFactory と IEffectsFactory、4.0) を 64 ビットで動かす入れ物。
- * Waydroid の像の /vendor/bin/hw/android.hardware.audio.service は 32 ビットだけで yadokari では動かず、audioserver が
+ * Waydroid のイメージの /vendor/bin/hw/android.hardware.audio.service は 32 ビットだけで yadokari では動かず、audioserver が
  * HAL を、system_server の AudioService が audioserver を待ち続けて起動が止まる。実装 (/vendor/lib64/hw の *-impl.so)
  * は 64 ビットがあるので、それを読んで hwservicemanager に登録する (元の service.cpp の
  * registerPassthroughServiceImplementation と同じこと)。

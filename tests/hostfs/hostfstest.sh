@@ -67,8 +67,8 @@ check "開いたファイルの上への mv" eq "$(cat tgt.txt):$(cat <&4)" "new
 exec 4<&-
 rm tgt.txt
 
-# LKL の時刻帯は UTC。FAT / exFAT は2秒単位なので偶数秒にする
-touch -d '2020-01-02 03:04:06' new.txt
+# 時刻は UTC で読ませる (ydkd は /etc/localtime を Windows のタイムゾーンにする)。FAT / exFAT は2秒単位なので偶数秒にする
+TZ=UTC0 touch -d '2020-01-02 03:04:06' new.txt
 check "touch -d (mtime)" eq "$(stat -c %Y new.txt)" 1577934246
 # 見えるモードは 0777 (読み取り専用なら 0555) から umask (ydk.conf の automount。既定 077) を引いたもの
 base=$(stat -c %a new.txt)

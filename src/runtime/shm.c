@@ -57,6 +57,13 @@ struct shmap {
 	int phv;
 	/* same_view で途中を実行できるようにした範囲 (ART の JIT のコード。jit.c が同じ区画の書けるビューと組にする) */
 	u64 xlo, xhi;
+	/* 予約だけで作った区画 (ydkd/shm.c の new_section の lazy) のビュー。範囲は遅延の範囲 (sys.c の mem_lazy_view) で、
+	 * 触ったページを Linux の保護でコミットする。同じ区画のほかのビューやプロセスがコミットしたページは、このビューを写した
+	 * ときの保護 (読み書き実行) で現れる (Windows の動き。exp/secres.c)。Linux なら読むだけの写像への書き込みは SIGSEGV
+	 * だが、そのページがほかから先にコミットされていると書けてしまう (互換性を優先して受け入れている) */
+	int lazy;
+	int dph;   /* lazy == 2 で placeholder 予約 + 4 KiB 単位 MapViewOfFile3 を使ったビュー */
+	int hnext; /* map_ht ハッシュ鎖 (addr での O(1) 検索) */
 };
 
 /* 実行できる範囲 [xlo, xhi) を持つビュー x と、同じ区画の書けるビュー w が区画の同じ位置を写していれば、jit.c に組を
@@ -77,10 +84,61 @@ static void jit_match(const struct shmap *x, const struct shmap *w)
  * (配列は動かないので、指している所はそのまま使える。fork の子はメモリの複製で同じものを持つ)
  */
 #define MAX_MAPS 65536
+#define MAP_HT_SIZE 4096
 static struct shmap *maps;
 static u64 maps_committed; /* コミット済みのバイト数 */
 static int nmaps;
+static int npriv; /* kind == SHM_PRIV の個数 */
+static int map_ht[MAP_HT_SIZE];
+static int map_ht_init;
 static SRWLOCK lock = SRWLOCK_INIT;
+
+static unsigned map_ht_bucket(u64 addr)
+{
+	u64 h = (addr >> 12) * 11400714819323198485ull;
+	return (unsigned)(h >> 52) & (MAP_HT_SIZE - 1);
+}
+
+static void map_ht_ensure(void)
+{
+	if (!map_ht_init) {
+		for (int i = 0; i < MAP_HT_SIZE; i++)
+			map_ht[i] = -1;
+		map_ht_init = 1;
+	}
+}
+
+static void map_ht_add(int idx)
+{
+	map_ht_ensure();
+	unsigned b = map_ht_bucket(maps[idx].addr);
+	maps[idx].hnext = map_ht[b];
+	map_ht[b] = idx;
+}
+
+static void map_ht_del(int idx, u64 addr)
+{
+	if (!map_ht_init)
+		return;
+	int *pp = &map_ht[map_ht_bucket(addr)];
+	while (*pp >= 0) {
+		if (*pp == idx) {
+			*pp = maps[idx].hnext;
+			return;
+		}
+		pp = &maps[*pp].hnext;
+	}
+}
+
+static int map_ht_find(u64 addr, u64 len)
+{
+	if (!map_ht_init)
+		return -1;
+	for (int i = map_ht[map_ht_bucket(addr)]; i >= 0; i = maps[i].hnext)
+		if (maps[i].addr == addr && maps[i].len == len)
+			return i;
+	return -1;
+}
 
 /* maps[n] を使えるようにする (lock を排他で持って)。できなければ 0 */
 static int maps_room(int n)
@@ -102,9 +160,17 @@ static int maps_room(int n)
 
 static void forget(int i)
 {
+	if (maps[i].kind == SHM_PRIV)
+		npriv--;
+	map_ht_del(i, maps[i].addr);
 	if (maps[i].h)
 		CloseHandle(maps[i].h);
-	maps[i] = maps[--nmaps];
+	int last = --nmaps;
+	if (i != last) {
+		map_ht_del(last, maps[last].addr);
+		maps[i] = maps[last];
+		map_ht_add(i);
+	}
 }
 
 /* placeholder の中のビュー (ph.c) は placeholder に戻す */
@@ -171,6 +237,33 @@ static int exec_prot(DWORD wprot)
 
 static i64 map_section(HANDLE h, u64 gid, u64 size, u64 off, u64 len, u64 want, DWORD wprot, int kind, u64 fsize)
 {
+	int lazy = (int)lk_shm_lazy(); /* 0: 通常、1: 予約のみ (0 埋め)、2: オンデマンド読み込み (LK_SHM_FAULT) */
+	int nowrite = (kind == LK_SHM_FILE) ? (int)lk_shm_nowrite() : 0;
+	/* オンデマンド区画 (lazy == 2): placeholder 予約 + 4 KiB MapViewOfFile3 でゼロページ競合を完全に防ぐ */
+	if (lazy == 2 && !want && kind == LK_SHM_FILE && !writable(wprot) && !exec_prot(wprot) &&
+	    !(off & (PAGE_SZ - 1)) && off + len <= size && ph_demand_ok()) {
+		u8 *p = ph_demand_reserve(len);
+		if (p) {
+			AcquireSRWLockExclusive(&lock);
+			if (nmaps == MAX_MAPS || !maps_room(nmaps)) {
+				ReleaseSRWLockExclusive(&lock);
+				ph_demand_unmap((u64)p, len);
+				CloseHandle(h);
+				return E(ENOMEM_);
+			}
+			int idx = nmaps++;
+			maps[idx] = (struct shmap){(u64)p, len, (u64)p, gid, off, kind, h, 0, fsize};
+			maps[idx].lazy = 2;
+			maps[idx].dph = 1;
+			maps[idx].nowrite = nowrite;
+			map_ht_add(idx);
+			ReleaseSRWLockExclusive(&lock);
+			if (off == 0 && len >= PAGE_SZ && wprot != PAGE_NOACCESS)
+				ph_demand_map(h, (u64)p, 0, PAGE_SZ, wprot);
+			mem_demand_view((u64)p, (u64)p + len, wprot, gid, off, h);
+			return (i64)p;
+		}
+	}
 	u64 voff = off & ~(GRAN - 1), delta = off - voff, vlen = delta + len;
 	if (voff + vlen > size) {
 		/* Windows のファイルのまま写す区画 (ydkd の hfile_section) は大きさがファイルの大きさちょうどで、ビューも
@@ -187,7 +280,7 @@ static i64 map_section(HANDLE h, u64 gid, u64 size, u64 off, u64 len, u64 want, 
 	int inph = want && ph_overlaps(want - delta, delta + len);
 	if (want) {
 		if ((want - delta) & ((inph ? PAGE_SZ : GRAN) - 1)) {
-			lkr_log("共有の写像を 64KB 境界でない番地 0x%llx に置けません", (unsigned long long)want);
+			lkr_log("共有のマップを 64KB 境界でない番地 0x%llx に置けません", (unsigned long long)want);
 			CloseHandle(h);
 			return E(ENOMEM_);
 		}
@@ -204,25 +297,33 @@ static i64 map_section(HANDLE h, u64 gid, u64 size, u64 off, u64 len, u64 want, 
 		ph_room((u64)at, delta + len);
 	else if (at && make_room((u64)at, delta + len) < 0) {
 		ReleaseSRWLockExclusive(&lock);
-		lkr_log("共有の写像を 0x%llx に置けません (使われています)", (unsigned long long)want);
+		lkr_log("共有のマップを 0x%llx に置けません (使われています)", (unsigned long long)want);
 		CloseHandle(h);
 		return E(ENOMEM_);
 	}
 	int ph_ro = 0;
-	u8 *p = inph ? ph_map_view(h, voff, (u64)at, delta + len, &ph_ro)
-		     : MapViewOfFileEx(h, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, (DWORD)(voff >> 32), (DWORD)voff,
-				       vlen, at);
-	/* 読むだけで開いたファイルと、書けない SysV の共有メモリは、ydkd が読むだけのハンドルをくれる */
+	int hfile_ro = !inph && (((gid >> 60) == 4 /* GID_HFILE */) || lazy == 2 || (kind == LK_SHM_FILE && nowrite)) &&
+		       !writable(wprot) && !exec_prot(wprot);
+	u8 *p;
 	int ro_only = 0;
-	if (!p && !inph && GetLastError() == ERROR_ACCESS_DENIED) {
-		p = MapViewOfFileEx(h, FILE_MAP_READ | FILE_MAP_EXECUTE, (DWORD)(voff >> 32), (DWORD)voff, vlen, at);
-		/* 実行できない区画 (Windows のファイルを実行の権限で開き直せなかったとき。hostfs.c の h_map)。読むと実行で写すと
-		 * ERROR_INVALID_PARAMETER (87) になる (ERROR_ACCESS_DENIED ではない) */
-		if (!p && !exec_prot(wprot))
-			p = MapViewOfFileEx(h, FILE_MAP_READ, (DWORD)(voff >> 32), (DWORD)voff, vlen, at);
+	if (hfile_ro) {
+		p = MapViewOfFileEx(h, FILE_MAP_READ, (DWORD)(voff >> 32), (DWORD)voff, vlen, at);
 		ro_only = p != NULL;
-	} else if (p && inph) {
-		ro_only = ph_ro;
+	} else {
+		p = inph ? ph_map_view(h, voff, (u64)at, delta + len, &ph_ro)
+			 : MapViewOfFileEx(h, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, (DWORD)(voff >> 32), (DWORD)voff,
+					   vlen, at);
+		/* 読むだけで開いたファイルと、書けない SysV の共有メモリは、ydkd が読むだけのハンドルをくれる */
+		if (!p && !inph && GetLastError() == ERROR_ACCESS_DENIED) {
+			p = MapViewOfFileEx(h, FILE_MAP_READ | FILE_MAP_EXECUTE, (DWORD)(voff >> 32), (DWORD)voff, vlen, at);
+			/* 実行できない区画 (Windows のファイルを実行の権限で開き直せなかったとき。hostfs.c の h_map)。読むと実行で写すと
+			 * ERROR_INVALID_PARAMETER (87) になる (ERROR_ACCESS_DENIED ではない) */
+			if (!p && !exec_prot(wprot))
+				p = MapViewOfFileEx(h, FILE_MAP_READ, (DWORD)(voff >> 32), (DWORD)voff, vlen, at);
+			ro_only = p != NULL;
+		} else if (p && inph) {
+			ro_only = ph_ro;
+		}
 	}
 	DWORD err = GetLastError();
 	if (ro_only && writable(wprot)) {
@@ -232,7 +333,7 @@ static i64 map_section(HANDLE h, u64 gid, u64 size, u64 off, u64 len, u64 want, 
 		ReleaseSRWLockExclusive(&lock);
 		return E(EACCES_);
 	}
-	HANDLE keep = kind != LK_SHM_ANON ? h : NULL;
+	HANDLE keep = (kind != LK_SHM_ANON && !(kind == LK_SHM_FILE && (gid >> 60) == 4 /* GID_HFILE */)) ? h : NULL;
 	if (!keep)
 		CloseHandle(h);
 	if (!p || nmaps == MAX_MAPS || !maps_room(nmaps)) {
@@ -241,19 +342,54 @@ static i64 map_section(HANDLE h, u64 gid, u64 size, u64 off, u64 len, u64 want, 
 		if (keep)
 			CloseHandle(keep);
 		ReleaseSRWLockExclusive(&lock);
-		lkr_log("区画を写せません (err %lu)", err);
+		lkr_log("セクションをマップできません (err %lu)", err);
 		return E(ENOMEM_);
 	}
 	DWORD old;
-	if (delta)
-		VirtualProtect(p, delta, PAGE_NOACCESS, &old);
-	VirtualProtect(p + delta, len, wprot, &old);
-	maps[nmaps++] = (struct shmap){(u64)p + delta, len, (u64)p, gid, off, kind, keep,
-				       kind == LK_SHM_FILE && writable(wprot), fsize};
-	if (maps[nmaps - 1].w)
-		for (int j = 0; j < nmaps - 1; j++)
-			jit_match(&maps[j], &maps[nmaps - 1]);
+	if (!lazy) {
+		if (delta)
+			VirtualProtect(p, delta, PAGE_NOACCESS, &old);
+		if (!(hfile_ro && wprot == PAGE_READONLY))
+			VirtualProtect(p + delta, len, wprot, &old);
+	}
+	int idx = nmaps++;
+	maps[idx] = (struct shmap){(u64)p + delta, len, (u64)p, gid, off, kind, keep,
+				   kind == LK_SHM_FILE && writable(wprot), fsize};
+	maps[idx].lazy = lazy;
+	maps[idx].nowrite = nowrite;
+	if (kind == SHM_PRIV)
+		npriv++;
+	map_ht_add(idx);
 	ReleaseSRWLockExclusive(&lock);
+	if (lazy == 2) {
+		/* オンデマンド読み込みのファイル区画 (placeholder 非対応環境向けのフォールバック) */
+		if (delta)
+			mem_protect_range((u64)p, (u64)p + delta, PAGE_NOACCESS);
+		mem_demand_view((u64)p + delta, (u64)p + delta + len, wprot, gid, off, NULL);
+	} else if (lazy) {
+		/* 予約だけのページには保護を付けられないので、遅延の範囲にする (sys.c。lazy_cs はこの lock の外で取る)。
+		 * 読むだけのファイルの MAP_PRIVATE (SHM_PRIV) は、書き込み時コピーや私有のメモリへの置き換え (privatize) が
+		 * 中身を読むので全部コミットする */
+		if (delta)
+			mem_protect_range((u64)p, (u64)p + delta, PAGE_NOACCESS);
+		mem_lazy_view((u64)p + delta, (u64)p + delta + len, wprot, kind == SHM_PRIV);
+	}
+	if (kind == LK_SHM_FILE && writable(wprot)) {
+		int matched = 0;
+		AcquireSRWLockExclusive(&lock);
+		for (int i = 0; i < nmaps; i++)
+			if (maps[i].base == (u64)p && maps[i].w) {
+				for (int j = 0; j < nmaps; j++)
+					if (j != i) {
+						jit_match(&maps[j], &maps[i]);
+						matched = 1;
+					}
+				break;
+			}
+		ReleaseSRWLockExclusive(&lock);
+		if (matched)
+			jit_pair_flush();
+	}
 	return (i64)(p + delta);
 }
 
@@ -266,6 +402,17 @@ static i64 map_section(HANDLE h, u64 gid, u64 size, u64 off, u64 len, u64 want, 
 static int same_view(u64 want, u64 len, u64 gid, u64 off, DWORD wprot)
 {
 	int r = 0;
+	/* 予約だけの区画のビューは、保護を遅延の表を通して変える (コミット済みの所は今。lazy_cs は lock の外で取る) */
+	int lazy = 0;
+	AcquireSRWLockShared(&lock);
+	for (int i = 0; i < nmaps && !lazy; i++) {
+		struct shmap *m = &maps[i];
+		lazy = m->lazy && m->kind == LK_SHM_FILE && m->gid == gid && want >= m->addr && want + len <= m->addr + m->len &&
+		       m->goff + (want - m->addr) == off;
+	}
+	ReleaseSRWLockShared(&lock);
+	if (lazy)
+		mem_protect_range(want, want + len, wprot);
 	AcquireSRWLockExclusive(&lock);
 	for (int i = 0; i < nmaps; i++) {
 		struct shmap *m = &maps[i];
@@ -273,7 +420,7 @@ static int same_view(u64 want, u64 len, u64 gid, u64 off, DWORD wprot)
 		    m->goff + (want - m->addr) != off)
 			continue;
 		DWORD old;
-		if (VirtualProtect((void *)want, len, wprot, &old)) {
+		if (lazy || VirtualProtect((void *)want, len, wprot, &old)) {
 			if (writable(wprot))
 				m->w = 1;
 			if (exec_prot(wprot) && !writable(wprot)) {
@@ -288,6 +435,7 @@ static int same_view(u64 want, u64 len, u64 gid, u64 off, DWORD wprot)
 		break;
 	}
 	ReleaseSRWLockExclusive(&lock);
+	jit_pair_flush();
 	return r;
 }
 
@@ -399,6 +547,7 @@ i64 shm_mmap_private_split(u64 addr, u64 len, DWORD wprot, i64 fd, i64 off)
 	if (lk_shm_get(LK_SHM_FILE_RO, fd, off + (i64)len, &h, &gid, &size) < 0)
 		return E(ENOSYS_);
 	u64 fsize = lk_shm_fsize();
+	int lazy = lk_shm_lazy() != 0;
 	if ((u64)off + len > size) {
 		CloseHandle(h);
 		return E(ENOSYS_);
@@ -407,6 +556,11 @@ i64 shm_mmap_private_split(u64 addr, u64 len, DWORD wprot, i64 fd, i64 off)
 	int split = nmaps < MAX_MAPS && maps_room(nmaps) && ph_split(addr, len);
 	void *p = split ? ph_split_view(h, addr, (u64)off, len, exec_prot(wprot)) : NULL;
 	DWORD old;
+	/* 予約だけの区画 (memfd) は、私有のコピーの代わりなので全部コミットする (保護は予約だけのページに付けられない) */
+	if (p && lazy && !VirtualAlloc(p, len, MEM_COMMIT, PAGE_READONLY)) {
+		ph_unsplit_view(addr, len);
+		p = NULL;
+	}
 	if (p && !VirtualProtect(p, len, wprot, &old)) {
 		ph_unsplit_view(addr, len);
 		p = NULL;
@@ -416,8 +570,11 @@ i64 shm_mmap_private_split(u64 addr, u64 len, DWORD wprot, i64 fd, i64 off)
 		CloseHandle(h);
 		return split ? E(ENOMEM_) : E(ENOSYS_);
 	}
-	maps[nmaps++] = (struct shmap){.addr = addr, .len = len, .base = addr, .gid = gid, .goff = (u64)off,
-				       .kind = SHM_PRIV, .h = h, .fsize = fsize, .phv = 1};
+	int idx = nmaps++;
+	maps[idx] = (struct shmap){.addr = addr, .len = len, .base = addr, .gid = gid, .goff = (u64)off,
+				   .kind = SHM_PRIV, .h = h, .fsize = fsize, .phv = 1};
+	npriv++;
+	map_ht_add(idx);
 	ReleaseSRWLockExclusive(&lock);
 	return (i64)addr;
 }
@@ -486,7 +643,7 @@ static DWORD cow_prot(DWORD w)
 
 i64 shm_priv_overlay(u64 addr, u64 len, DWORD wprot, int anon, i64 fd, i64 off)
 {
-	if (!nmaps)
+	if (!npriv)
 		return E(ENOSYS_);
 	AcquireSRWLockShared(&lock);
 	int i = priv_find(addr, len);
@@ -559,7 +716,7 @@ i64 shm_priv_overlay(u64 addr, u64 len, DWORD wprot, int anon, i64 fd, i64 off)
  */
 int shm_priv_prot(u64 addr, u64 len, DWORD *wprot)
 {
-	if (!writable(*wprot))
+	if (!writable(*wprot) || !npriv)
 		return 0;
 	int r = 0;
 	AcquireSRWLockExclusive(&lock);
@@ -641,7 +798,7 @@ static int privatize(int i)
 		for (int k = 0; k < npr; k++)
 			VirtualProtect((void *)pr[k].a, pr[k].n, pr[k].p, &old);
 	} else {
-		lkr_log("読むだけのファイルの写像 0x%llx+0x%llx を私有のメモリに替えられません (番地が取られました)",
+		lkr_log("読むだけのファイルのマップ 0x%llx+0x%llx をプライベートメモリに替えられません (番地が取られました)",
 			(unsigned long long)a, (unsigned long long)len);
 	}
 	VirtualFree(tmp, 0, MEM_RELEASE);
@@ -656,7 +813,7 @@ static int privatize(int i)
  */
 int shm_priv_privatize(u64 lo, u64 hi, int all)
 {
-	if (!nmaps)
+	if (!npriv)
 		return 0;
 	int n = 0;
 	AcquireSRWLockExclusive(&lock);
@@ -683,6 +840,8 @@ int shm_priv_privatize(u64 lo, u64 hi, int all)
 /* a が shm_mmap_private で写した範囲か (/proc/self/maps の 'p') */
 int shm_is_priv(u64 a)
 {
+	if (!npriv)
+		return 0;
 	int r = 0;
 	AcquireSRWLockShared(&lock);
 	for (int i = 0; i < nmaps && !r; i++)
@@ -704,9 +863,36 @@ static void sync_all(const struct sync_req *v, int n)
 
 int shm_munmap(u64 addr, u64 len)
 {
+	if (!nmaps)
+		return 0;
 	int hit = 0, ns = 0, sysv = 0;
 	struct sync_req sv[16];
 	AcquireSRWLockExclusive(&lock);
+	/* 単一ビューの完全一致 (大半の munmap) はハッシュで O(1) に外す (ビュー同士は仮想アドレス空間で重ならない) */
+	int ei = map_ht_find(addr, len);
+	if (ei >= 0) {
+		struct shmap *m = &maps[ei];
+		hit = 1;
+		if (m->w)
+			sv[ns++] = (struct sync_req){m->gid, m->goff, m->len};
+		sysv = m->kind == LK_SHM_SYSV;
+		if (m->phv) {
+			ph_unsplit_view(m->base, m->len);
+			hit = 2;
+		} else if (m->dph) {
+			ph_demand_unmap(m->base, m->len);
+		} else {
+			unmap_view(m->base);
+		}
+		jit_forget(m->addr, m->len);
+		elf_forget(m->addr, m->len);
+		forget(ei);
+		ReleaseSRWLockExclusive(&lock);
+		sync_all(sv, ns);
+		if (sysv)
+			lk_shm_detached();
+		return hit;
+	}
 	for (int i = 0; i < nmaps;) {
 		struct shmap *m = &maps[i];
 		if (m->addr < addr + len && addr < m->addr + m->len) {
@@ -722,6 +908,8 @@ int shm_munmap(u64 addr, u64 len)
 				if (m->phv) {
 					ph_unsplit_view(m->base, m->len);
 					hit = 2;
+				} else if (m->dph) {
+					ph_demand_unmap(m->base, m->len);
 				} else {
 					unmap_view(m->base);
 				}
@@ -782,6 +970,14 @@ i64 shm_mremap(u64 addr, u64 old_len, u64 new_len, int maymove)
 		 */
 		MEMORY_BASIC_INFORMATION mi;
 		u64 room = VirtualQuery((void *)addr, &mi, sizeof mi) ? (u64)mi.BaseAddress + mi.RegionSize - addr : m.len;
+		if (m.lazy) {
+			/* 予約とコミットの境目で領域が切れるので、ビュー (同じ AllocationBase) の終わりまでたどる */
+			u64 q = addr;
+			MEMORY_BASIC_INFORMATION mq;
+			while (VirtualQuery((void *)q, &mq, sizeof mq) && (u64)mq.AllocationBase == m.base && mq.State != MEM_FREE)
+				q = (u64)mq.BaseAddress + mq.RegionSize;
+			room = q - addr;
+		}
 		if (new_len <= room) {
 			AcquireSRWLockExclusive(&lock);
 			for (int k = 0; k < nmaps; k++)
@@ -795,7 +991,10 @@ i64 shm_mremap(u64 addr, u64 old_len, u64 new_len, int maymove)
 		i64 na = shm_mmap(0, new_len, mi.Protect ? mi.Protect : PAGE_READWRITE, 0x01 | MAP_ANONYMOUS_, -1, 0);
 		if (na < 0)
 			return na;
-		memcpy((void *)na, (void *)addr, m.len < new_len ? m.len : new_len);
+		if (m.lazy) /* 予約だけの所は 0 のまま (触ってコミットしない) */
+			mem_copy_committed((void *)na, addr, m.len < new_len ? m.len : new_len);
+		else
+			memcpy((void *)na, (void *)addr, m.len < new_len ? m.len : new_len);
 		if (m.nowrite)
 			shm_set_nowrite((u64)na, new_len);
 		shm_munmap(addr, m.len);
@@ -825,7 +1024,8 @@ i64 shm_mremap(u64 addr, u64 old_len, u64 new_len, int maymove)
 	if (!maymove)
 		return E(ENOMEM_);
 	MEMORY_BASIC_INFORMATION mi;
-	DWORD wprot = VirtualQuery((void *)addr, &mi, sizeof mi) ? mi.Protect : PAGE_READWRITE;
+	/* mem_query: 予約だけの区画のビューの予約だけのページは、遅延の表の保護 */
+	DWORD wprot = mem_query(addr, &mi) && mi.Protect ? mi.Protect : PAGE_READWRITE;
 	HANDLE h;
 	u64 gid, size;
 	i64 r = lk_shm_remap(m.gid, m.goff + new_len, m.h, &h, &gid, &size);
@@ -846,9 +1046,9 @@ i64 shm_mremap(u64 addr, u64 old_len, u64 new_len, int maymove)
 void shm_set_nowrite(u64 addr, u64 len)
 {
 	AcquireSRWLockExclusive(&lock);
-	for (int i = 0; i < nmaps; i++)
-		if (maps[i].addr == addr && maps[i].len == len)
-			maps[i].nowrite = 1;
+	int i = map_ht_find(addr, len);
+	if (i >= 0)
+		maps[i].nowrite = 1;
 	ReleaseSRWLockExclusive(&lock);
 }
 

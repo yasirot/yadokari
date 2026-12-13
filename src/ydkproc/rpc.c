@@ -9,6 +9,7 @@
 #include <string.h>
 #include <lkl.h>
 #include "ydkproc.h"
+#include "../tt.h"
 
 #define LX_ENOMEM 12
 #define LX_E2BIG 7
@@ -72,6 +73,19 @@ void lk_native_wait(int on)
 		__atomic_store_n(&rpc_slot->native_wait, (uint32_t)on, __ATOMIC_RELAXED);
 }
 
+/*
+ * その通信路のスレッドがもうすぐ syscall を出しそうなとき (futex の待ちから起こした。futex.c の wake_locked): ydkd の
+ * サーバーが眠っていれば起こしておく。起こされたサーバーは要求が無くても少し回って待つ (server.c の srv_wait)。起こされた
+ * スレッドが動き出すまでの間にサーバーも起きるので、次の syscall で起こされるのを待たない (pthread_join の後の 1 回目で 6µs
+ * ほどかかっていた)
+ */
+void lk_thread_poke(void *p)
+{
+	struct rpc *r = p;
+	if (r && !r->vchild && __atomic_load_n(&r->slot->srv_waiting, __ATOMIC_SEQ_CST))
+		SetEvent(r->req);
+}
+
 void *lk_thread_sigevent(void *p)
 {
 	return ((struct rpc *)p)->sig;
@@ -133,6 +147,7 @@ static i64 rpc_done(struct rpc *r)
 static i64 rpc_call_on(struct rpc *r, long nr, const i64 *args)
 {
 	struct lkp_slot *s = r->slot;
+
 	if (r->vchild) {
 		/* 子のタスクが終わっていれば、子のスレッドを終える (片付けの中から呼ばれたときは戻る) */
 		if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE))
@@ -151,6 +166,7 @@ static i64 rpc_call_on(struct rpc *r, long nr, const i64 *args)
 	s->nr = nr;
 	memcpy(s->args, args, sizeof s->args);
 	uint32_t seq = s->req_seq + 1;
+	TT(11);
 	lkp_post(&s->req_seq, seq, &s->srv_waiting, r->req);
 	if (lkp_wait(&s->resp_seq, seq, &s->cli_waiting, r->resp, srv_proc,
 		     nr == LKP_REQ_CLONE_THREAD ? LKP_SPIN_LONG : LKP_SPIN_CYCLES, &s->orphaned) < 0) {
@@ -158,6 +174,7 @@ static i64 rpc_call_on(struct rpc *r, long nr, const i64 *args)
 		 * (server.c の server_thread)。Linux のプロセスも続けられない */
 		TerminateProcess(GetCurrentProcess(), 255);
 	}
+	TT(12);
 	return rpc_done(r);
 }
 
@@ -238,6 +255,7 @@ void lk_exit(int code)
 {
 	i64 a[6] = {code, 0, 0, 0, 0, 0};
 	shm_exit(); /* 親が終わりを受け取る前に区画を外したことにする */
+	tt_dump();
 	/* ydkd の側で LKL のタスクが終わり (fd が閉じられ、親が wait4 で受け取れる)、応答が来る */
 	rpc_call(__lkl__NR_exit_group, a);
 	TerminateProcess(GetCurrentProcess(), code);
@@ -265,6 +283,16 @@ u64 lk_shm_fsize(void)
 	return ((struct lkp_shm *)lkp_data(rpc_slot))->fsize;
 }
 
+u64 lk_shm_lazy(void)
+{
+	return ((struct lkp_shm *)lkp_data(rpc_slot))->lazy;
+}
+
+u64 lk_shm_nowrite(void)
+{
+	return ((struct lkp_shm *)lkp_data(rpc_slot))->nowrite;
+}
+
 i64 lk_shm_remap(u64 gid, u64 need, HANDLE have, HANDLE *section, u64 *ngid, u64 *size)
 {
 	i64 args[6] = {LK_SHM_REMAP, (i64)gid, (i64)need, (i64)(uintptr_t)have, 0, 0};
@@ -287,6 +315,12 @@ i64 lk_shm_sync(u64 gid, u64 off, u64 len)
 i64 lk_shm_detached(void)
 {
 	i64 args[6] = {LK_SHM_DETACH, 0, 0, 0, 0, 0};
+	return rpc_call(LKP_REQ_SHM, args);
+}
+
+i64 lk_shm_fault(u64 gid, u64 off, u64 len)
+{
+	i64 args[6] = {LK_SHM_FAULT, (i64)gid, (i64)off, (i64)len, 0, 0};
 	return rpc_call(LKP_REQ_SHM, args);
 }
 
@@ -430,6 +464,8 @@ i64 lk_debug_me(u64 teb_off, u64 trap, u64 kstack_size)
 }
 
 /* --- スレッド ----------------------------------------------------------------- */
+static struct rpc *kept_take(uint64_t slot);
+
 void *lk_thread_new(long *tid)
 {
 	i64 a[6] = {0};
@@ -439,11 +475,31 @@ void *lk_thread_new(long *tid)
 		return NULL;
 	}
 	struct lkp_fork f = *(struct lkp_fork *)lkp_data(rpc_slot);
+	if (!f.section) {
+		/* 使い回しのスロット (このプロセスの終わったスレッドのもの。exit_call) */
+		struct rpc *k = kept_take(f.slot);
+		if (!k) {
+			lkr_log("使い回しのスロット %p がありません", (void *)f.slot);
+			*tid = -LX_ENOMEM;
+			return NULL;
+		}
+		*tid = (long)f.tid;
+		return k;
+	}
 	HANDLE sec = (HANDLE)(uintptr_t)f.section, req = (HANDLE)(uintptr_t)f.req,
 	       resp = (HANDLE)(uintptr_t)f.resp, sig = (HANDLE)(uintptr_t)f.sig;
 	struct lkp_slot *s = MapViewOfFileEx(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0, (void *)f.slot);
 	if (!s) {
-		lkr_log("スレッドのスロットを %p に写せません (err %lu)", (void *)f.slot, GetLastError());
+		/* 取っておいたつもりのスロットを ydkd が使い回さずに手放し (スレッドの作成に失敗したときなど)、同じ番地を新しい
+		 * スロットに使った: 取っておいたものを外して写し直す */
+		struct rpc *k = kept_take(f.slot);
+		if (k) {
+			rpc_close(k);
+			s = MapViewOfFileEx(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0, (void *)f.slot);
+		}
+	}
+	if (!s) {
+		lkr_log("スレッドのスロットを %p にマップできません (err %lu)", (void *)f.slot, GetLastError());
 		/* 作ってもらったタスクは終わらせられない (スロットが無い)。ydkd の側で残る */
 		CloseHandle(sec);
 		CloseHandle(req);
@@ -456,16 +512,91 @@ void *lk_thread_new(long *tid)
 	return rpc_make(s, sec, req, resp, sig);
 }
 
-void lk_thread_exit(void *p, int code)
+/*
+ * 使い回しに取っておくスロット (ydkd の server.c の kept_put の注釈)。終わるスレッドは exit の要求を送る前にここへ入れ、
+ * 4 つ目の引数で ydkd に知らせる。ydkd は同じプロセスの次のスレッドの作成で、ハンドルを複製せずにそのスロットの番地を
+ * 返し (lkp_fork の section が 0)、lk_thread_new はここから取り出す。ydkd の KEEP_PER_PROC と同じ数まで。ydkd は
+ * このプロセスが終わるまでその番号を別のスロットに使わない。exit の往復の間は exit_fork_lock を共有で持つので (thread.c)、
+ * fork の子から見て、ここにあるものとスレッドの一覧のスロットは重ならない (kept_after_fork が閉じる)
+ */
+#define RPC_KEEP 4
+static struct rpc *rpc_kept[RPC_KEEP];
+static SRWLOCK kept_lock = SRWLOCK_INIT;
+
+static int exit_call(struct rpc *r, int code, u64 utime_ns, u64 stime_ns, int may_keep)
+{
+	int keep = 0;
+	/* データ部を 2 区切り (128KB) より多くコミットしたスロットは取っておかない。区画のコミットは外せないので、大きな読み書きを
+	 * したスレッドのスロットを取っておくと、そのプロセスが終わるまでコミットが残る */
+	if (may_keep && !r->vchild && __builtin_popcount(__atomic_load_n(&r->slot->committed, __ATOMIC_RELAXED)) <= 2) {
+		AcquireSRWLockExclusive(&kept_lock);
+		for (int i = 0; i < RPC_KEEP && !keep; i++)
+			if (!rpc_kept[i]) {
+				rpc_kept[i] = r;
+				keep = 1;
+			}
+		ReleaseSRWLockExclusive(&kept_lock);
+	}
+	/* LKL のタスクが exit で終わる (最後のスレッドなら lk_exit で exit_group にしている)。応答を受けたら ydkd は
+	 * このスロットを外すか、使い回しに取っておく。utime_ns と stime_ns はスレッドの CPU 時間で、ydkd が exit の前に
+	 * host_task_cputime で知らせる (前は別の往復だった。exit は 2 つ目からの引数を見ない) */
+	i64 a[6] = {code, (i64)utime_ns, (i64)stime_ns, keep, 0, 0};
+	rpc_call_on(r, __lkl__NR_exit, a);
+	/* 応答を読んだ: ydkd はこれを見てから次のスレッドに渡す (渡すときに頭を 0 に戻すので、先に渡すと応答を見失って止まる) */
+	if (keep)
+		__atomic_store_n(&r->slot->exit_ack, 1, __ATOMIC_RELEASE);
+	return keep;
+}
+
+int lk_thread_exit_call(void *p, int code, u64 utime_ns, u64 stime_ns)
+{
+	return exit_call(p, code, utime_ns, stime_ns, 1);
+}
+
+void lk_thread_close(void *p)
 {
 	struct rpc *r = p;
-	i64 a[6] = {code, 0, 0, 0, 0, 0};
-	/* LKL のタスクが exit で終わる (最後のスレッドなら lk_exit で exit_group にしている)。
-	 * 応答を受けたら ydkd はこのスロットを外す */
-	rpc_call_on(r, __lkl__NR_exit, a);
 	if (r == cur)
 		lk_thread_attach(NULL);
 	rpc_close(r);
+}
+
+void lk_thread_detach(void *p)
+{
+	if (p == cur)
+		lk_thread_attach(NULL);
+}
+
+void lk_thread_exit(void *p, int code)
+{
+	exit_call(p, code, 0, 0, 0);
+	lk_thread_close(p);
+}
+
+/* 取っておいたスロットのうち、番地 slot のものを取り出す (無ければ NULL) */
+static struct rpc *kept_take(uint64_t slot)
+{
+	struct rpc *r = NULL;
+	AcquireSRWLockExclusive(&kept_lock);
+	for (int i = 0; i < RPC_KEEP && !r; i++)
+		if (rpc_kept[i] && (uint64_t)(uintptr_t)rpc_kept[i]->slot == slot) {
+			r = rpc_kept[i];
+			rpc_kept[i] = NULL;
+		}
+	ReleaseSRWLockExclusive(&kept_lock);
+	return r;
+}
+
+/* fork の子: 親が取っておいたスロットのビューとハンドル (受け継いだもの) を外す。ロックは親の別のスレッドが持ったまま
+ * 複製されたかもしれないので作り直す */
+static void kept_after_fork(void)
+{
+	InitializeSRWLock(&kept_lock);
+	for (int i = 0; i < RPC_KEEP; i++)
+		if (rpc_kept[i]) {
+			rpc_close(rpc_kept[i]);
+			rpc_kept[i] = NULL;
+		}
 }
 
 void lk_thread_drop(void *p)
@@ -544,6 +675,8 @@ i64 lk_fork(u64 flags)
 	RTL_USER_PROCESS_INFORMATION_ pi = {sizeof pi};
 	if (lkr_verbose)
 		lkr_log("fork: 子のタスク %lld を複製します", (long long)f.tid);
+	struct tp_fork tpf;
+	tp_fork_before(&tpf); /* Windows の既定のスレッドプールのハンドル (子で作り直す。tpfork.c) */
 	thread_fork_lock(1); /* 終わりかけのスレッドのスロットを閉じている途中で複製しない */
 	elf_fork_lock(1);
 	mem_fork_lock(1); /* 遅延コミットの表を変えている途中で複製しない */
@@ -555,10 +688,13 @@ i64 lk_fork(u64 flags)
 	if (lkr_verbose)
 		lkr_log("fork: 複製しました (%s)", st == STATUS_PROCESS_CLONED ? "子" : "親");
 	if (st == STATUS_PROCESS_CLONED) {
-		/* 子。親のスロット (共有のまま引き継がれている) は触らない */
+		/* 子。親のスロット (共有のまま引き継がれている) は触らない。スレッドプールのハンドルは、ほかのハンドルを作る前に
+		 * 作り直す (同じ番号が要る) */
+		tp_fork_child(&tpf);
 		if (rpc_sandboxed)
 			fork_child_mitigations();
 		dxg_fork_child();
+		kept_after_fork();
 		u64 mask = rpc_slot->sigmask;
 		UnmapViewOfFile(cur->slot);
 		CloseHandle(cur->section);
@@ -612,7 +748,7 @@ void *lk_vfork_new(u64 flags, long *tid)
 	       sig = (HANDLE)(uintptr_t)f.sig;
 	struct lkp_slot *s = MapViewOfFileEx(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0, (void *)f.slot);
 	if (!s) {
-		lkr_log("vfork の子のスロットを %p に写せません (err %lu)", (void *)f.slot, GetLastError());
+		lkr_log("vfork の子のスロットを %p にマップできません (err %lu)", (void *)f.slot, GetLastError());
 		CloseHandle(sec);
 		CloseHandle(req);
 		CloseHandle(resp);

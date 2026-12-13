@@ -6,12 +6,14 @@
  *   ydk --install --list
  *   ydk --new-disk ファイル [--size GB]   (ext4 の空のディスク。.vhdx なら容量可変の VHDX)
  *
- * 置き場 (フォルダ) に疎なイメージ rootfs.img を作り、system.img を読み取り専用の / にした ydkd を1回動かして、
- * システムディストリの ydk-import (tools/image/system/ydk-import) に ext4 にして展開させる。できたらホストの
- * ydk.conf に [名前] image = ... を書き足す。失敗したら作ったものを消す。
+ * 置き場に疎なイメージを作り、system.img を読み取り専用の / にした ydkd を1回動かして、システムディストリの
+ * ydk-import (tools/image/system/ydk-import) に ext4 にして展開させる。できたらホストの ydk.conf に
+ * [名前] image = ... を書き足す。失敗したら作ったものを消す。
+ * 置き場が .img か .vhdx で終わるパスなら、そのファイルを作る (.vhdx は容量可変の VHDX。vhdxnew.c。ファイルは使った分の
+ * 大きさになり、消すと ydkd が縮める。src/boot/vhdx.c)。フォルダなら、その中に 名前.img (--vhdx なら 名前.vhdx)。
+ * --install で置き場を省くと %LOCALAPPDATA%\ydk\distros。
  * --dir なら、イメージの代わりに 置き場\rootfs のフォルダに展開する (hostfs を / にする rootfs。持ち主とモードは
- * NTFS の拡張属性に持つ)。--vhdx なら rootfs.img の代わりに容量可変の rootfs.vhdx (vhdxnew.c。ファイルは使った分の
- * 大きさになり、消すと ydkd が縮める。src/boot/vhdx.c)。
+ * NTFS の拡張属性に持つ)。
  */
 #include <windows.h>
 #include <winioctl.h>
@@ -209,6 +211,26 @@ int distro_import(const char *name, const char *dir, const char *src, unsigned g
 	}
 	if (!GetFullPathNameA(dir, sizeof full, full, NULL))
 		return 1;
+	/* 置き場が .img か .vhdx で終われば、そのファイルをイメージにする (形は拡張子で決まる)。ほかはフォルダで、
+	 * その中に 名前.img (--vhdx なら 名前.vhdx) を作る */
+	size_t fl = strlen(full);
+	int file_vhdx = fl > 5 && !_stricmp(full + fl - 5, ".vhdx"), file_img = fl > 4 && !_stricmp(full + fl - 4, ".img");
+	if (file_vhdx || file_img) {
+		if (as_dir) {
+			fprintf(stderr, "ydk: --dir (フォルダに展開) のときは、置き場にフォルダを指定してください: %s\n", full);
+			return 2;
+		}
+		if (form == DISTRO_VHDX && !file_vhdx) {
+			fprintf(stderr, "ydk: --vhdx と .img のファイル名は一緒に使えません (.vhdx で終わる名前にしてください): %s\n", full);
+			return 2;
+		}
+		form = file_vhdx ? DISTRO_VHDX : DISTRO_IMG;
+		snprintf(img, sizeof img, "%s", full);
+		char *slash = strrchr(full, '\\');
+		if (!slash)
+			return 1;
+		*slash = 0; /* full は入れるフォルダ */
+	}
 	if (as_dir && check_dir_target(full) < 0)
 		return 1;
 	/* 途中のフォルダも作る。失敗したときに消すのは最後のフォルダだけ */
@@ -251,7 +273,8 @@ int distro_import(const char *name, const char *dir, const char *src, unsigned g
 			code = run_import(ydkd, sys, NULL, dir_lkl, lsrc, name);
 		}
 	} else {
-		snprintf(img, sizeof img, "%s\\rootfs.%s", full, form == DISTRO_VHDX ? "vhdx" : "img");
+		if (!file_vhdx && !file_img)
+			snprintf(img, sizeof img, "%s\\%s.%s", full, name, form == DISTRO_VHDX ? "vhdx" : "img");
 		if ((form == DISTRO_VHDX ? vhdx_create(img, (uint64_t)gb << 30) : make_sparse_file(img, gb)) < 0) {
 			fprintf(stderr, "ydk: %s を作れません (もうあるか、書けない場所です。err %lu)\n", img, GetLastError());
 			if (made_dir)
@@ -300,11 +323,11 @@ int distro_install(const char *distro, const char *name, const char *dir, unsign
 			return 2;
 		}
 		if (!dir) {
-			/* 既定の置き場: %LOCALAPPDATA%\ydk\<名前> */
+			/* 既定の置き場: %LOCALAPPDATA%\ydk\distros (その中に 名前.img か 名前.vhdx) */
 			const char *la = getenv("LOCALAPPDATA");
 			if (!la)
 				return 1;
-			snprintf(def, sizeof def, "%s\\ydk\\%s", la, name);
+			snprintf(def, sizeof def, "%s\\ydk\\distros", la);
 			dir = def;
 		}
 		return distro_import(name, dir, catalog[i].src, gb, form);

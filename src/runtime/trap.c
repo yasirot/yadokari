@@ -358,6 +358,30 @@ static void log_invalid_handle(EXCEPTION_POINTERS *ep)
 		fr[7], fr[8], fr[9], fr[10], fr[11]);
 }
 
+/* i386 のプログラムの例外: レジスタと、スタックにあるファイルの写像を指す 32 ビットの値 (戻り先の候補) */
+static void log_ia32_fault(CONTEXT *c)
+{
+	char nm[64];
+	u64 off;
+	if (maps_lookup((u32)c->Rip, nm, sizeof nm, &off))
+		lkr_log("  eip は %s+0x%llx", nm, (unsigned long long)off);
+	lkr_log("  eax=0x%x ebx=0x%x ecx=0x%x edx=0x%x esi=0x%x edi=0x%x ebp=0x%x esp=0x%x", (u32)c->Rax, (u32)c->Rbx,
+		(u32)c->Rcx, (u32)c->Rdx, (u32)c->Rsi, (u32)c->Rdi, (u32)c->Rbp, (u32)c->Rsp);
+	u32 st[512] = {0};
+	uc_copy(st, (void *)(uintptr_t)(u32)c->Rsp, sizeof st);
+	for (int k = 0, shown = 0; k < 512 && shown < 16; k++) {
+		if (st[k] <= 0x10000)
+			continue;
+		if (maps_lookup(st[k], nm, sizeof nm, &off) && nm[0]) {
+			u8 b[8] = {0};
+			uc_copy(b, (void *)(uintptr_t)(st[k] - 8), 8);
+			lkr_log("  [esp+0x%x] 0x%x %s+0x%llx (前 %02x %02x %02x %02x %02x %02x %02x %02x)", k * 4, st[k], nm,
+				(unsigned long long)off, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+			shown++;
+		}
+	}
+}
+
 /* Linux のコードの例外 (シグナルにして送るか、それで終わる): 調べるときの手がかりとして、領域、命令、レジスタ、
  * スタックにあるファイルの写像を指す値 (戻り先の候補) を出す */
 static void log_linux_fault(CONTEXT *c, u64 ip, u64 addr, DWORD code, int scode, const char *name, const char *what)
@@ -459,7 +483,7 @@ static void log_region(const char *tag, u64 a)
 		(unsigned long long)a, (unsigned long long)(u64)mi.BaseAddress, (unsigned long long)mi.RegionSize, mi.State,
 		mi.Type, mi.Protect, (unsigned long long)(u64)mi.AllocationBase, lazy ? " 遅延コミットの範囲" : "", file);
 	if (nm[0])
-		lkr_log("    Linux の写像: %s+0x%llx", nm, (unsigned long long)off);
+		lkr_log("    Linux のマップ: %s+0x%llx", nm, (unsigned long long)off);
 }
 
 /*
@@ -546,12 +570,87 @@ static LONG veh_body(void *arg)
 	/* 遅延コミットの範囲 (予約だけ) に触った: コミットしてその命令からやり直す (sys.c の lazy の注釈)。
 	 * Linux のコードでも ydkproc の中 (詰め替えの memcpy、uc_copy) でも同じ */
 	if (code == EXCEPTION_ACCESS_VIOLATION &&
-	    mem_lazy_fault(ep->ExceptionRecord->ExceptionInformation[1], ep->ExceptionRecord->ExceptionInformation[0]))
+	    (mem_lazy_fault(ep->ExceptionRecord->ExceptionInformation[1], ep->ExceptionRecord->ExceptionInformation[0]) ||
+	     mem_cow_fault(ep->ExceptionRecord->ExceptionInformation[1], ep->ExceptionRecord->ExceptionInformation[0]) ||
+	     lkp_slot_fault((u64)ep->ExceptionRecord->ExceptionInformation[1])))
 		return resume();
 	/* ART の JIT のコードを書く写像 (jit.c が読むだけにして見張っている) への書き込み: 印を付けて書けるようにする */
 	if (code == EXCEPTION_ACCESS_VIOLATION &&
 	    jit_write_fault(ep->ExceptionRecord->ExceptionInformation[1], ep->ExceptionRecord->ExceptionInformation[0]))
 		return resume();
+
+	/* i386 のプログラム (互換モード。ia32.c): int $0x80 は syscall。ほかの例外はシグナルにする */
+	if (c->SegCs == 0x23) {
+		if (lkr_verbose) {
+			/* 種類ごとの数 (1、10、100… 回目に出す。遅い道を見つけるため) */
+			static volatile LONG ncnt[4];
+			static const char *const what[4] = {"int $0x80", "セレクタ", "%gs の int3", "%fs の入れ直し"};
+			int k = code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[1] == ~0ull ? 0
+				: code == EXCEPTION_BREAKPOINT || code == 0x4000001f ? 2
+				: code == EXCEPTION_ACCESS_VIOLATION ? 3 : -1;
+			if (k >= 0) {
+				LONG n = InterlockedIncrement(&ncnt[k]);
+				if (n == 1 || n == 10 || n == 100 || n == 1000 || n == 10000 || n == 100000 || n == 1000000)
+					lkr_log("i386: 例外の数: %s %ld 回目 (eip 0x%llx)", what[k], n, (unsigned long long)ip);
+			}
+		}
+		if (ia32_trap(c, ep->ExceptionRecord))
+			return resume();
+		/* セレクタを %gs / %fs に入れる命令 (#GP。set_thread_area の枠) */
+		if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->ExceptionInformation[1] == ~0ull &&
+		    gs32_seg_load(c))
+			return resume();
+		/* int3 にした短い %gs の命令 (gs32.c)。互換モードの int3 は STATUS_WX86_BREAKPOINT で、Rip は int3 か次 */
+		if (code == EXCEPTION_BREAKPOINT || code == 0x4000001f) {
+			/* 速い経路で syscall を処理した後、配るシグナルがある (ia32.c)。__kernel_vsyscall の ret から続ける */
+			u32 back = ia32_sigtrap_ret((u32)ip);
+			if (back) {
+				c->Rip = back;
+				c->Rax = (u64)(i64)(int32_t)c->Rax; /* 中断の印 (-512 など) を 64 ビットの負の数に */
+				sig_deliver(c, 1, lkr_cur->fast_nr);
+				return resume();
+			}
+			u32 to = gs32_redirect((u32)ip);
+			if (!to)
+				to = gs32_redirect((u32)ip - 1);
+			if (to) {
+				c->Rip = to;
+				return resume();
+			}
+		}
+		/* Windows が FS base を 0 に戻した後の %fs の命令 (ART の Thread)。入れ直してやり直す */
+		if (code == EXCEPTION_ACCESS_VIOLATION && trap_get_fsbase() && rdfsbase() == 0) {
+			u8 b[4] = {0};
+			uc_copy(b, (void *)(uintptr_t)(u32)ip, sizeof b);
+			for (int i = 0; i < 4; i++)
+				if (b[i] == 0x64)
+					return resume();
+		}
+		int scode;
+		u64 addr;
+		const char *name;
+		if (code == 0x4000001f) /* STATUS_WX86_BREAKPOINT: 互換モードの int3 */
+			ep->ExceptionRecord->ExceptionCode = code = EXCEPTION_BREAKPOINT;
+		int sig = map_exception(ep->ExceptionRecord, &scode, &addr, &name);
+		/* Linux の int3 は eip が次の命令 */
+		u8 op = 0;
+		if (code == EXCEPTION_BREAKPOINT && uc_copy(&op, (void *)(uintptr_t)(u32)ip, 1) >= 0 && op == 0xcc)
+			c->Rip = (u32)ip + 1;
+		if (sig_handled(sig)) {
+			static volatile LONG nlogged;
+			if (InterlockedIncrement(&nlogged) <= 4) {
+				lkr_log("i386 のプログラムに %s を送ります (例外 0x%08lx) eip=0x%llx addr=0x%llx", name, (unsigned long)code,
+					(unsigned long long)ip, (unsigned long long)addr);
+				log_ia32_fault(c);
+			}
+			sig_force(c, sig, scode, addr);
+			return resume();
+		}
+		lkr_log("i386 のプログラムが %s (例外 0x%08lx) eip=0x%llx esp=0x%llx addr=0x%llx", name, (unsigned long)code,
+			(unsigned long long)ip, (unsigned long long)c->Rsp, (unsigned long long)addr);
+		log_ia32_fault(c);
+		lk_sigexit(sig);
+	}
 
 	if (!from_dbg && lkr_verbose) {
 		/* Linux のスタックの上で起きた例外 (Windows が例外の記録をそこに積んだ)。syscall の int3 以外を出す */
@@ -589,6 +688,7 @@ static LONG veh_body(void *arg)
 		i64 args[6] = {(i64)c->Rdi, (i64)c->Rsi, (i64)c->Rdx, (i64)c->R10, (i64)c->R8, (i64)c->R9};
 		lkr_cur->ctx = c; /* clone が子の CONTEXT を作るのに使う (子は rsp と rax 以外を引き継ぐ) */
 		lkr_cur->sys_rsp = c->Rsp;
+		mem_stack_check(lkr_cur, c->Rsp);
 		lkr_cur->sys_ip = ip + 2; /* syscall 命令の次 (seccomp) */
 		i64 r = sys_call(nr, args);
 		lkr_cur->ctx = NULL;
@@ -795,21 +895,39 @@ static LONG veh_counted(void *arg)
 
 static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 {
+	/* スロットの予約だけのページ (詰め替えの memcpy、uc_copy の書き先など): その区切りをコミットして続ける (lkp.h) */
+	if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 &&
+	    lkp_slot_fault((u64)ep->ExceptionRecord->ExceptionInformation[1]))
+		return EXCEPTION_CONTINUE_EXECUTION;
+	/* syscall のたびに伸ばすスタック (sys.c の mem_stack_lazy): カーネルがガードページで伸ばすと TEB の StackLimit を
+	 * 書き換えるので戻す。カーネルが扱わずに来たガードページの例外 (DeallocationStack の外など) は、そこから伸ばして続ける */
+	if (lkr_cur && lkr_cur->stk_commit) {
+		mem_stack_limit(); /* DeallocationStack は変えない (Windows のスタックの上の例外かもしれない) */
+		EXCEPTION_RECORD *er = ep->ExceptionRecord;
+		if (er->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION && er->NumberParameters >= 2 &&
+		    er->ExceptionInformation[1] >= lkr_cur->stk_lo && er->ExceptionInformation[1] < lkr_cur->stk_top) {
+			mem_stack_grow(lkr_cur, er->ExceptionInformation[1]);
+			return EXCEPTION_CONTINUE_EXECUTION;
+		}
+	}
 	if (!lkr_cur) {
 		/* Linux のスレッドでない (ydkproc の main や監視スレッド)。遅延コミットの範囲を読み書きしたときだけ扱う */
 		log_invalid_handle(ep);
 		EXCEPTION_RECORD *er = ep->ExceptionRecord;
 		if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2 &&
-		    mem_lazy_fault(er->ExceptionInformation[1], er->ExceptionInformation[0]))
+		    (mem_lazy_fault(er->ExceptionInformation[1], er->ExceptionInformation[0]) ||
+		     mem_cow_fault(er->ExceptionInformation[1], er->ExceptionInformation[0])))
 			return EXCEPTION_CONTINUE_EXECUTION;
 		return EXCEPTION_CONTINUE_SEARCH;
 	}
 	/* 例外の記録と CONTEXT は Windows が例外の時点の rsp の下に積む (Linux のスタックのこともある)。
 	 * そこから先の処理は処理用のスタックで行う */
 	u64 top = kstack_top();
-	if (!top || on_kstack(top))
-		return veh_counted(ep);
-	return lkr_call_on_stack(ep, veh_counted, top);
+	LONG r = !top || on_kstack(top) ? veh_counted(ep) : lkr_call_on_stack(ep, veh_counted, top);
+	/* 互換モード (i386) の文脈へ戻るなら、Windows が cs を 0x33 にするので 64 ビットのスタブを通す (ia32.c) */
+	if (r == EXCEPTION_CONTINUE_EXECUTION)
+		ia32_fix_resume(ep->ContextRecord);
+	return r;
 }
 
 void trap_init(const struct linux_image *img)

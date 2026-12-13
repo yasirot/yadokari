@@ -15,6 +15,7 @@
 #include <x86intrin.h>
 #include <lkl.h>
 #include "runtime.h"
+#include "../lkp.h"
 
 #define EAGAIN_ 11
 #define EFAULT_ 14
@@ -83,8 +84,10 @@ static int wake_locked(u64 addr, int n, u32 bitset, int kind, int min1)
 			/* 待つ側はまだ回っていれば woken を見て眠らない。sleeping を立ててから woken を見直すので、どちらかが
 			 * 相手の書き込みを見る (w は待つ側のスタックにあるが、待つ側は戻る前に lock を取るので、ここでは有効) */
 			__atomic_store_n(&w->woken, 1, __ATOMIC_SEQ_CST);
-			if (__atomic_load_n(&w->sleeping, __ATOMIC_SEQ_CST))
+			if (__atomic_load_n(&w->sleeping, __ATOMIC_SEQ_CST)) {
 				SetEvent(w->t->futex_evt);
+				lk_thread_poke(w->t->rpc); /* 起きたスレッドの次の syscall に備えて ydkd のサーバーも起こす */
+			}
 			if (++got >= n)
 				break;
 		} else {
@@ -231,9 +234,11 @@ static i64 wait(u64 addr, u32 val, const i64 *ts, int absolute, int clk, u32 bit
 	i64 ret = 0;
 	/* 眠る前に少し回る (時間切れが 0 のときは回らない)。起こされたら眠らずに終わる */
 	if (left != 0 && lkr_futex_spin) {
-		u64 t0 = __rdtsc();
-		while (!__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) && __rdtsc() - t0 < lkr_futex_spin)
-			_mm_pause();
+		/* 初めの約 1µs は _mm_pause を挟まない (src/lkp.h の LKP_SPIN_TIGHT) */
+		u64 t0 = __rdtsc(), dt;
+		while (!__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) && (dt = __rdtsc() - t0) < lkr_futex_spin)
+			if (dt > LKP_SPIN_TIGHT)
+				_mm_pause();
 	}
 	__atomic_store_n(&w.sleeping, 1, __ATOMIC_SEQ_CST);
 	if (__atomic_load_n(&w.woken, __ATOMIC_SEQ_CST))
@@ -400,6 +405,29 @@ void futex_robust_exit(struct lthread *t)
 	if (!head)
 		return;
 	t->robust_head = 0;
+	u32 tid = (u32)t->tid;
+	if (lkr_ia32) {
+		/* i386: struct robust_list_head は 4 バイトのポインタと long (Linux の compat_exit_robust_list) */
+		struct {
+			u32 next;
+			int32_t off;
+			u32 pending;
+		} h;
+		if (uc_copy(&h, (void *)head, sizeof h) < 0)
+			return;
+		u32 e = h.next;
+		for (int n = 0; e && e != (u32)head && n < 2048; n++) {
+			u32 next = 0;
+			if (uc_copy(&next, (void *)(uintptr_t)(e & ~1u), 4) < 0)
+				break;
+			if ((e & ~1u) != h.pending)
+				robust_one((u32)((e & ~1u) + (u32)h.off), tid);
+			e = next;
+		}
+		if (h.pending)
+			robust_one((u32)((h.pending & ~1u) + (u32)h.off), tid);
+		return;
+	}
 	struct {
 		u64 next;
 		i64 off;
@@ -407,7 +435,6 @@ void futex_robust_exit(struct lthread *t)
 	} h;
 	if (uc_copy(&h, (void *)head, sizeof h) < 0)
 		return;
-	u32 tid = (u32)t->tid;
 	u64 e = h.next;
 	for (int n = 0; e && e != head && n < 2048; n++) {
 		u64 next = 0;

@@ -37,6 +37,7 @@ size_t lkr_auxv_len;
 #define AT_SECURE 23
 #define AT_RANDOM 25
 #define AT_EXECFN 31
+#define AT_SYSINFO 32
 #define AT_SYSINFO_EHDR 33
 
 static char *push_str(char **sp, const char *s)
@@ -71,7 +72,7 @@ static DWORD WINAPI linux_thread(void *arg)
 	char *sp = (char *)__builtin_frame_address(0) - (1 << 20);
 	/* AT_EXECFN は Linux と同じく execve に渡された名前で、スタックの一番上に積む (argv[0] とは違うことがある) */
 	char *execfn = push_str(&sp, sa->execfn ? sa->execfn : sa->argv[0]);
-	char *platform = push_str(&sp, "x86_64");
+	char *platform = push_str(&sp, lkr_ia32 ? "i686" : "x86_64");
 	/* 積んだ文字列の場所。引数と環境変数の数に上限は無い (rm * などで何千にもなる) */
 	char **argv = malloc((sa->argc + envc + 1) * sizeof *argv), **envp = argv + sa->argc;
 	if (!argv) {
@@ -94,7 +95,7 @@ static DWORD WINAPI linux_thread(void *arg)
 	{
 		ULONG_PTR lo, hi;
 		GetCurrentThreadStackLimits(&lo, &hi);
-		maps_note_special(lo, hi, img->brk_start, vdso_image());
+		maps_note_special(lo, hi, img->brk_start, lkr_ia32 ? ia32_vdso_base() : vdso_image());
 	}
 	/* AT_UID などは本当の資格情報 (glibc は AT_SECURE で、ld.so は環境変数の LD_* を捨てるかを決める) */
 	u32 uid[3] = {0}, gid[3] = {0};
@@ -102,6 +103,44 @@ static DWORD WINAPI linux_thread(void *arg)
 	LK3(__lkl__NR_getresgid, &gid[0], &gid[1], &gid[2]);
 	if (lkr_verbose)
 		lkr_log("エントリ 0x%llx へ (argc=%d)", (unsigned long long)img->entry, sa->argc);
+
+	if (lkr_ia32) {
+		/* i386: スタックの語は 4 バイト。32 ビットの vDSO (AT_SYSINFO_EHDR) と __kernel_vsyscall (AT_SYSINFO) を渡す */
+		if ((u64)sp >= 0x100000000ull) {
+			lkr_log("i386: スタック (0x%llx) が 4GB より上です", (unsigned long long)sp);
+			ExitProcess(127);
+		}
+		u32 aux[][2] = {
+			{AT_SYSINFO, (u32)ia32_sysinfo()}, {AT_SYSINFO_EHDR, (u32)ia32_vdso_base()}, {AT_PHDR, (u32)img->phdr}, {AT_PHENT, 32}, {AT_PHNUM, (u32)img->phnum},
+			{AT_PAGESZ, PAGE_SZ}, {AT_BASE, (u32)img->base}, {AT_FLAGS, 0}, {AT_ENTRY, (u32)img->at_entry},
+			{AT_UID, uid[0]}, {AT_EUID, uid[1]}, {AT_GID, gid[0]}, {AT_EGID, gid[1]},
+			{AT_PLATFORM, (u32)(u64)platform}, {AT_HWCAP, 0x178bfbff}, {AT_CLKTCK, 100},
+			{AT_SECURE, (u32)lk_exec_secure()}, {AT_RANDOM, (u32)(u64)random}, {AT_EXECFN, (u32)(u64)execfn},
+			{AT_NULL, 0},
+		};
+		size_t nw = 1 + sa->argc + 1 + envc + 1 + sizeof aux / sizeof(u32);
+		sp = (char *)(((u64)sp - nw * 4) & ~15ull);
+		u32 *w = (u32 *)sp;
+		*w++ = sa->argc;
+		for (int i = 0; i < sa->argc; i++)
+			*w++ = (u32)(u64)argv[i];
+		*w++ = 0;
+		for (int i = 0; i < envc; i++)
+			*w++ = (u32)(u64)envp[i];
+		*w++ = 0;
+		memcpy(w, aux, sizeof aux);
+		for (size_t i = 0; i < sizeof aux / sizeof aux[0] && i < 32; i++)
+			lkr_auxv[2 * i] = aux[i][0], lkr_auxv[2 * i + 1] = aux[i][1];
+		lkr_auxv_len = sizeof aux / sizeof aux[0] * 16;
+		free(argv);
+		if (lkr_verbose)
+			lkr_log("i386: エントリ 0x%llx、esp 0x%llx", (unsigned long long)img->entry, (unsigned long long)sp);
+		u16 fcw = 0x37f;
+		u32 mxcsr = 0x1f80;
+		__asm__ volatile("fninit\n\tfldcw %0\n\tldmxcsr %1" : : "m"(fcw), "m"(mxcsr));
+		mem_stack_lazy(lkr_cur, (u64)sp); /* スタックの下を遅延にし、syscall のたびに伸ばす (sys.c) */
+		lkr_ia32_enter(img->entry, (u64)sp);
+	}
 
 	u64 auxv[][2] = {
 		{AT_PHDR, img->phdr}, {AT_PHENT, 56}, {AT_PHNUM, img->phnum},
@@ -141,6 +180,7 @@ static DWORD WINAPI linux_thread(void *arg)
 	u16 fcw = 0x37f;
 	u32 mxcsr = 0x1f80;
 	__asm__ volatile("fninit\n\tfldcw %0\n\tldmxcsr %1" : : "m"(fcw), "m"(mxcsr));
+	mem_stack_lazy(lkr_cur, (u64)sp); /* スタックの下を遅延にし、syscall のたびに伸ばす (sys.c) */
 	__asm__ volatile("mov %0, %%rsp\n\t"
 			 "xor %%ebp, %%ebp\n\t"
 			 "xor %%edx, %%edx\n\t"

@@ -531,7 +531,7 @@ static void kb_hook_install(struct w32_backend *b)
 {
 	kb_hook = w32.SetWindowsHookExW(13 /* WH_KEYBOARD_LL */, (void *)kb_hook_proc, b->inst, 0);
 	if (kb_hook)
-		weston_log("win32: 入れ子のコンポジタの窓に Windows キーの組み合わせを渡せます (低レベルのキーボードフック)\n");
+		weston_log("win32: 入れ子のコンポジタのウィンドウに Windows キーの組み合わせを渡せます (低レベルのキーボードフック)\n");
 	else
 		weston_log("win32: 低レベルのキーボードフックを掛けられません (err %u)。Windows キーの組み合わせは Windows が取ります\n",
 			   w32.GetLastError());
@@ -769,7 +769,7 @@ static int64_t W32 wndproc(w32_handle hwnd, uint32_t m, uint64_t wp, int64_t lp)
 		 * 決める (window_pick_mon) ので、勧められた四角は使わない */
 		if (!b->dpi_logged) {
 			b->dpi_logged = true;
-			weston_log("win32: 窓 %u の Windows の DPI が %u になりました (倍率は Weston の側で決めます。以後は出しません)\n",
+			weston_log("win32: ウィンドウ %u の Windows の DPI が %u になりました (倍率は Weston の側で決めます。以後は出しません)\n",
 				   win->id, (unsigned)(wp & 0xffff));
 		}
 		return 0;
@@ -914,8 +914,8 @@ static void drain(struct w32_backend *b)
 				win->want_w = (int)e->a, win->want_h = (int)e->b, win->want_ms = mono_ms() + 1000;
 				if (win->size_logs < 12) {
 					win->size_logs++;
-					weston_log("win32: 窓 %u の大きさを頼みます: 中身 %ux%u (画面の画素) → 論理 %dx%d。主のサーフェス %dx%d、"
-						   "窓の幾何 (%d,%d) %dx%d\n", win->id, (unsigned)e->a, (unsigned)e->b, lw, lh,
+					weston_log("win32: ウィンドウ %u の大きさを頼みます: 中身 %ux%u (物理ピクセル) → 論理 %dx%d。主のサーフェス %dx%d、"
+						   "ウィンドウの幾何 (%d,%d) %dx%d\n", win->id, (unsigned)e->a, (unsigned)e->b, lw, lh,
 						   win->surface->width, win->surface->height, g.x, g.y, g.width, g.height);
 				}
 				b->shell_api->request_window_snap(win->surface, iround(w32_mon_lg_x(m, e->x)) - g.x,
@@ -1018,7 +1018,7 @@ static void window_surface_destroyed(struct wl_listener *l, void *data)
 	/* この後に回る listener (シェルのフォーカスなど、窓の後で付いたもの) が、解放した rail の状態を読まないように */
 	if (s && s->backend_state == &win->rail)
 		s->backend_state = NULL;
-	weston_log("win32: 窓 %u のサーフェスが消えました\n", win->id);
+	weston_log("win32: ウィンドウ %u のサーフェスが消えました\n", win->id);
 	win->surface = NULL;
 	wl_list_remove(&win->destroy_listener.link);
 	win->destroy_listener.notify = NULL;
@@ -1152,7 +1152,7 @@ static void pending_icon_free(struct pending_icon *p)
 
 static void pending_icon_surface_destroyed(struct wl_listener *l, void *data)
 {
-	weston_log("win32: 窓のできる前にサーフェスが消えました (%p)\n", data);
+	weston_log("win32: ウィンドウのできる前にサーフェスが消えました (%p)\n", data);
 	pending_icon_free(container_of(l, struct pending_icon, destroy_listener));
 }
 
@@ -1170,7 +1170,7 @@ static void pending_icon_put(struct w32_backend *b, struct weston_surface *s, w3
 		w32.DestroyIcon(icon);
 		return;
 	}
-	weston_log("win32: 窓より先にアイコンが来ました (%p)\n", (void *)s);
+	weston_log("win32: ウィンドウより先にアイコンが来ました (%p)\n", (void *)s);
 	p->surface = s;
 	p->icon = icon;
 	p->destroy_listener.notify = pending_icon_surface_destroyed;
@@ -1224,7 +1224,7 @@ static void window_update_px_scale(struct w32_window *win)
 	uint32_t want = win->nest ? win_mon(win)->scale120 : 0;
 	if (want && s->width != win->px_logged_w) {
 		win->px_logged_w = s->width;
-		weston_log("win32: 窓 %u は画素で描く: 面 %dx%d、バッファ %dx%d (viewport %s)\n", win->id, s->width, s->height,
+		weston_log("win32: ウィンドウ %u はピクセルで描く: 面 %dx%d、バッファ %dx%d (viewport %s)\n", win->id, s->width, s->height,
 			   s->ydk_px_buffer_width, s->ydk_px_buffer_height, s->ydk_px_applied ? "あり" : "無し");
 	}
 	if (s->ydk_px_scale120 == want)
@@ -1280,7 +1280,7 @@ static void window_update_frame(struct w32_window *win)
 				 W32_SWP_FRAMECHANGED);
 	win->self_pos = false;
 	win->w = win->h = 0; /* 次に出すときに、窓の四角を当て直す */
-	weston_log("win32: 窓 %u に Windows の枠を%s (%s)\n", win->id, want ? "付けました" : "外しました",
+	weston_log("win32: ウィンドウ %u に Windows の枠を%s (%s)\n", win->id, want ? "付けました" : "外しました",
 		   nest ? "入れ子のコンポジタ" : win->pw ? "DirectComposition" : "GDI");
 }
 
@@ -1304,7 +1304,7 @@ static struct w32_window *window_create(struct w32_backend *b, struct weston_sur
 	win->ex = ex;
 	win->hwnd = w32.CreateWindowExW(ex, CLASS_NAME, u"", style, 0, 0, 1, 1, NULL, NULL, b->inst, NULL);
 	if (win->hwnd && b->gpu && !(win->pw = b->present.window(win->hwnd))) {
-		weston_log("win32: 窓を DirectComposition で出せません。layered window にします\n");
+		weston_log("win32: ウィンドウを DirectComposition で出せません。layered window にします\n");
 		w32.DestroyWindow(win->hwnd);
 		ex = (ex & ~(uint32_t)W32_WS_EX_NOREDIRECTIONBITMAP) | W32_WS_EX_LAYERED;
 		win->ex = ex;
@@ -1330,7 +1330,7 @@ static struct w32_window *window_create(struct w32_backend *b, struct weston_sur
 	win->destroy_listener.notify = window_surface_destroyed;
 	wl_signal_add(&s->destroy_signal, &win->destroy_listener);
 	wl_list_insert(&b->windows, &win->link);
-	weston_log("win32: 窓 %u (%s、%p) を作りました: %s\n", win->id, win->popup ? "ポップアップ" : "トップレベル", (void *)s,
+	weston_log("win32: ウィンドウ %u (%s、%p) を作りました: %s\n", win->id, win->popup ? "ポップアップ" : "トップレベル", (void *)s,
 		   has ? label : "(ラベルなし)");
 	/* アプリは窓のできる前 (フォーカスが来たとき) に text-input を有効にすることがある */
 	if (b->ti)
@@ -1441,7 +1441,7 @@ static void note_scale(struct w32_window *win, struct weston_surface *s, int bw,
 		return;
 	win->scale_kind = kind;
 	win->scale_logs++;
-	weston_log("win32: 窓 %u の絵 %dx%d (論理 %dx%d、buffer_scale %d) を %dx%d で出します (%s)\n", win->id, bw, bh, s->width,
+	weston_log("win32: ウィンドウ %u の絵 %dx%d (論理 %dx%d、buffer_scale %d) を %dx%d で出します (%s)\n", win->id, bw, bh, s->width,
 		   s->height, s->buffer_viewport.buffer.scale, dw, dh, bw == dw && bh == dh ? "そのまま" : "伸び縮み");
 }
 
@@ -1576,7 +1576,7 @@ static void window_present(struct w32_window *win, int bx, int by, int bw, int b
 	}
 	if (paint && win->dc) {
 		if (!w32.UpdateLayeredWindow(win->hwnd, NULL, &dst, size, win->dc, &src, 0, &blend, W32_ULW_ALPHA))
-			weston_log("win32: UpdateLayeredWindow (窓 %u, err %u)\n", win->id, w32.GetLastError());
+			weston_log("win32: UpdateLayeredWindow (ウィンドウ %u, err %u)\n", win->id, w32.GetLastError());
 	} else if (bx != win->x || by != win->y) {
 		w32.SetWindowPos(win->hwnd, NULL, bx, by, 0, 0,
 				 W32_SWP_NOSIZE | W32_SWP_NOZORDER | W32_SWP_NOACTIVATE | W32_SWP_NOOWNERZORDER);
@@ -1678,10 +1678,10 @@ static void note_layers(struct w32_window *win, const struct w32_layer_note *now
 		char before[256], after[256];
 		layer_desc(win, win->lay, win->nlay, before, sizeof before);
 		layer_desc(win, now, n, after, sizeof after);
-		weston_log("win32: 窓 %u の段 %d → %d (ビュー %d 個) [%s] → [%s]%s%s\n", win->id, win->nlay, n, nviews, before, after,
+		weston_log("win32: ウィンドウ %u の段 %d → %d (ビュー %d 個) [%s] → [%s]%s%s\n", win->id, win->nlay, n, nviews, before, after,
 			   ev[0] ? "。" : "", ev);
 		if (++win->lay_logs == LAYER_LOGS)
-			weston_log("win32: 窓 %u の段の変化はこれより後は出しません\n", win->id);
+			weston_log("win32: ウィンドウ %u の段の変化はこれより後は出しません\n", win->id);
 	}
 	memcpy(win->lay, now, sizeof *now * n);
 	win->nlay = n;
@@ -1743,11 +1743,11 @@ static bool window_present_gpu(struct w32_window *win, int bx, int by, int bw, i
 					win->gpu_frames++;
 					if ((win->gpu_frames == 1 || win->gpu_frames == 120 || win->gpu_frames == 600) && b->present.probe &&
 					    b->present.probe(gf.tex, pt) == 0)
-						weston_log("win32: 窓 %u のアプリの GPU の絵の %u 枚目 (%dx%d) の 4 分の 1 ごとの点: 左上 %08x 右上 %08x "
+						weston_log("win32: ウィンドウ %u のアプリの GPU の絵の %u 枚目 (%dx%d) の 4 分の 1 ごとの点: 左上 %08x 右上 %08x "
 							   "左下 %08x 右下 %08x (AARRGGBB)\n",
 							   win->id, win->gpu_frames, gf.width, gf.height, pt[0], pt[1], pt[2], pt[3]);
 				} else if (!b->present_err_logged) {
-					weston_log("win32: アプリの GPU の絵を出せません (窓 %u, 0x%08lx)\n", win->id, (unsigned long)hr);
+					weston_log("win32: アプリの GPU の絵を出せません (ウィンドウ %u, 0x%08lx)\n", win->id, (unsigned long)hr);
 					b->present_err_logged = true;
 				}
 				idx++;
@@ -1784,7 +1784,7 @@ static bool window_present_gpu(struct w32_window *win, int bx, int by, int bw, i
 				KEEP_LAYER(idx);
 			}
 			if (hr < 0 && !b->present_err_logged) {
-				weston_log("win32: DirectComposition に出せません (窓 %u, 0x%08lx)\n", win->id, (unsigned long)hr);
+				weston_log("win32: DirectComposition に出せません (ウィンドウ %u, 0x%08lx)\n", win->id, (unsigned long)hr);
 				b->present_err_logged = true;
 			}
 			idx++;
@@ -1915,17 +1915,17 @@ static void window_pick_mon(struct w32_backend *b, struct w32_window *win)
 	struct w32_window *o;
 	if (win->moving && b->ptr_seen) {
 		win->mon = mon_at_px(b, b->ptr_px, b->ptr_py);
-		why = "動かしている窓のカーソルのある所";
+		why = "動かしているウィンドウのカーソルのある所";
 	} else if (win->popup && (o = popup_owner(b, win))) {
 		win->mon = o->mon;
-		why = "持ち主の窓";
+		why = "持ち主のウィンドウ";
 	} else if (win->mon < 0 || win->mon >= b->nmon || !box_meets_mon(&b->mons[win->mon], &win->lbox)) {
 		win->mon = mon_for_box(b, &win->lbox);
 		why = "いちばん広く重なる所";
 	}
 	if (win->mon != old && b->nmon > 1) {
 		const struct w32_mon *m = &b->mons[win->mon];
-		weston_log("win32: 窓 %u をモニター %d の倍率 %d%% で出します (%s)\n", win->id, win->mon + 1,
+		weston_log("win32: ウィンドウ %u をモニター %d の倍率 %d%% で出します (%s)\n", win->id, win->mon + 1,
 			   iround(m->scale * 100), why ? why : "");
 	}
 	/* fractional-scale のアプリに、窓のモニターの倍率を知らせる (変わったときだけ送る) */
@@ -2004,7 +2004,7 @@ static void log_frame_size(struct w32_window *win, int x, int y, int w, int h)
 		return;
 	win->size_sig = sig;
 	win->size_logs++;
-	weston_log("win32: 窓 %u の大きさ %dx%d → %dx%d (%d,%d)。主のサーフェス %dx%d、ビュー %d 個\n", win->id, win->w, win->h,
+	weston_log("win32: ウィンドウ %u の大きさ %dx%d → %dx%d (%d,%d)。主のサーフェス %dx%d、ビュー %d 個\n", win->id, win->w, win->h,
 		   w, h, x, y, win->surface->width, win->surface->height, win->nviews);
 	for (int i = 0; i < win->nviews; i++) {
 		struct weston_view *v = win->views[i];
@@ -2666,7 +2666,7 @@ static void w32_run(struct weston_compositor *c)
 	b->ti = w32_ti_create(&b->seat, ti_window, b);
 	weston_log("win32: 日本語入力 (text-input-v3) %s\n", b->ti ? "を出します" : "を出せません");
 	b->frac = w32_frac_create(c, frac_initial, b);
-	weston_log("win32: 表示倍率 (wp_fractional_scale_v1) %s\n", b->frac ? "を知らせます" : "を知らせられません");
+	weston_log("win32: 表示スケール (wp_fractional_scale_v1) %s\n", b->frac ? "を知らせます" : "を知らせられません");
 	b->frame = w32_frame_create(c, getenv("YDK_W32_FRAME"));
 	b->prev_exit = c->exit;
 	c->exit = w32_exit;
@@ -2845,17 +2845,17 @@ static void present_load(struct w32_backend *b)
 	p->commit = w32.GetProcAddress(exe, "ydk_present_commit");
 	p->window_destroy = w32.GetProcAddress(exe, "ydk_present_window_destroy");
 	if (!p->init || !p->window || !p->layer || !p->trim || !p->commit || !p->window_destroy) {
-		weston_log("win32: ydkproc.exe に ydk_present_* がありません (古い ydkproc)。窓は layered window で出します\n");
+		weston_log("win32: ydkproc.exe に ydk_present_* がありません (古い ydkproc)。ウィンドウは layered window で出します\n");
 		return;
 	}
 	long hr = p->init();
 	if (hr) {
-		weston_log("win32: D3D11 と DirectComposition を用意できません (0x%08lx)。窓は layered window で出します\n",
+		weston_log("win32: D3D11 と DirectComposition を用意できません (0x%08lx)。ウィンドウは layered window で出します\n",
 			   (unsigned long)hr);
 		return;
 	}
 	b->gpu = true;
-	weston_log("win32: 窓を DirectComposition (GPU) で出します\n");
+	weston_log("win32: ウィンドウを DirectComposition (GPU) で出します\n");
 	p->layer_scaled = w32.GetProcAddress(exe, "ydk_present_layer_scaled");
 	/* アプリの GPU の絵を読み戻さずに受ける口 (gpubuf.c)。無ければアプリは今までどおり wl_shm で渡す */
 	p->layer_gpu = w32.GetProcAddress(exe, "ydk_present_layer_gpu");
@@ -3025,7 +3025,7 @@ static void monitors_init(struct w32_backend *b)
 		if (pct >= 100 && pct <= 500)
 			forced = (pct * 96 + 50) / 100;
 		else
-			weston_log("win32: YDK_W32_SCALE=%s は使えません (100〜500)。モニターの表示倍率にします\n", e);
+			weston_log("win32: YDK_W32_SCALE=%s は使えません (100〜500)。モニターの表示スケールにします\n", e);
 	}
 	for (int i = 0; i < b->nmon; i++) {
 		struct w32_mon *m = &b->mons[i];
@@ -3039,12 +3039,12 @@ static void monitors_init(struct w32_backend *b)
 	enum w32_mon_how how = w32_mon_layout(b->mons, b->nmon);
 	weston_log("win32: モニター %d 個 (%s)%s\n", b->nmon, src,
 		   b->nmon < 2 ? ""
-		   : how == W32_MON_JOINED ? "。辺で接する所で論理の画素の座標が続くように並べました"
+		   : how == W32_MON_JOINED ? "。辺で接する所で論理ピクセルの座標が続くように並べました"
 					   : "。続けて並べると重なるので、すきまを空けて並べました");
 	/* 主モニターを先に出す (tests/win32rail-check.ps1 は最初の「(N DPI」を主モニターの DPI として読む) */
 	for (int i = 0; i < b->nmon; i++) {
 		const struct w32_mon *m = &b->mons[i];
-		weston_log("win32: モニター %d%s: 画面の画素 (%d,%d) %dx%d、表示倍率 %d%% (%d DPI%s)。論理の画素 (%d,%d) %dx%d、"
+		weston_log("win32: モニター %d%s: 物理ピクセル (%d,%d) %dx%d、表示スケール %d%% (%d DPI%s)。論理ピクセル (%d,%d) %dx%d、"
 			   "wl_output の倍率 %d\n",
 			   i + 1, i == 0 ? " (主)" : "", m->px, m->py, m->pw, m->ph, iround(m->scale * 100), m->dpi,
 			   forced ? "、gui-scale" : "", m->lx, m->ly, m->lw, m->lh, m->out_scale);
@@ -3098,7 +3098,7 @@ static struct w32_backend *w32_backend_create(struct weston_compositor *c, struc
 	b->msg_hwnd = w32.CreateWindowExW(0, CLASS_NAME, u"", 0, 0, 0, 0, 0, (w32_handle)(intptr_t)-3 /* HWND_MESSAGE */,
 					  NULL, b->inst, NULL);
 	if (!b->msg_hwnd) {
-		weston_log("win32: メッセージ用の窓 (err %u)\n", w32.GetLastError());
+		weston_log("win32: メッセージ用のウィンドウ (err %u)\n", w32.GetLastError());
 		goto err;
 	}
 	if (weston_compositor_set_presentation_clock_software(c) < 0 || pixman_renderer_init(c) < 0)

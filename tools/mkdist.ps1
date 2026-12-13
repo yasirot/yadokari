@@ -9,7 +9,7 @@ $src = if ($Src) { (Resolve-Path $Src).Path } else { Join-Path $root 'build\host
 if (-not $Out) { $Out = Join-Path $root 'build\DIST.zip' }
 $msys = if ($env:MSYS2_ROOT) { $env:MSYS2_ROOT } else { 'C:\msys64' }
 
-$files = @('ydk.exe', 'ydkd.exe', 'ydkproc.exe', 'ydkrdp.exe', 'lkl.dll', 'system.img',
+$files = @('ydk.exe', 'ydkd.exe', 'ydkproc.exe', 'ydkproc32.exe', 'ydkrdp.exe', 'lkl.dll', 'system.img',
 	'libslirp-0.dll', 'libglib-2.0-0.dll', 'libintl-8.dll', 'libiconv-2.dll', 'libpcre2-8-0.dll')
 if ($NoSystem) { $files = $files | Where-Object { $_ -ne 'system.img' } }
 $missing = $files | Where-Object { -not (Test-Path (Join-Path $src $_)) }
@@ -72,6 +72,41 @@ if (-not $NoSystem -and (Test-Path $ml)) {
 	Copy-Item $ml (Join-Path $stage 'licenses\ydk-mesa-license.rst')
 	"system.img の /opt/ydk-mesa: Mesa 25.2.8 (https://gitlab.freedesktop.org/mesa/mesa) に yadokari の patches/mesa-ydk を当てたもの" |
 		Set-Content (Join-Path $stage 'licenses\ydk-mesa-SOURCE.txt')
+}
+
+# Waydroid の GPU の道の部品 (ydkd.exe と同じフォルダの waydroid。tools/build/build-progs.sh と mesa-win.sh が置く):
+#   waydroid\vendor  ydkd が Waydroid の overlay に置く Android の Mesa と 32 ビットの Vulkan のブリッジの HAL (src/ydkd/waydroid.c)
+#   waydroid\vk32    32 ビットのブリッジが ydkproc32 で読む dzn (Mesa の Vulkan on D3D12) と、それが使う MSYS2 の mingw64 の DLL
+$wd = Join-Path $src 'waydroid'
+if (Test-Path (Join-Path $wd 'vk32\vulkan_dzn.dll')) {
+	Copy-Item -Recurse $wd (Join-Path $stage 'waydroid')
+	# Waydroid を入れる一式 (ディストリの中で展開して install.sh。tools/waydroid/mkpkg.ps1)
+	& (Join-Path $root 'tools\waydroid\mkpkg.ps1') -Out (Join-Path $stage 'waydroid\ydk-waydroid.tar.gz') | Out-Null
+	# 入れる・動かす入口 (waydroid_install.bat、waydroid.bat。中身は waydroid フォルダーの PowerShell)
+	foreach ($f in 'waydroid_install.bat', 'waydroid.bat') { Copy-Item (Join-Path $root "tools\dist\$f") $stage }
+	foreach ($f in 'waydroid_install.ps1', 'waydroid.ps1') { Copy-Item (Join-Path $root "tools\dist\$f") (Join-Path $stage 'waydroid') }
+	$wl = @{
+		'libgcc\COPYING.RUNTIME'   = 'libgcc-COPYING.RUNTIME'
+		'libgcc\COPYING3'          = 'libgcc-COPYING3'
+		'libwinpthread\COPYING'    = 'libwinpthread-COPYING'
+		'spirv-tools\LICENSE'      = 'spirv-tools-LICENSE'
+		'libsystre\LICENSE'        = 'libsystre-LICENSE'
+		'libtre\LICENSE'           = 'libtre-LICENSE'
+	}
+	foreach ($rel in $wl.Keys) {
+		$file = Join-Path "$msys\mingw64\share\licenses" $rel
+		if (-not (Test-Path $file)) { throw "ライセンスがありません: $file" }
+		Copy-Item $file (Join-Path $stage "licenses\$($wl[$rel])")
+	}
+	$mesa = Join-Path $root 'build\mesa-win\docs\license.rst'
+	if (Test-Path $mesa) { Copy-Item $mesa (Join-Path $stage 'licenses\waydroid-mesa-license.rst') }
+	@(
+		"waydroid\vk32\vulkan_dzn.dll: Mesa 25.2.8 (https://gitlab.freedesktop.org/mesa/mesa) の dzn に yadokari の patches/mesa-win を当てたもの"
+		"waydroid\vendor\lib64: Mesa 25.2.8 の d3d12 に yadokari の patches/mesa-ydk と patches/mesa-android を当て、Android 向けにビルドしたもの (tools/build/mesa-android.sh)"
+		"waydroid\vendor\lib\hw\vulkan.waydroid.so: yadokari の tools/vk32/icd.c (MIT)"
+	) | Set-Content (Join-Path $stage 'licenses\waydroid-SOURCE.txt')
+} else {
+	Write-Warning "$wd がありません (Waydroid の GPU の道の部品。tools/build/mesa-win.sh と build-progs.sh が置きます)"
 }
 
 if (Test-Path $Out) { Remove-Item -Force $Out }

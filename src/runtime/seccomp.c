@@ -74,6 +74,9 @@ int lkr_noseccomp;
 #define ACTION_ONLY(r) ((int32_t)((r) & RET_ACTION_FULL))
 
 #define AUDIT_ARCH_X86_64 0xc000003eu
+#define AUDIT_ARCH_I386 0x40000003u
+/* このプロセスの arch (i386 のプログラムは ia32.c が i386 の番号で sc_check を呼ぶ) */
+#define AUDIT_ARCH_SELF (lkr_ia32 ? AUDIT_ARCH_I386 : AUDIT_ARCH_X86_64)
 #define BPF_MAXINSNS 4096
 #define MAX_INSNS_PER_PATH 32768
 #define BPF_MEMWORDS 16
@@ -374,7 +377,7 @@ static int const_allow(const struct sc_filter *f, u32 nr)
 			if (k == 0)
 				reg = nr;
 			else if (k == 4)
-				reg = AUDIT_ARCH_X86_64;
+				reg = AUDIT_ARCH_SELF;
 			else
 				return 0;
 			break;
@@ -443,8 +446,9 @@ int sc_check(u64 nr, const i64 *args, i64 *ret)
 	struct lthread *t = lkr_cur;
 	int mode = __atomic_load_n(&t->sc_mode, __ATOMIC_ACQUIRE);
 	if (mode == MODE_STRICT) {
-		/* read、write、exit、rt_sigreturn だけ。ほかは SIGKILL (__secure_computing_strict) */
-		if (nr == 0 || nr == 1 || nr == 60 || nr == 15)
+		/* read、write、exit、rt_sigreturn だけ。ほかは SIGKILL (__secure_computing_strict)。i386 は 3、4、1、119 と 173 */
+		if (lkr_ia32 ? (nr == 3 || nr == 4 || nr == 1 || nr == 119 || nr == 173)
+			     : (nr == 0 || nr == 1 || nr == 60 || nr == 15))
 			return 0;
 		lkr_log("%s (tid %ld): seccomp の strict で許されない syscall %llu を呼んだので終わります", lkr_exe, t->tid,
 			(unsigned long long)nr);
@@ -458,7 +462,7 @@ int sc_check(u64 nr, const i64 *args, i64 *ret)
 	const struct sc_filter *f = __atomic_load_n(&t->sc, __ATOMIC_ACQUIRE);
 	if (!f)
 		return 0;
-	struct sc_data d = {(int32_t)nr, AUDIT_ARCH_X86_64, t->sys_ip,
+	struct sc_data d = {(int32_t)nr, AUDIT_ARCH_SELF, t->sys_ip,
 			    {(u64)args[0], (u64)args[1], (u64)args[2], (u64)args[3], (u64)args[4], (u64)args[5]}};
 	u32 r = run_chain(f, &d), data = r & RET_DATA;
 	switch (r & RET_ACTION_FULL) {

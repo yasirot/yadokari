@@ -19,6 +19,7 @@
 #include "ydkd.h"
 #include "../boot/boot.h"
 #include "../runtime/runtime.h"
+#include "../tt.h"
 
 #define L(nr, a, b, c, d) boot_sys(nr, (long long)(a), (long long)(b), (long long)(c), (long long)(d))
 
@@ -119,9 +120,50 @@ static void run_ldconfig(long me)
 		L(__lkl__NR_close, fd, 0, 0, 0);
 }
 
+/*
+ * スロットの予約だけのページに触った (LKL の copy_to_user など): その区切りをコミットして続ける (lkp.h の lkp_slot_commit)。
+ * ほかの例外は今まで通り (受けない)。コミットが足りずに失敗したら、少し待ってやり直す (LKL の中のコピーは途中で
+ * 戻せないので、諦めると ydkd ごと落ちる。前はスロットを作るときに全部コミットし、足りなければスレッドの作成が失敗した)
+ */
+static LONG CALLBACK slot_veh(EXCEPTION_POINTERS *ep)
+{
+	EXCEPTION_RECORD *er = ep->ExceptionRecord;
+	if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2)
+		return EXCEPTION_CONTINUE_SEARCH;
+	u64 a = (u64)er->ExceptionInformation[1];
+	if (a < LKP_SLOT_BASE || a >= LKP_SLOT_END) {
+		/* 予約だけの共有の区画 (shm.c の new_section の lazy) の ydkd のビュー: 書く前にコミットする道 (view_commit) が
+		 * 漏れている。中身は 0 のままなので、コミットして続け、場所が分かるようにログに出す */
+		MEMORY_BASIC_INFORMATION mi;
+		if (VirtualQuery((void *)a, &mi, sizeof mi) && mi.State == MEM_RESERVE && mi.Type == MEM_MAPPED &&
+		    VirtualAlloc((void *)(a & ~0xfffull), 0x1000, MEM_COMMIT, PAGE_READWRITE)) {
+			static volatile LONG n;
+			if (InterlockedIncrement(&n) <= 10)
+				lkr_log("共有のセクションの予約だけのページ 0x%llx に触りました (rip 0x%llx)。コミットして続けます",
+					(unsigned long long)a, (unsigned long long)ep->ContextRecord->Rip);
+			return EXCEPTION_CONTINUE_EXECUTION;
+		}
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	for (int i = 0; i < 300; i++) {
+		if (lkp_slot_fault(a))
+			return EXCEPTION_CONTINUE_EXECUTION;
+		MEMORY_BASIC_INFORMATION mi;
+		if (!VirtualQuery((void *)a, &mi, sizeof mi) || mi.State != MEM_RESERVE)
+			break; /* 予約だけではない (外れた写像など): 今まで通り */
+		if (i == 0)
+			lkr_log("スロットの 0x%llx をコミットできません (err %lu)。待ってやり直します", (unsigned long long)a,
+				GetLastError());
+		Sleep(100);
+	}
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int main(int argc, char **argv)
 {
+	AddVectoredExceptionHandler(1, slot_veh);
 	lkr_progname = "ydkd";
+	tt_init("ydkd");
 	lkr_console_utf8();
 	lkr_no_throttle();
 	/* 常駐 (ydkd serve) と Windows のサービス (serve.c) */
@@ -153,6 +195,12 @@ int main(int argc, char **argv)
 			sandbox = 0;
 		else if (!strcmp(argv[ai], "--kvm"))
 			kvm = 1; /* /dev/kvm を作り、ydkproc に WHP を使わせる (serve の --kvm と同じ) */
+		else if (!strcmp(argv[ai], "--interop"))
+			interop_set(1); /* Linux から Windows の .exe を動かす (serve の --interop と同じ。interop.c) */
+		else if (!strcmp(argv[ai], "--no-interop-path"))
+			interop_set_path(0); /* interop のとき Windows の PATH を足さない (serve と同じ) */
+		else if (!strcmp(argv[ai], "--no-open"))
+			open_set(0); /* ydkopen (URL とファイルを Windows で開く) を受け付けない (serve と同じ。open.c) */
 		else if (!strcmp(argv[ai], "--ro-root"))
 			boot_set_root_ro(1); /* rootfs.img を読み取り専用で使う (ydk --import が system.img で) */
 		else if (!strcmp(argv[ai], "--ram-root"))
@@ -169,7 +217,7 @@ int main(int argc, char **argv)
 			break;
 	}
 	if (argc - ai < (ramroot ? 1 : 2)) {
-		fprintf(stderr, "使い方: ydkd [-v|-vv] [--no-fast] [--no-tty] [--net] [--no-gpu] [--no-sandbox] [--kvm] [--ro-root] [--disk イメージ[:マウント先][:ro]]... rootfs.img "
+		fprintf(stderr, "使い方: ydkd [-v|-vv] [--no-fast] [--no-tty] [--net] [--no-gpu] [--no-sandbox] [--kvm] [--interop [--no-interop-path]] [--no-open] [--ro-root] [--disk イメージ[:マウント先][:ro]]... rootfs.img "
 				"/bin/プログラム [引数...]\n"
 				"        ydkd [オプション]... --ram-root /mnt/c/.../プログラム [引数...]\n"
 				"        ydkd serve [オプション]... [rootfs.img]   (オプションは ydkd serve --help)\n"
@@ -183,7 +231,9 @@ int main(int argc, char **argv)
 		    !strcmp(argv[ai + 1], "--no-fast") || !strcmp(argv[ai + 1], "--ram-root") ||
 			    !strcmp(argv[ai + 1], "--net") || !strcmp(argv[ai + 1], "--no-gpu") ||
 			    !strcmp(argv[ai + 1], "--ro-root") || !strcmp(argv[ai + 1], "--sandbox") ||
-			    !strcmp(argv[ai + 1], "--no-sandbox") || !strcmp(argv[ai + 1], "--kvm")) {
+			    !strcmp(argv[ai + 1], "--no-sandbox") || !strcmp(argv[ai + 1], "--kvm") ||
+			    !strcmp(argv[ai + 1], "--interop") || !strcmp(argv[ai + 1], "--no-interop-path") ||
+			    !strcmp(argv[ai + 1], "--no-open")) {
 			fprintf(stderr, "ydkd: %s などのオプションは rootfs.img より前に置いてください (後ろは Linux で動かすコマンドです)\n",
 				argv[ai + 1]);
 			return 2;
@@ -217,6 +267,8 @@ int main(int argc, char **argv)
 		lkr_log("標準入出力を用意できません");
 		return 1;
 	}
+	interop_start();
+	open_start();
 
 	struct server *srv = server_new();
 	if (!srv)
@@ -228,6 +280,13 @@ int main(int argc, char **argv)
 	};
 	if (tty)
 		envp[2] = "TERM=xterm-256color"; /* Windows のコンソールの VT は xterm 相当 */
+	/* interop を入れたときは Windows の PATH を最後に足す (interop.c。WSL の appendWindowsPath) */
+	const char *wp = interop_winpath();
+	char *wpath = wp ? malloc(strlen(envp[0]) + strlen(wp) + 2) : NULL;
+	if (wpath) {
+		sprintf(wpath, "%s:%s", envp[0], wp);
+		envp[0] = wpath;
+	}
 	const char *prog = argv[ai];
 	snprintf(srv->exe, sizeof srv->exe, "%s%s", prog[0] == '/' ? "" : "/", prog);
 	comm_of(srv->comm, srv->exe);
@@ -297,6 +356,7 @@ int main(int argc, char **argv)
 	vhdx_flush_all();
 	if (lkr_verbose)
 		lkr_log("終了コード %d (wait4 %lld, status 0x%x)", code, w, status);
+	tt_dump();
 	/* LKL のスレッドがロックを持ったまま止まると DLL の後始末が待ち続けるので、後始末なしで終わる */
 	TerminateProcess(GetCurrentProcess(), code);
 	return code;

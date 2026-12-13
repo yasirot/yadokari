@@ -27,6 +27,7 @@
 #include <lkl/asm/host_hostfs.h> /* struct lkl_hostfs_ops (パッチ 0007 が asm/host_ops.h から分けたもの) */
 #include "boot.h"
 #include "../runtime/runtime.h"
+#include "../lkp.h"
 
 /* --- Linux の値 ------------------------------------------------------------- */
 #define LX_EPERM 1
@@ -298,8 +299,400 @@ static int to_utf8(const WCHAR *w, int len, char *out, int size, int unesc)
 static HANDLE *fds;
 static unsigned char *fdmeta; /* 1: そのファイルがメタデータを使う。上のビットは持ち主の区分 + 1 (守りの apply_owner) */
 static unsigned long long *fdend; /* この fd で知っているファイルの大きさ (h_write が末尾より先に書くかを見る) */
+static WCHAR **fdpath;            /* 読むだけの再利用候補のパス (NULL ならキャッシュしない) */
+static struct lkl_hostfs_stat *fdst;
+static unsigned char *fdhas_st;
 static int nfds;
 static SRWLOCK fd_lock = SRWLOCK_INIT;
+
+/*
+ * 読むだけのハンドルの短いキャッシュ (最大 32 個・TTL 250ms)。同じファイルを短時間に何度も
+ * open/stat/close する作業 (辞書やヘッダの繰り返し読み込み) で、CreateFileW / GetFinalPathNameByHandleW /
+ * CloseHandle を省く。check_handle を通った正規パス (非シンボリックリンク・非メタデータ) だけを入れ、
+ * 書き込み・削除・名前変更・属性変更・規則追加の前にはすべて閉じて空にする。
+ */
+#define RO_CACHE_MAX 64
+#define RO_CACHE_PATH_MAX 1024
+#define RO_CACHE_TTL_MS 250
+
+struct ro_ent {
+	HANDLE h;
+	WCHAR path[RO_CACHE_PATH_MAX];
+	size_t plen;
+	int owner;
+	int has_st;
+	struct lkl_hostfs_stat st;
+	ULONGLONG tick;
+	unsigned long long seq;
+};
+static struct ro_ent ro_cache[RO_CACHE_MAX];
+static unsigned long long ro_seq;
+static int ro_count;
+static volatile int ro_cached;
+static SRWLOCK ro_lock = SRWLOCK_INIT;
+
+static int stat_handle(HANDLE h, struct lkl_hostfs_stat *st, int meta);
+static void apply_owner(struct lkl_hostfs_stat *st, int owner);
+
+/*
+ * ディレクトリ一覧の短い負キャッシュ (最大 32 ディレクトリ・各最大 128 項目・TTL 250ms)。
+ * 同じディレクトリ内の存在しないファイルへの繰り返し open/stat (ENOENT 探索) で
+ * GetFileInformationByName を毎回呼ばずに済ませる。存在しない名前だけ -ENOENT を返し、
+ * 存在する名前や 8.3 短縮名・メタデータ下は従来どおり h_stat_win を通す。名前空間を変更する
+ * 操作と規則変更の前には空にする。
+ */
+#define DIR_CACHE_MAX 32
+#define DIR_CACHE_MAX_ENTS 128
+#define DIR_CACHE_PATH_MAX 1024
+#define DIR_CACHE_TTL_MS 250
+
+struct dir_name {
+	unsigned hash;
+	WCHAR *s;
+	int len;
+};
+
+struct dir_ent {
+	WCHAR dir[DIR_CACHE_PATH_MAX];
+	size_t dlen;
+	struct dir_name *names;
+	int n;
+	ULONGLONG tick;
+	unsigned long long seq;
+};
+static struct dir_ent dir_cache[DIR_CACHE_MAX];
+static unsigned long long dir_seq;
+static int dir_count;
+static volatile int dir_cached;
+static SRWLOCK dir_lock = SRWLOCK_INIT;
+
+static unsigned wname_hash(const WCHAR *s, int len)
+{
+	unsigned h = 2166136261u;
+	for (int i = 0; i < len; i++) {
+		WCHAR c = s[i];
+		if (c >= L'A' && c <= L'Z')
+			c += 32;
+		h = (h ^ (unsigned)c) * 16777619u;
+	}
+	return h;
+}
+
+static void dir_ent_clear(struct dir_ent *e)
+{
+	if (e->names) {
+		for (int i = 0; i < e->n; i++)
+			free(e->names[i].s);
+		free(e->names);
+		e->names = NULL;
+	}
+	e->n = 0;
+	e->dlen = 0;
+}
+
+static void dir_cache_flush(void)
+{
+	if (!__atomic_load_n(&dir_cached, __ATOMIC_ACQUIRE))
+		return;
+	AcquireSRWLockExclusive(&dir_lock);
+	for (int i = 0; i < DIR_CACHE_MAX; i++)
+		dir_ent_clear(&dir_cache[i]);
+	dir_count = 0;
+	__atomic_store_n(&dir_cached, 0, __ATOMIC_RELEASE);
+	ReleaseSRWLockExclusive(&dir_lock);
+}
+
+static int split_parent_name(const WCHAR *w, size_t wlen, size_t *dlen_out, const WCHAR **name_out, int *nlen_out)
+{
+	if (wlen <= 7)
+		return 0;
+	const WCHAR *sl = wcsrchr(w, L'\\');
+	if (!sl || sl <= w + 6)
+		return 0;
+	size_t dlen = (size_t)(sl - w);
+	const WCHAR *name = sl + 1;
+	size_t nlen = wlen - dlen - 1;
+	if (dlen >= DIR_CACHE_PATH_MAX || nlen == 0 || nlen > 260)
+		return 0;
+	if ((name[0] == L'.' && (nlen == 1 || (nlen == 2 && name[1] == L'.'))) || wcschr(name, L'~'))
+		return 0;
+	*dlen_out = dlen;
+	*name_out = name;
+	*nlen_out = (int)nlen;
+	return 1;
+}
+
+static int dir_cache_is_absent(const WCHAR *w, size_t wlen)
+{
+	if (!__atomic_load_n(&dir_cached, __ATOMIC_ACQUIRE))
+		return 0;
+	size_t dlen;
+	const WCHAR *name;
+	int nlen;
+	if (!split_parent_name(w, wlen, &dlen, &name, &nlen))
+		return 0;
+	unsigned nh = wname_hash(name, nlen);
+	int absent = 0;
+	AcquireSRWLockExclusive(&dir_lock);
+	ULONGLONG now = GetTickCount64();
+	for (int i = 0; i < DIR_CACHE_MAX; i++) {
+		struct dir_ent *e = &dir_cache[i];
+		if (!e->dlen)
+			continue;
+		if (now - e->tick > DIR_CACHE_TTL_MS) {
+			dir_ent_clear(e);
+			dir_count--;
+			continue;
+		}
+		if (e->dlen == dlen && CompareStringOrdinal(e->dir, (int)dlen, w, (int)dlen, TRUE) == CSTR_EQUAL) {
+			int found = 0;
+			for (int j = 0; j < e->n; j++) {
+				if (e->names[j].hash == nh && e->names[j].len == nlen &&
+				    CompareStringOrdinal(e->names[j].s, nlen, name, nlen, TRUE) == CSTR_EQUAL) {
+					found = 1;
+					break;
+				}
+			}
+			e->seq = ++dir_seq;
+			absent = !found;
+			break;
+		}
+	}
+	__atomic_store_n(&dir_cached, dir_count, __ATOMIC_RELEASE);
+	ReleaseSRWLockExclusive(&dir_lock);
+	return absent;
+}
+
+static void dir_cache_populate(const WCHAR *w, size_t wlen)
+{
+	size_t dlen;
+	const WCHAR *name;
+	int nlen;
+	if (!split_parent_name(w, wlen, &dlen, &name, &nlen) || dlen + 3 >= DIR_CACHE_PATH_MAX)
+		return;
+	WCHAR pat[DIR_CACHE_PATH_MAX];
+	memcpy(pat, w, dlen * sizeof(WCHAR));
+	pat[dlen] = L'\\';
+	pat[dlen + 1] = L'*';
+	pat[dlen + 2] = 0;
+	WIN32_FIND_DATAW fd_;
+	HANDLE fh = FindFirstFileExW(pat, FindExInfoBasic, &fd_, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+	if (fh == INVALID_HANDLE_VALUE)
+		return;
+	struct dir_name *names = malloc(DIR_CACHE_MAX_ENTS * sizeof *names);
+	if (!names) {
+		FindClose(fh);
+		return;
+	}
+	int n = 0, ok = 1;
+	do {
+		const WCHAR *fn = fd_.cFileName;
+		if (fn[0] == L'.' && (fn[1] == 0 || (fn[1] == L'.' && fn[2] == 0)))
+			continue;
+		if (n == DIR_CACHE_MAX_ENTS) {
+			ok = 0;
+			break;
+		}
+		int fl = (int)wcslen(fn);
+		WCHAR *cp = malloc((fl + 1) * sizeof(WCHAR));
+		if (!cp) {
+			ok = 0;
+			break;
+		}
+		memcpy(cp, fn, (fl + 1) * sizeof(WCHAR));
+		names[n].hash = wname_hash(cp, fl);
+		names[n].s = cp;
+		names[n].len = fl;
+		n++;
+	} while (FindNextFileW(fh, &fd_));
+	DWORD le = GetLastError();
+	FindClose(fh);
+	if (!ok || le != ERROR_NO_MORE_FILES) {
+		for (int i = 0; i < n; i++)
+			free(names[i].s);
+		free(names);
+		return;
+	}
+	AcquireSRWLockExclusive(&dir_lock);
+	ULONGLONG now = GetTickCount64();
+	int slot = -1, oldest = 0;
+	for (int i = 0; i < DIR_CACHE_MAX; i++) {
+		struct dir_ent *e = &dir_cache[i];
+		if (e->dlen && now - e->tick > DIR_CACHE_TTL_MS) {
+			dir_ent_clear(e);
+			dir_count--;
+		}
+		if (e->dlen == dlen && CompareStringOrdinal(e->dir, (int)dlen, w, (int)dlen, TRUE) == CSTR_EQUAL) {
+			slot = i;
+			break;
+		}
+		if (!e->dlen && slot < 0)
+			slot = i;
+		if (e->dlen && (!dir_cache[oldest].dlen || e->seq < dir_cache[oldest].seq))
+			oldest = i;
+	}
+	if (slot < 0)
+		slot = oldest;
+	struct dir_ent *dst = &dir_cache[slot];
+	if (dst->dlen) {
+		dir_ent_clear(dst);
+		dir_count--;
+	}
+	memcpy(dst->dir, w, dlen * sizeof(WCHAR));
+	dst->dir[dlen] = 0;
+	dst->dlen = dlen;
+	dst->names = names;
+	dst->n = n;
+	dst->tick = now;
+	dst->seq = ++dir_seq;
+	dir_count++;
+	__atomic_store_n(&dir_cached, dir_count, __ATOMIC_RELEASE);
+	ReleaseSRWLockExclusive(&dir_lock);
+}
+
+static void ro_cache_flush(void)
+{
+	if (!__atomic_load_n(&ro_cached, __ATOMIC_ACQUIRE))
+		return;
+	AcquireSRWLockExclusive(&ro_lock);
+	for (int i = 0; i < RO_CACHE_MAX; i++) {
+		if (ro_cache[i].h) {
+			CloseHandle(ro_cache[i].h);
+			ro_cache[i].h = NULL;
+			ro_cache[i].plen = 0;
+			ro_cache[i].has_st = 0;
+		}
+	}
+	ro_count = 0;
+	__atomic_store_n(&ro_cached, 0, __ATOMIC_RELEASE);
+	ReleaseSRWLockExclusive(&ro_lock);
+}
+
+static HANDLE ro_cache_take(const WCHAR *wp, size_t plen, int *owner, struct lkl_hostfs_stat *st_out, int *has_st_out)
+{
+	if (plen == 0 || plen >= RO_CACHE_PATH_MAX || !__atomic_load_n(&ro_cached, __ATOMIC_ACQUIRE))
+		return NULL;
+	HANDLE hit = NULL;
+	AcquireSRWLockExclusive(&ro_lock);
+	ULONGLONG now = GetTickCount64();
+	for (int i = 0; i < RO_CACHE_MAX; i++) {
+		struct ro_ent *e = &ro_cache[i];
+		if (!e->h)
+			continue;
+		if (now - e->tick > RO_CACHE_TTL_MS) {
+			CloseHandle(e->h);
+			e->h = NULL;
+			e->plen = 0;
+			e->has_st = 0;
+			ro_count--;
+			continue;
+		}
+		if (!hit && e->plen == plen && CompareStringOrdinal(e->path, (int)plen, wp, (int)plen, TRUE) == CSTR_EQUAL) {
+			hit = e->h;
+			*owner = e->owner;
+			if (st_out && has_st_out) {
+				*has_st_out = e->has_st;
+				if (e->has_st)
+					*st_out = e->st;
+			}
+			e->h = NULL;
+			e->plen = 0;
+			e->has_st = 0;
+			ro_count--;
+		}
+	}
+	__atomic_store_n(&ro_cached, ro_count, __ATOMIC_RELEASE);
+	ReleaseSRWLockExclusive(&ro_lock);
+	return hit;
+}
+
+static void ro_cache_put(const WCHAR *wp, size_t plen, HANDLE h, int owner, const struct lkl_hostfs_stat *st, int has_st)
+{
+	if (plen == 0 || plen >= RO_CACHE_PATH_MAX) {
+		CloseHandle(h);
+		return;
+	}
+	AcquireSRWLockExclusive(&ro_lock);
+	ULONGLONG now = GetTickCount64();
+	int slot = -1;
+	int oldest = 0;
+	for (int i = 0; i < RO_CACHE_MAX; i++) {
+		struct ro_ent *e = &ro_cache[i];
+		if (e->h && now - e->tick > RO_CACHE_TTL_MS) {
+			CloseHandle(e->h);
+			e->h = NULL;
+			e->plen = 0;
+			e->has_st = 0;
+			ro_count--;
+		}
+		if (e->h && e->plen == plen && CompareStringOrdinal(e->path, (int)plen, wp, (int)plen, TRUE) == CSTR_EQUAL) {
+			slot = i;
+			break;
+		}
+		if (!e->h && slot < 0)
+			slot = i;
+		if (e->h && (!ro_cache[oldest].h || e->seq < ro_cache[oldest].seq))
+			oldest = i;
+	}
+	if (slot < 0)
+		slot = oldest;
+	struct ro_ent *dst = &ro_cache[slot];
+	if (dst->h) {
+		CloseHandle(dst->h);
+		ro_count--;
+	}
+	dst->h = h;
+	memcpy(dst->path, wp, (plen + 1) * sizeof(WCHAR));
+	dst->plen = plen;
+	dst->owner = owner;
+	dst->has_st = has_st;
+	if (has_st && st)
+		dst->st = *st;
+	dst->tick = now;
+	dst->seq = ++ro_seq;
+	ro_count++;
+	__atomic_store_n(&ro_cached, ro_count, __ATOMIC_RELEASE);
+	ReleaseSRWLockExclusive(&ro_lock);
+}
+
+static int ro_cache_stat(const WCHAR *wp, size_t plen, struct lkl_hostfs_stat *st)
+{
+	if (plen == 0 || plen >= RO_CACHE_PATH_MAX || !__atomic_load_n(&ro_cached, __ATOMIC_ACQUIRE))
+		return 0;
+	int ok = 0;
+	AcquireSRWLockExclusive(&ro_lock);
+	ULONGLONG now = GetTickCount64();
+	for (int i = 0; i < RO_CACHE_MAX; i++) {
+		struct ro_ent *e = &ro_cache[i];
+		if (!e->h)
+			continue;
+		if (now - e->tick > RO_CACHE_TTL_MS) {
+			CloseHandle(e->h);
+			e->h = NULL;
+			e->plen = 0;
+			e->has_st = 0;
+			ro_count--;
+			continue;
+		}
+		if (e->plen == plen && CompareStringOrdinal(e->path, (int)plen, wp, (int)plen, TRUE) == CSTR_EQUAL) {
+			if (!e->has_st) {
+				if (stat_handle(e->h, &e->st, 0) == 0) {
+					apply_owner(&e->st, e->owner);
+					e->has_st = 1;
+				}
+			}
+			if (e->has_st) {
+				*st = e->st;
+				e->seq = ++ro_seq;
+				ok = 1;
+			}
+			break;
+		}
+	}
+	__atomic_store_n(&ro_cached, ro_count, __ATOMIC_RELEASE);
+	ReleaseSRWLockExclusive(&ro_lock);
+	return ok;
+}
 
 static int fd_new(HANDLE h, int meta)
 {
@@ -317,21 +710,55 @@ static int fd_new(HANDLE h, int meta)
 		if (b)
 			fdmeta = b;
 		unsigned long long *c = b ? realloc(fdend, n * sizeof *c) : NULL;
-		if (!c) {
+		if (c)
+			fdend = c;
+		WCHAR **d = c ? realloc(fdpath, n * sizeof *d) : NULL;
+		if (d)
+			fdpath = d;
+		struct lkl_hostfs_stat *e = d ? realloc(fdst, n * sizeof *e) : NULL;
+		if (e)
+			fdst = e;
+		unsigned char *f = e ? realloc(fdhas_st, n) : NULL;
+		if (!f) {
 			ReleaseSRWLockExclusive(&fd_lock);
 			CloseHandle(h);
 			return -LX_ENOMEM;
 		}
 		memset(a + nfds, 0, (n - nfds) * sizeof *a);
 		memset(b + nfds, 0, n - nfds);
-		fdend = c;
+		memset(d + nfds, 0, (n - nfds) * sizeof *d);
+		memset(f + nfds, 0, n - nfds);
+		fdhas_st = f;
 		nfds = n;
 	}
 	fds[i] = h;
 	fdmeta[i] = (unsigned char)meta;
 	fdend[i] = 0;
+	fdpath[i] = NULL;
+	fdhas_st[i] = 0;
 	ReleaseSRWLockExclusive(&fd_lock);
 	return i;
+}
+
+static void fd_set_ro(int fd, const WCHAR *wp, size_t plen, const struct lkl_hostfs_stat *st, int has_st)
+{
+	if (plen == 0 || plen >= RO_CACHE_PATH_MAX)
+		return;
+	WCHAR *cp = malloc((plen + 1) * sizeof(WCHAR));
+	if (!cp)
+		return;
+	memcpy(cp, wp, (plen + 1) * sizeof(WCHAR));
+	AcquireSRWLockExclusive(&fd_lock);
+	if (fd >= 0 && fd < nfds && fds[fd]) {
+		free(fdpath[fd]);
+		fdpath[fd] = cp;
+		fdhas_st[fd] = (unsigned char)(has_st != 0);
+		if (has_st && st)
+			fdst[fd] = *st;
+		cp = NULL;
+	}
+	ReleaseSRWLockExclusive(&fd_lock);
+	free(cp);
 }
 
 static unsigned long long fd_end(int fd)
@@ -583,7 +1010,7 @@ static void meta_init(const WCHAR *w, unsigned mode, unsigned major, unsigned mi
 	CloseHandle(h);
 }
 
-/* --- 守り (docs/security.md の hostfs) ------------------------------------------------
+/* --- セキュリティ (docs/security.md の hostfs)------------------------------------------------
  * Linux の root もマウントをし直せるので、規則はマウントのオプションではなく、ここ (ホスト側の各操作) で守らせる。
  * - 規則は Windows のパスの前方一致 (区切りの境目で。大文字と小文字は区別しない)。いちばん長く一致したものを使う。
  *   規則のパスは起動のときに GetFinalPathNameByHandleW で正規化しておく (8.3 の名前、ジャンクション、subst)
@@ -696,6 +1123,8 @@ void hostfs_rule_w(const WCHAR *win, int pol, int owner, int partial)
 		nhrules++;
 	}
 	ReleaseSRWLockExclusive(&hrule_lock);
+	ro_cache_flush();
+	dir_cache_flush();
 }
 
 void hostfs_rule(const char *win, int pol, int owner, int partial)
@@ -732,6 +1161,8 @@ int hostfs_share(const char *win, int ro)
 	shares[nshares].ro = ro;
 	nshares++;
 	ReleaseSRWLockExclusive(&hrule_lock);
+	ro_cache_flush();
+	dir_cache_flush();
 	return 0;
 }
 
@@ -792,8 +1223,8 @@ static int pol_err(int pol, int write)
 	return 0;
 }
 
-/* 開いたハンドルを照らす。owner が非 NULL なら持ち主の区分を返す */
-static int check_handle(HANDLE h, int write, int *owner)
+/* 開いたハンドルを照らす。owner が非 NULL なら持ち主の区分を返す。exact が非 NULL なら wp と一致したかを返す */
+static int check_handle_ex(HANDLE h, int write, int *owner, const WCHAR *wp, int *exact)
 {
 	WCHAR f[WPATH_MAX];
 	if (final_of(h, f, WPATH_MAX) < 0)
@@ -801,7 +1232,14 @@ static int check_handle(HANDLE h, int write, int *owner)
 	struct hdec d = decide(f);
 	if (owner)
 		*owner = d.owner;
+	if (exact)
+		*exact = wp && CompareStringOrdinal(f, -1, wp, -1, TRUE) == CSTR_EQUAL;
 	return pol_err(d.pol, write);
+}
+
+static int check_handle(HANDLE h, int write, int *owner)
+{
+	return check_handle_ex(h, write, owner, NULL, NULL);
 }
 
 /* 既にあるもの (リンクはたどらない) を照らす。開けなければ、操作そのものが失敗するので通す (許可の一覧があるときは
@@ -1216,7 +1654,14 @@ static int h_stat_path(const char *path, struct lkl_hostfs_stat *st)
 	int meta = is_meta(w), owner = HOSTFS_OWNER_USER;
 	if (!meta && (r = stat_rule(w, &owner)) < 0)
 		return r;
+	size_t wlen = wcslen(w);
+	if (!meta && ro_cache_stat(w, wlen, st))
+		return 0;
+	if (!meta && dir_cache_is_absent(w, wlen))
+		return -LX_ENOENT;
 	r = h_stat_win(w, st, meta);
+	if (r == -LX_ENOENT && !meta)
+		dir_cache_populate(w, wlen);
 	if (!r && !meta)
 		apply_owner(st, owner);
 	return r;
@@ -1286,18 +1731,35 @@ static int h_open(const char *path, int r, int w, int append)
 	int meta = is_meta(wp);
 	if (!meta && share_denied(wp))
 		return -LX_EACCES;
+	if (w)
+		ro_cache_flush();
+	size_t plen = wcslen(wp);
+	if (r && !w && !append && !meta) {
+		int owner = HOSTFS_OWNER_USER, hst = 0;
+		struct lkl_hostfs_stat st;
+		HANDLE ch = ro_cache_take(wp, plen, &owner, &st, &hst);
+		if (ch) {
+			int fd = fd_new(ch, meta | owner << 1);
+			if (fd >= 0)
+				fd_set_ro(fd, wp, plen, &st, hst);
+			return fd;
+		}
+	}
 	DWORD acc = (r ? GENERIC_READ : 0) | (w ? GENERIC_WRITE : 0) | (meta ? FILE_READ_EA : 0);
 	/* ディレクトリも開く (hostfs はディレクトリにも open を呼ぶ)。リンク以外の再解析ポイント
 	 * (OneDrive などのクラウドのファイル) はたどって中身を読む */
 	HANDLE h = CreateFileW(wp, acc, SHARE_ALL, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
 	if (h == INVALID_HANDLE_VALUE)
 		return LASTERR();
-	int owner = HOSTFS_OWNER_USER;
-	if (!meta && (e = check_handle(h, w, &owner)) < 0) {
+	int owner = HOSTFS_OWNER_USER, exact = 0;
+	if (!meta && (e = check_handle_ex(h, w, &owner, (r && !w && !append) ? wp : NULL, &exact)) < 0) {
 		CloseHandle(h);
 		return e;
 	}
-	return fd_new(h, meta | owner << 1);
+	int fd = fd_new(h, meta | owner << 1);
+	if (fd >= 0 && r && !w && !append && !meta && exact)
+		fd_set_ro(fd, wp, plen, NULL, 0);
+	return fd;
 }
 
 static int h_create(const char *path, int mode)
@@ -1306,6 +1768,8 @@ static int h_create(const char *path, int mode)
 		long long a[1] = {mode};
 		return r_open(HF_CREATE, path, a, 1);
 	}
+	ro_cache_flush();
+	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -1337,12 +1801,30 @@ static int h_create(const char *path, int mode)
 
 static void h_close(int fd)
 {
+	HANDLE h = NULL;
+	WCHAR *p = NULL;
+	int fl = 0, hst = 0;
+	struct lkl_hostfs_stat st;
 	AcquireSRWLockExclusive(&fd_lock);
 	if (fd >= 0 && fd < nfds && fds[fd]) {
-		CloseHandle(fds[fd]);
+		h = fds[fd];
+		fl = fdmeta[fd];
+		p = fdpath[fd];
+		hst = fdhas_st[fd];
+		if (hst)
+			st = fdst[fd];
 		fds[fd] = NULL;
+		fdpath[fd] = NULL;
+		fdhas_st[fd] = 0;
 	}
 	ReleaseSRWLockExclusive(&fd_lock);
+	if (h) {
+		if (p)
+			ro_cache_put(p, wcslen(p), h, (fl >> 1) & 3, &st, hst);
+		else
+			CloseHandle(h);
+	}
+	free(p);
 }
 
 /*
@@ -1357,14 +1839,9 @@ static int h_map(int fd, unsigned long long *section)
 	HANDLE h = fd_get(fd);
 	if (!h)
 		return -LX_EBADF;
-	HANDLE x = ReOpenFile(h, GENERIC_READ | FILE_EXECUTE, SHARE_ALL, FILE_FLAG_BACKUP_SEMANTICS);
-	HANDLE s;
-	if (x != INVALID_HANDLE_VALUE) {
-		s = CreateFileMappingW(x, NULL, PAGE_EXECUTE_WRITECOPY, 0, 0, NULL);
-		CloseHandle(x);
-	} else {
-		s = CreateFileMappingW(h, NULL, PAGE_WRITECOPY, 0, 0, NULL);
-	}
+	/* LK_SHM_DIRECT は非実行のデータ専用。毎回 ReOpenFile(FILE_EXECUTE) すると大量のファイル (1 万個超) で
+	 * NTFS / ウイルス対策の開き直しコストが支配的になるため、元のハンドルから直接 PAGE_WRITECOPY の区画を作る */
+	HANDLE s = CreateFileMappingW(h, NULL, PAGE_WRITECOPY, 0, 0, NULL);
 	if (!s)
 		return LASTERR();
 	*section = (unsigned long long)(uintptr_t)s;
@@ -1381,9 +1858,12 @@ static int h_replace(int newfd, int fd)
 		return LASTERR();
 	AcquireSRWLockExclusive(&fd_lock);
 	CloseHandle(fds[fd]);
+	free(fdpath[fd]);
 	fds[fd] = dup;
 	fdmeta[fd] = fdmeta[newfd];
 	fdend[fd] = fdend[newfd];
+	fdpath[fd] = NULL;
+	fdhas_st[fd] = 0;
 	ReleaseSRWLockExclusive(&fd_lock);
 	return 0;
 }
@@ -1397,8 +1877,11 @@ static int h_read(int fd, unsigned long long *off, char *buf, int len)
 	ov.Offset = (DWORD)*off;
 	ov.OffsetHigh = (DWORD)(*off >> 32);
 	DWORD n;
+	lkp_slot_commit(buf, (size_t)len); /* ReadFile は予約だけのスロットのページで失敗する (lkp.h) */
 	if (!ReadFile(h, buf, len, &n, &ov)) {
 		DWORD e = GetLastError();
+		if (e == ERROR_NOACCESS)
+			lkr_log("hostfs: 読み先 %p に書けません (ERROR_NOACCESS)", buf);
 		if (e != ERROR_HANDLE_EOF)
 			return lx_err(e);
 		n = 0;
@@ -1409,6 +1892,7 @@ static int h_read(int fd, unsigned long long *off, char *buf, int len)
 
 static int h_write(int fd, unsigned long long *off, const char *buf, int len)
 {
+	ro_cache_flush();
 	HANDLE h = fd_get(fd);
 	if (!h)
 		return -LX_EBADF;
@@ -1420,6 +1904,7 @@ static int h_write(int fd, unsigned long long *off, const char *buf, int len)
 	ov.Offset = (DWORD)*off;
 	ov.OffsetHigh = (DWORD)(*off >> 32);
 	DWORD n;
+	lkp_slot_commit(buf, (size_t)len);
 	if (!WriteFile(h, buf, len, &n, &ov))
 		return LASTERR();
 	*off += n;
@@ -1632,6 +2117,7 @@ static int h_setattr(const char *path, struct lkl_hostfs_iattr *a, int fd)
 {
 	if (hostfs_broker)
 		return r_setattr(path, a, fd);
+	ro_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -1707,6 +2193,8 @@ static int h_symlink(const char *path, const char *target)
 {
 	if (hostfs_broker)
 		return (int)hf_call(HF_SYMLINK, NULL, 0, path, target, NULL, 0, NULL, 0, NULL, NULL);
+	ro_cache_flush();
+	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -1826,6 +2314,8 @@ static int h_unlink(const char *path)
 {
 	if (hostfs_broker)
 		return (int)hf_call(HF_UNLINK, NULL, 0, path, NULL, NULL, 0, NULL, 0, NULL, NULL);
+	ro_cache_flush();
+	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	return e < 0 ? e : delete_path(wp, 0);
@@ -1835,6 +2325,8 @@ static int h_rmdir(const char *path)
 {
 	if (hostfs_broker)
 		return (int)hf_call(HF_RMDIR, NULL, 0, path, NULL, NULL, 0, NULL, 0, NULL, NULL);
+	ro_cache_flush();
+	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	return e < 0 ? e : delete_path(wp, 1);
@@ -1846,6 +2338,8 @@ static int h_mkdir(const char *path, int mode)
 		long long a[1] = {mode};
 		return (int)hf_call(HF_MKDIR, a, 1, path, NULL, NULL, 0, NULL, 0, NULL, NULL);
 	}
+	ro_cache_flush();
+	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -1866,6 +2360,8 @@ static int h_mknod(const char *path, int mode, unsigned int major, unsigned int 
 		long long a[3] = {mode, major, minor};
 		return (int)hf_call(HF_MKNOD, a, 3, path, NULL, NULL, 0, NULL, 0, NULL, NULL);
 	}
+	ro_cache_flush();
+	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -1884,6 +2380,8 @@ static int h_link(const char *existing, const char *path)
 {
 	if (hostfs_broker)
 		return (int)hf_call(HF_LINK, NULL, 0, existing, path, NULL, 0, NULL, 0, NULL, NULL);
+	ro_cache_flush();
+	dir_cache_flush();
 	WCHAR wo[WPATH_MAX], wn[WPATH_MAX];
 	int e = wpath(existing, wo);
 	if (e == 0)
@@ -1905,6 +2403,8 @@ static int h_rename(const char *from, const char *to, unsigned int flags)
 		long long a[1] = {flags};
 		return (int)hf_call(HF_RENAME, a, 1, from, to, NULL, 0, NULL, 0, NULL, NULL);
 	}
+	ro_cache_flush();
+	dir_cache_flush();
 	WCHAR wf[WPATH_MAX], wt[WPATH_MAX];
 	int e = wpath(from, wf);
 	if (e == 0)

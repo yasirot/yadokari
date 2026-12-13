@@ -4,8 +4,8 @@
  * Linux の vDSO (linux-vdso.so.1) は clock_gettime などを syscall なしで答える共有ライブラリで、カーネルが
  * 補助ベクタの AT_SYSINFO_EHDR でその ELF の番地を渡す。glibc (静的リンクも) と Go のランタイムはそこから
  * __vdso_clock_gettime などを探して呼ぶ。ここでは関数を ydkproc の中に SysV の呼び出し規約で置き、それを
- * 指す小さな ELF の像 (ヘッダ、PT_LOAD、PT_DYNAMIC、DT_HASH、記号表) をメモリに組んで渡す。記号の値は
- * 「関数の番地 - 像の番地」(2^64 の剰余) にする。glibc も Go も、像の番地 + 記号の値で関数を求める。
+ * 指す小さな ELF のイメージ (ヘッダ、PT_LOAD、PT_DYNAMIC、DT_HASH、記号表) をメモリに組んで渡す。記号の値は
+ * 「関数の番地 - イメージの番地」(2^64 の剰余) にする。glibc も Go も、イメージの番地 + 記号の値で関数を求める。
  *
  * 時計: LKL の時計は ydkd の hosttime.c が GetSystemTimePreciseAsFileTime から作るので、CLOCK_REALTIME は
  * 同じ関数で求めれば LKL と一致する。CLOCK_MONOTONIC (と BOOTTIME など) は LKL の REALTIME との差が一定
@@ -278,7 +278,7 @@ static SYSV long v_getcpu(void *cpu, void *node, void *cache)
 	return vdso_getcpu((i64)cpu, (i64)node);
 }
 
-/* --- ELF の像 ------------------------------------------------------------------------ */
+/* --- ELF のイメージ ------------------------------------------------------------------------ */
 struct e_ehdr {
 	u8 ident[16];
 	u16 type, machine;

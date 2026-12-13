@@ -558,7 +558,7 @@ static int put_nonscriptable_bool(const wchar_t *iface, const wchar_t *prop, int
 static int setup_rail(const wchar_t *host, int port)
 {
 	if (put_nonscriptable_bool(L"IMsRdpClientNonScriptable5", L"UseMultimon", 1) < 0)
-		msg(MB_ICONWARNING, L"UseMultimon を設定できないので、Linux の窓は主モニターの一部にしか出ません");
+		msg(MB_ICONWARNING, L"UseMultimon を設定できないので、Linux のウィンドウは主モニターの一部にしか出ません");
 	VARIANT r;
 	if (FAILED(call(rdp, L"RemoteProgram2", DISPATCH_PROPERTYGET, NULL, &r)) || r.vt != VT_DISPATCH || !r.pdispVal) {
 		VariantClear(&r);
@@ -799,7 +799,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE prev, PWSTR cmdline, int show)
 	}
 	if (port <= 0 || port > 65535 || w < RDP_MIN || h < RDP_MIN || w > RDP_MAX || h > RDP_MAX || fixed_scale < 0 ||
 	    fixed_scale > 5) {
-		msg(MB_ICONERROR, L"使い方: ydkrdp [-p ポート] [-s 幅x高さ] [-z 倍率 (1〜5。0 は表示倍率から)] [-n 名前] [ホスト]");
+		msg(MB_ICONERROR, L"使い方: ydkrdp [-p ポート] [-s 幅x高さ] [-z 倍率 (1〜5。0 は表示スケールから)] [-n 名前] [ホスト]");
 		return 2;
 	}
 	if (rail) {

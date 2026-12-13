@@ -51,6 +51,14 @@ struct opts {
 	 * 使わせる (トークンを native_gpu の形にして能力 hypervisorPlatform を足す。sandbox.c、runtime/kvm.c)。WHP が使えな
 	 * ければ apply が使わない (kvm_ok) */
 	int kvm;
+	/* --interop か ydk.conf の interop = true: Linux から Windows の .exe を動かす (interop.c)。分けたときは broker が決め、
+	 * カーネル側に --interop を渡す */
+	int interop;
+	/* --no-interop-path か ydk.conf の interop_path = false: interop のとき Windows の PATH を Linux の PATH に足さない */
+	int nointerop_path;
+	/* --no-open か ydk.conf の open = false: ydkopen (URL とファイルを Windows で開く。open.c) を受け付けない。分けたときは
+	 * broker が決め、カーネル側に --no-open を渡す */
+	int noopen;
 	const char *system; /* --system / ydk.conf の system。"" なら使わない (--no-system、system = false) */
 	const char *envs[MAX_LIST]; /* ydk.conf の env、env2… */
 	int nenvs;
@@ -141,6 +149,12 @@ static int parse(int argc, char **argv, int ai, struct opts *o)
 			o->native_gpu = 1;
 		else if (!strcmp(argv[ai], "--kvm"))
 			o->kvm = 1;
+		else if (!strcmp(argv[ai], "--interop"))
+			o->interop = 1;
+		else if (!strcmp(argv[ai], "--no-interop-path"))
+			o->nointerop_path = 1;
+		else if (!strcmp(argv[ai], "--no-open"))
+			o->noopen = 1;
 		else if (!strcmp(argv[ai], "--sandbox"))
 			; /* 既定 (前の版の書き方) */
 		else if (!strcmp(argv[ai], "--split"))
@@ -227,6 +241,12 @@ static void merge_conf(struct opts *o)
 		o->native_gpu = ydkconf_bool(s, "native_gpu", 0);
 	if (!o->kvm)
 		o->kvm = ydkconf_bool(s, "kvm", 0);
+	if (!o->interop)
+		o->interop = ydkconf_bool(s, "interop", 0);
+	if (!o->nointerop_path)
+		o->nointerop_path = !ydkconf_bool(s, "interop_path", 1);
+	if (!o->noopen)
+		o->noopen = !ydkconf_bool(s, "open", 1);
 	if (!o->split && !o->nosplit)
 		o->split = ydkconf_bool(s, "split", 0);
 	/* upper: ディスクのパス。--no-upper なら重ねない (書いてあったことは覚えておき、重ねていると思っている
@@ -457,6 +477,9 @@ static int apply(const struct opts *o)
 	}
 	boot_set_kvm(kvm_ok);
 	sandbox_set_kvm(kvm_ok);
+	interop_set(o->interop);
+	interop_set_path(!o->nointerop_path);
+	open_set(!o->noopen);
 	boot_set_system(o->system && *o->system ? o->system : NULL);
 	for (int i = 0; i < o->nenvs; i++)
 		if (session_add_env(o->envs[i]) < 0) {
@@ -536,7 +559,7 @@ static int split_serve(struct opts *o)
 	 * ydkproc の権限で動ける)。閉じ込めない ydkproc と一緒に分けても何も守らず、fork の子もカーネル側から開けない */
 	/* fprintf でなく lkr_log (コンソールの無いとき、CRT の stderr は open_log の先に向かない) */
 	if (o->nosandbox) {
-		lkr_log("split = true は sandbox = false と一緒に使えません (ydkproc を閉じ込めないと、分けても守りになりません。"
+		lkr_log("split = true は sandbox = false と一緒に使えません (ydkproc をサンドボックスに入れないと、分けてもセキュリティは高まりません。"
 			"docs/ydkd-split.md)");
 		return 2;
 	}
@@ -578,6 +601,15 @@ static int split_serve(struct opts *o)
 		ARG("--native-gpu");
 	if (kvm_ok)
 		ARG("--kvm"); /* apply が WHP を確かめた後 (使えなければ渡さない) */
+	if (o->interop) {
+		ARG("--interop");
+		if (o->nointerop_path)
+			ARG("--no-interop-path");
+		lkr_log("interop = true と split = true を一緒に使っています。乗っ取られたカーネル側も、broker に頼んで Windows の"
+			"プログラムをユーザーの権限で動かせます (docs/security.md の「interop と hostfs」)");
+	}
+	if (o->noopen)
+		ARG("--no-open");
 	if (o->memory_min)
 		ARG("--memory-min"), ARG(o->memory_min);
 	if (o->memory_max)
@@ -654,7 +686,12 @@ static int serve(const struct opts *o)
 	memset(&act, 0, sizeof act);
 	act.lkl_sa_handler = LKL_SIG_DFL;
 	L(__lkl__NR_rt_sigaction, LKL_SIGCHLD, &act, 0, sizeof(lkl_sigset_t));
+	/* fd 0/1/2 を先にふさぐ: interop_start は Windows の PATH を確かめるのに時間がかかり (hostfs を数十回引く)、
+	 * その間に空いた fd 0〜2 を使われると、端末のセッションが「制御端末にできません (-9)」ですぐ終わった */
+	session_std_fds();
 	server_init(make_job());
+	interop_start();
+	open_start();
 	if (session_listen(o->name) < 0)
 		return 1;
 	lkr_log("%s を \\\\.\\pipe\\ydkd-%s で動かしています (ydk.exe で接続できます)", o->img, o->name);
@@ -668,6 +705,12 @@ static int serve(const struct opts *o)
 			lkr_log("システムディストリの ydkg-init を動かせません");
 		else if (!o->noaudio && audio_start() < 0)
 			lkr_log("音: スレッドを始められません");
+	}
+	/* Waydroid の GPU の部品 (起動時のコマンドの systemd がコンテナを起動する前に) */
+	{
+		/* GPU の名前は、Linux のプロセスと同じく ydk.conf の env の指定を先に使う (session.c の e_gpuname) */
+		const char *an = session_conf_env("MESA_D3D12_DEFAULT_ADAPTER_NAME");
+		waydroid_gpu_sync(!o->nogpu && o->native_gpu, an ? an : boot_gpu_gl());
 	}
 	/* 起動時のコマンド: GPU の部品を ld.so のキャッシュに入れる ldconfig (要るときだけ)、Linux 側の /etc/ydk.conf の
 	 * [boot] command、続けてホストの ydk.conf の boot (--boot) */
@@ -809,7 +852,7 @@ int serve_command(int argc, char **argv)
 	struct opts o = {0};
 	if (!strcmp(argv[1], "serve")) {
 		if (parse(argc, argv, 2, &o) < 0) {
-			fprintf(stderr, "使い方: ydkd serve [-v|-vv] [--name 名前] [--boot コマンド] [--log ファイル] [--net] [--no-gpu] [--native-gpu] [--kvm] "
+			fprintf(stderr, "使い方: ydkd serve [-v|-vv] [--name 名前] [--boot コマンド] [--log ファイル] [--net] [--no-gpu] [--native-gpu] [--kvm] [--interop [--no-interop-path]] [--no-open] "
 					"[--no-sandbox] [--split | --no-split] [--system system.img | --no-system] [--no-audio] [--env 名前=値]... "
 					"[--disk イメージ:マウント先[:ro]]... [--pipe 名前=unixソケット]... [--memory-min 大きさ] [--memory-max 大きさ] "
 					"[--memory-return] [--file-cache ディレクトリ] [--upper ディスク [--upper-direct パス...] | --no-upper] [rootfs.img]\n"

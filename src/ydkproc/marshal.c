@@ -18,6 +18,7 @@
 #include <string.h>
 #include <lkl.h>
 #include "ydkproc.h"
+#include "../tt.h"
 
 #define E(x) (-(i64)(x))
 #define LX_ENOMEM 12
@@ -160,7 +161,7 @@ static const struct mspec mtab[512] = {
 	ENT(__lkl__NR_umount2, S, V),
 	ENT(__lkl__NR_getcwd, OUTR_A(1), V),
 	ENT(__lkl__NR_memfd_create, S, V),
-	/* カーネルモジュール。init_module の像はデータ部 (約 2MB) まで。insmod は finit_module を使う */
+	/* カーネルモジュール。init_module のイメージはデータ部 (約 2MB) まで。insmod は finit_module を使う */
 	ENT(__lkl__NR_init_module, IN_A(1), V, S),
 	ENT(__lkl__NR_finit_module, V, S, V),
 	ENT(__lkl__NR_delete_module, S, V),
@@ -1239,6 +1240,11 @@ static i64 do_bpf(struct mctx *m, long nr, const i64 *orig, i64 *args)
 		    (r = bsub_add(&b, a, size, 128, (u64)b32(a, 116) * b32(a, 136), 0)) < 0)  /* core_relos */
 			return r;
 		break;
+	case 6: /* OBJ_PIN: {pathname, bpf_fd, file_flags, path_fd}。Android の bpfloader がマップとプログラムを /sys/fs/bpf に置く */
+	case 7: /* OBJ_GET */
+		if ((r = bsub_str(&b, a, size, 0)) < 0)
+			return r;
+		break;
 	case 18: /* BTF_LOAD: btf, btf_log_buf, btf_size, btf_log_size */
 		if ((r = bsub_add(&b, a, size, 0, b32(a, 16), 0)) < 0 ||
 		    (r = bsub_add(&b, a, size, 8, b32(a, 20), 1)) < 0)
@@ -1653,6 +1659,7 @@ i64 marshal_call(long nr, i64 *orig)
 
 static i64 marshal_one(long nr, i64 *orig)
 {
+	TT(16);
 	if (nr < 0 || nr >= 512 || !mtab[nr].known) {
 		unknown("LKL の syscall", nr, nr);
 		return E(LX_ENOSYS);

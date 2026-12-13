@@ -1,0 +1,35 @@
+From 12d347312a749ca9252d2f05be82a6f1d76edaa1 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 07:28:35 +0900
+Subject: [PATCH 41/41] lkl: select HAVE_EFFICIENT_UNALIGNED_ACCESS on x86
+ hosts
+
+LKL runs on the host CPU, so it can do unaligned accesses as cheaply
+as the host architecture does. On x86 hosts, select
+HAVE_EFFICIENT_UNALIGNED_ACCESS like arch/x86 does.
+
+Without it, the BPF verifier checks packet accesses against
+NET_IP_ALIGN and rejects programs that x86 accepts ("misaligned
+packet access off 2+0+0+8 size 4"). Android's bpfloader gives up on
+the first non-optional program it cannot load, so none of netd's maps
+were created, and system_server crashed when an app was uninstalled
+(IBpfMap.forEach on a missing map).
+---
+ arch/lkl/Kconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index da2cb66c5..272abd0bd 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -21,6 +21,7 @@ config LKL
+ 	select TRACING
+ 	select MODULES_USE_ELF_RELA
+ 	select ARCH_HAS_MODULE_IMAGE_ALLOC
++	select HAVE_EFFICIENT_UNALIGNED_ACCESS if OUTPUT_FORMAT = "pe-x86-64" || OUTPUT_FORMAT = "elf64-x86-64" || OUTPUT_FORMAT = "elf32-i386"
+ 
+ config LKL_FUZZING
+ 	bool "LLVM fuzzing instrumentation"
+-- 
+2.53.0
+

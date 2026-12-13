@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- lib/x86 だけを持つ試しのアプリ (tests/ia32/apk32/build.sh)。PackageManager が x86 と決め、32 ビットの zygote から起動する -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="org.yadokari.app32"
+          android:versionCode="1"
+          android:versionName="1">
+    <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="23" />
+    <application android:label="App32" android:extractNativeLibs="true">
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

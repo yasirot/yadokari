@@ -39,6 +39,29 @@ struct pair {
 static struct pair pairs[MAX_PAIRS];
 static int npairs;
 static SRWLOCK lock = SRWLOCK_INIT;
+/* jit_pair で見つけて、まだ読むだけにしていない W (jit_pair_flush) */
+static struct range {
+	u64 lo, hi;
+} pend[MAX_PAIRS];
+static int npend;
+/* jit_commit を走らせているスレッドと、その間に遅延コミットされた範囲 (jit_lazy_committed) */
+static volatile DWORD commit_owner;
+static struct range late[MAX_PAIRS * 4];
+static int nlate;
+
+void jit_pair_flush(void)
+{
+	if (!__atomic_load_n(&npend, __ATOMIC_RELAXED))
+		return;
+	struct range r[MAX_PAIRS];
+	AcquireSRWLockExclusive(&lock);
+	int n = npend;
+	memcpy(r, pend, n * sizeof *r);
+	npend = 0;
+	ReleaseSRWLockExclusive(&lock);
+	for (int i = 0; i < n; i++)
+		mem_protect_range(r[i].lo, r[i].hi, PAGE_READONLY);
+}
 static volatile LONG logged;
 
 static void protect_ro(u64 a, u64 len)
@@ -71,8 +94,12 @@ void jit_pair(u64 xaddr, u64 len, u64 goff, u64 dlo, u64 waddr, u64 wlen, u64 wo
 	}
 	struct pair *p = &pairs[npairs++];
 	*p = (struct pair){waddr + (lo - woff), waddr + (hi - woff), xaddr + (lo - goff), xaddr + (hi - goff), dlo, 1, d};
-	protect_ro(p->wlo, p->whi - p->wlo);
 	struct pair q = *p;
+	/* 読むだけにするのは、呼んだ shm.c が錠を放してから (jit_pair_flush)。予約だけの区画 (memfd) のビューは、コミット済みの
+	 * 所は今、残りは触ってコミットするときに読むだけにする (sys.c の mem_protect_range が lazy_cs を取る。順番は
+	 * lazy_cs → shm.c の lock もあるので、shm.c の lock の下では取らない) */
+	if (npend < MAX_PAIRS)
+		pend[npend++] = (struct range){q.wlo, q.whi};
 	ReleaseSRWLockExclusive(&lock);
 	if (lkr_verbose)
 		lkr_log("JIT の置き場を見張ります: 書く側 0x%llx-0x%llx、実行する側 0x%llx-0x%llx", (unsigned long long)q.wlo,
@@ -102,18 +129,38 @@ int jit_write_fault(u64 addr, u64 kind)
 	return r;
 }
 
+/*
+ * [a, a + n) が読めるか (コミット済み)。予約だけの区画 (memfd) のビューの、まだ誰も書いていないページは予約だけで、読むと
+ * 遅延コミットの例外になる。その中から jit_lazy_committed がこの lock を取ろうとして止まるので、読まない (書かれていない
+ * ページにメソッドの頭は無い)
+ */
+static int readable(u64 a, u64 n)
+{
+	for (u64 p = a & ~(u64)(PAGE_SZ - 1); p < a + n;) {
+		MEMORY_BASIC_INFORMATION mi;
+		if (!VirtualQuery((void *)p, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+			return 0;
+		p = (u64)mi.BaseAddress + mi.RegionSize;
+	}
+	return 1;
+}
+
 /* c (X の番地) に始まるメソッドなら、コードの長さ。でなければ 0 */
 static u64 method_at(const struct pair *p, u64 c)
 {
 	if (c < p->xlo + 32 || c >= p->xhi)
 		return 0;
 	u64 chunk = c - 32, head, size;
+	if (!readable(chunk + 8, 8) || !readable(c - 4, 4))
+		return 0;
 	memcpy(&head, (const void *)(chunk + 8), 8);
 	size = head & ~7ull;
 	if (!(head & 2) || (size & 15) || size < 48 || size > p->xhi - chunk)
 		return 0;
 	if (chunk + size + 16 <= p->xhi) {
 		u64 next;
+		if (!readable(chunk + size + 8, 8))
+			return 0;
 		memcpy(&next, (const void *)(chunk + size + 8), 8);
 		if (!(next & 1))
 			return 0;
@@ -140,6 +187,7 @@ void jit_commit(void)
 	size_t pages = 0, methods = 0, done = 0;
 	/* 順番は lock → patch_lock (gs.c の書き換えとトランポリンの置き場。patch_lock の中から lock は取らない) */
 	AcquireSRWLockExclusive(&lock);
+	__atomic_store_n(&commit_owner, GetCurrentThreadId(), __ATOMIC_RELEASE);
 	elf_fork_lock(1);
 	for (int i = 0; i < npairs; i++) {
 		struct pair *p = &pairs[i];
@@ -168,6 +216,8 @@ void jit_commit(void)
 		size_t nch = 0, nmeth = 0, left = 0;
 		for (u64 ch = p->xlo; ch + 16 <= p->xhi;) {
 			u64 head;
+			if (!readable(ch + 8, 8))
+				break;
 			memcpy(&head, (const void *)(ch + 8), 8);
 			u64 sz = head & ~7ull;
 			if (!sz || (sz & 15) || ch + sz > p->xhi)
@@ -206,7 +256,22 @@ void jit_commit(void)
 			lkr_log("JIT の調べ: チャンク %zu、メソッド %zu、残り %zu", nch, nmeth, left);
 	}
 	elf_fork_lock(0);
+	__atomic_store_n(&commit_owner, 0, __ATOMIC_RELEASE);
 	ReleaseSRWLockExclusive(&lock);
+	/* jit_commit の中で遅延コミットされた範囲 (readable で避けているので、ふつうは無い) を、lock を放してから扱う */
+	for (;;) {
+		u64 lo, hi;
+		AcquireSRWLockExclusive(&lock);
+		int n = nlate;
+		if (n) {
+			nlate--;
+			lo = late[nlate].lo, hi = late[nlate].hi;
+		}
+		ReleaseSRWLockExclusive(&lock);
+		if (!n)
+			break;
+		jit_lazy_committed(lo, hi);
+	}
 	if (lkr_verbose >= 2 || (lkr_verbose && InterlockedIncrement(&logged) <= 8))
 		lkr_log("JIT: 書かれたページ %zu、メソッド %zu、%%gs の命令 %zu 個を書き換えました", pages, methods, done);
 }
@@ -217,6 +282,8 @@ void jit_mprotect(u64 addr, u64 len, DWORD wprot)
 	if (!npairs)
 		return;
 	int w = wprot == PAGE_READWRITE || wprot == PAGE_EXECUTE_READWRITE;
+	u64 rlo[MAX_PAIRS], rhi[MAX_PAIRS];
+	int nr = 0;
 	AcquireSRWLockExclusive(&lock);
 	for (int i = 0; i < npairs; i++) {
 		struct pair *p = &pairs[i];
@@ -224,7 +291,49 @@ void jit_mprotect(u64 addr, u64 len, DWORD wprot)
 			continue;
 		p->lw = w;
 		if (w)
-			protect_ro(p->wlo, p->whi - p->wlo);
+			rlo[nr] = p->wlo, rhi[nr++] = p->whi;
+	}
+	ReleaseSRWLockExclusive(&lock);
+	for (int i = 0; i < nr; i++)
+		mem_protect_range(rlo[i], rhi[i], PAGE_READONLY);
+}
+
+/*
+ * sys.c の mem_lazy_fault: 予約だけの区画のビューで [lo, hi) をコミットした。同じ区画を写す W にも、そのページが W を写した
+ * ときの保護 (書ける) で現れ、見張りが外れる。X か W にかかる組の W のページを読むだけに戻し、印を付ける (コミットから
+ * 戻すまでの間に W に書かれていても、membarrier で走査する)
+ */
+void jit_lazy_committed(u64 lo, u64 hi)
+{
+	if (!npairs)
+		return;
+	if (__atomic_load_n(&commit_owner, __ATOMIC_ACQUIRE) == GetCurrentThreadId()) {
+		/* jit_commit が lock を持ったまま読んだ所 (SRW は同じスレッドでも取り直せない): 後で扱う。lock は持っている */
+		if (nlate < MAX_PAIRS * 4)
+			late[nlate++] = (struct range){lo, hi};
+		return;
+	}
+	AcquireSRWLockExclusive(&lock);
+	for (int i = 0; i < npairs; i++) {
+		struct pair *p = &pairs[i];
+		if (!p->lw)
+			continue;
+		u64 a = 0, b = 0; /* W の中の範囲 */
+		if (lo < p->xhi && p->xlo < hi) {
+			a = p->wlo + ((lo > p->xlo ? lo : p->xlo) - p->xlo);
+			b = p->wlo + ((hi < p->xhi ? hi : p->xhi) - p->xlo);
+		} else if (lo < p->whi && p->wlo < hi) {
+			a = lo > p->wlo ? lo : p->wlo;
+			b = hi < p->whi ? hi : p->whi;
+		}
+		a &= ~(u64)(PAGE_SZ - 1);
+		for (u64 pg = a; pg < b; pg += PAGE_SZ) {
+			MEMORY_BASIC_INFORMATION mi;
+			if (!VirtualQuery((void *)pg, &mi, sizeof mi) || mi.State != MEM_COMMIT)
+				continue;
+			protect_ro(pg, PAGE_SZ);
+			p->dirty[(pg - p->wlo) / PAGE_SZ] = 1;
+		}
 	}
 	ReleaseSRWLockExclusive(&lock);
 }

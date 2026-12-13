@@ -1,6 +1,6 @@
 # ydkd を 2 つに分ける
 
-LKL（Linux のカーネル）を動かす側を閉じ込め、Windows に触る操作を小さな仲介役（broker）に移す。カーネルの不具合で
+LKL（Linux のカーネル）を動かす側をサンドボックスに入れ、Windows に触る操作を小さな仲介役（broker）に移す。カーネルの不具合で
 ydkd の中で任意のコードを動かされても、Windows のユーザーの権限をそのまま使わせないようにする。
 
 ydk.conf の `split = true`（`ydkd serve --split`）で使える。既定は分けない。既定にするかは決めていない（下の「速さ」）。
@@ -18,10 +18,10 @@ ydk.conf の `split = true`（`ydkd serve --split`）で使える。既定は分
 - **受け渡し**: broker が作る共有メモリに枠が 16 個あり、枠ごとにイベントが 2 つ。枠 0 は LKL のホスト操作（hostfs、
   hostsock）だけが使う。待つ側は 300µs 回ってから眠り、眠っているときだけイベントで起こす。broker は枠の中身を 1 度だけ
   コピーしてから確かめる
-- **broker が行うこと**: 下の「仲介役の操作」。ydk.conf と hostfs の守りの規則を持つのも broker
+- **broker が行うこと**: 下の「仲介役の操作」。ydk.conf と hostfs のセキュリティの規則を持つのも broker
 - **カーネル側に残すもの**: LKL、syscall の処理、ydkproc とのやりとり（fork の子は pid で開く）、hostfs の読み書きと
-  fsync と一覧の続きと fd の stat、ソケットの送受信と bind・connect・listen、libslirp、走査のキャッシュの表
-- **閉じ込め**: 制限トークン（グループはすべて deny-only、特権は最小、制限の SID は NULL SID とインスタンスの SID）、
+  fsync と一覧の続きと fd の stat、ソケットの送受信と bind・connect・listen、libslirp、スキャンのキャッシュの表
+- **サンドボックス**: 制限トークン（グループはすべて deny-only、特権は最小、制限の SID は NULL SID とインスタンスの SID）、
   整合性レベル Low、能力なしの AppContainer `yadokari.ydkk`、ジョブ（子プロセスを作らせない、UI の制限）、
   ミティゲーション（拡張ポイント、フォント、リモートと Low のファイルからの DLL）。動的なコードの禁止は付けない
   （下の表の 10）。win32k は既定では切らない（`YDK_SPLIT_WIN32K=0` で切れるが、`--net` では試していない）
@@ -36,10 +36,10 @@ ydk.conf の `split = true`（`ydkd serve --split`）で使える。既定は分
   `file-cache`（書いても使わない。カーネル側はファイルを作れない。`serve.c` の `apply`）。`sandbox = false` との組み合わせ
   では、broker は起動しない（下の「境界になるのは、いちばん緩い ydkproc」）。フォルダの rootfs（hostfs を / にする形）は
   今は動かない（`ld-linux-x86-64.so.2` を開けない）
-- **調べるとき**: `YDK_SPLIT_LOCK=0` はカーネル側を閉じ込めない。`YDK_SPLIT_SELFTEST=1` は、カーネル側が起動の後に、
-  ユーザーのフォルダ、一時フォルダ、`ydkd.exe`、HKCU、broker、`cmd.exe` の起動、自分でソケット、名前付きの区画を試し、
+- **調べるとき**: `YDK_SPLIT_LOCK=0` はカーネル側をサンドボックスに入れない。`YDK_SPLIT_SELFTEST=1` は、カーネル側が起動の後に、
+  ユーザーのフォルダ、一時フォルダ、`ydkd.exe`、HKCU、broker、`cmd.exe` の起動、自分でソケット、名前付きのセクションを試し、
   broker に悪い頼みを送って、ログに出す。`YDK_SPLIT_STATS=1` はホスト操作の時間の平均をログに出す。
-  `YDK_SPLIT_SPIN=<µs>` は回って待つ時間。`YDK_SPLIT_NETCAPS`（値は問わない）は、閉じ込めたカーネル側の AppContainer に
+  `YDK_SPLIT_SPIN=<µs>` は回って待つ時間。`YDK_SPLIT_NETCAPS`（値は問わない）は、サンドボックスに入れたカーネル側の AppContainer に
   ネットワークの能力（S-1-15-3-1〜3）を付ける
 
 ## 目的と前提
@@ -48,20 +48,24 @@ ydk.conf の `split = true`（`ydkd serve --split`）で使える。既定は分
   レジストリ、ネットワーク、ほかのプロセスに届かせない。届いてよいのは、Linux の側にもともと許していたもの（ディストリの
   イメージ、`share` で許したフォルダ、hostsock のネットワーク、GPU）だけ。WSL2 で VM を乗っ取られたときと同じところまで
   抑えるのが目標。BPF を絞る手当ては別に進める（[security.md](security.md) の「まだのこと」）
-- **前提**: カーネル側は、ydkproc と同じ部品で閉じ込める（[security.md](security.md) の「3 の手当て」）
+- **前提**: カーネル側は、ydkproc と同じ部品でサンドボックスに入れる（[security.md](security.md) の「3 の手当て」）
 - **守ること**: 互換性と速さを落とさない。Linux のプログラムから見て、分けたことが分からないようにする
 
 ### 境界になるのは、いちばん緩い ydkproc
 
 カーネル側は ydkproc のメモリを書く（`WriteProcessMemory`、`VirtualAllocEx`）ので、乗っ取られたカーネル側は、どの
-ydkproc の権限でもコードを動かせる。守りの強さは、カーネル側のトークンではなく、いちばん緩い ydkproc で決まる。
+ydkproc の権限でもコードを動かせる。セキュリティの強さは、カーネル側のトークンではなく、いちばん緩い ydkproc で決まる。
 
 - `sandbox = false` のときは、分けても何も得られない。そのため broker は起動しない
 - `gpu = true`（既定）のときは、ydkproc が win32k を持つので、カーネル側の届く範囲もそこまで広がる
 - `native_gpu = true` のときは、ydkproc のトークンが UWP のアプリと同じ形になる（[security.md](security.md) の「残る弱い
   ところ」）ので、カーネル側の届く範囲もそこまで広がる。分けた形で native_gpu を試した記録は無い
-- `kvm = true` のときも同じで、ydkproc は加えて WHP の区画を作れる。WHP を使えるかは broker が確かめ（カーネル側は能力を
+- `kvm = true` のときも同じで、ydkproc は加えて WHP のパーティションを作れる。WHP を使えるかは broker が確かめ（カーネル側は能力を
   持たないので確かめられない）、使えるときだけカーネル側に `--kvm` を渡す。分けた形で kvm を試した記録は無い
+- `interop = true` のときは、カーネル側は broker に頼んで（`BK_INTEROP`）、Windows のプログラムをユーザーの権限で
+  動かせる（broker は起動のときにログに注意を出す）。分けても、乗っ取られたカーネル側がユーザーの権限で何でもできる
+  ことになるので、セキュリティを求めるなら interop を切る。入れるかは broker が自分の読んだ ydk.conf で決める。
+  `tests/lx/interop-check.ps1` が分けた形で試す
 - 確かめ方は、[security.md](security.md) の「考え方」にある、失敗しないといけないものの一覧を、`gpu = true` の ydkproc と
   カーネル側の両方から試して、全部失敗すること
 
@@ -72,7 +76,7 @@ ydkproc の権限でもコードを動かせる。守りの強さは、カーネ
 
 | 処理 | 分けたあと | 速さ |
 |---|---|---|
-| Linux の syscall、スロットと区画、futex、fork のメモリ | カーネル側の中。区画には名前を付けない（下の表の 2） | 変わらない |
+| Linux の syscall、スロットとセクション、futex、fork のメモリ | カーネル側の中。セクションには名前を付けない（下の表の 2） | 変わらない |
 | ディスクのイメージ | broker が起動のときに開いてハンドルを渡す | 変わらない |
 | hostfs の read、write、fsync、readdir の続き | broker が開いたハンドルで、カーネル側が直接 | 変わらない |
 | hostfs のパスによる操作（stat、open、rename など） | 1 回ごとに broker に頼む | 1 回数十 µs 増える（下の「速さ」） |
@@ -112,17 +116,17 @@ ydkd から ydk.exe に届くのは、標準出力、標準エラー、終了コ
 
 | 種類 | 操作 | broker が確かめること |
 |---|---|---|
-| hostfs | stat、open、create、unlink、rename、mkdir、rmdir、symlink、readlink、link、mknod、setattr、statfs、opendir | 分けないときの hostfs の守り（`share` の一覧、断る規則）。パスは broker が組み立て直す |
+| hostfs | stat、open、create、unlink、rename、mkdir、rmdir、symlink、readlink、link、mknod、setattr、statfs、opendir | 分けないときの hostfs のセキュリティ（`share` の一覧、断る規則）。パスは broker が組み立て直す |
 | hostsock | socket、ICMP のハンドル、accept | 種類だけ（上の「hostsock の決まり」） |
 | ディスク | 起動のときに開いて渡す | ydk.conf にあるものだけ |
 | ydkproc | 起動（予備も）、ジョブを問い合わせの権限で渡す | 上の「ydkproc の起動」 |
 | パイプ | セッションと中継の待ち受け | パイプの DACL（`pipesec.c`） |
 | RDP | 待ち受け、相手のプロセスの確かめ（`peer_allowed`） | broker 自身とカーネル側からのつなぎも断る |
-| 音、走査のキャッシュ、Windows の値 | パイプ、ファイルのハンドル、調べた値を渡す | — |
+| 音、スキャンのキャッシュ、Windows の値 | パイプ、ファイルのハンドル、調べた値を渡す | — |
 
 ## 互換性を確かめる試験
 
-分けた形（カーネル側を閉じ込めたもの）で、次が通る。分けない既定の道も、同じ 4 つの試験と smoke が通る。
+分けた形（カーネル側をサンドボックスに入れたもの）で、次が通る。分けない既定の道も、同じ 4 つの試験と smoke が通る。
 
 - `tests/hostfs-check.ps1`、`tests/share-check.ps1 -Split`、`tests/sandbox-check.ps1`（`gpu = false`）、
   `tests/security-check.ps1 -Sandbox`（分けたときは、nobody のプロセスからカーネル側も開けないことを確かめる）。どれも
@@ -137,8 +141,8 @@ ydkd から ydk.exe に届くのは、標準出力、標準エラー、終了コ
 - `docker_engine` のパイプの中継、`ydk --desktop weston` で画面を出すこと、音を実際に鳴らすこと、slirp の ping
 - GPU を使うもの（nvidia-smi、D3D12 の OpenGL）
 - Go のプログラム（`faultdbg.c` はカーネル側から pid で `DebugActiveProcess` する。道具では付けて外すことだけ確かめた）
-- hostfs のファイルを Windows のファイルのまま写す区画（`hostfs.c` の `h_map`）。カーネル側では `ReOpenFile` が断られる
-  （下の表の 1）ので、実行のできない写し方に落ちる見込み
+- hostfs のファイルを Windows のファイルのままマップするセクション（`hostfs.c` の `h_map`）。カーネル側では `ReOpenFile`
+  が断られる（下の表の 1）ので、実行のできないマップのしかたに落ちる見込み
 - 回って待つ間に使う CPU
 
 ## 確かめが要ること
@@ -149,13 +153,13 @@ ydkd から ydk.exe に届くのは、標準出力、標準エラー、終了コ
 
 | | 分かったこと | 作りにどう入れたか |
 |---|---|---|
-| 1. 渡されたハンドル | ファイル、フォルダ、区画、ソケットは使えた。ソケットは閉じ込める前に Winsock を温めないと使えない。`ReOpenFile` と、フォルダのハンドルからの相対で開くのは断られた | 閉じ込める前に Winsock を温める。ファイルは 1 つずつ broker が開く |
-| 2. 名前付きの区画 | 名前の無い区画は作れた。`Local\…` の名前付きは断られた | カーネル側では `shm.c` の区画に名前を付けない |
+| 1. 渡されたハンドル | ファイル、フォルダ、セクション、ソケットは使えた。ソケットはサンドボックスに入れる前に Winsock を温めないと使えない。`ReOpenFile` と、フォルダのハンドルからの相対で開くのは断られた | サンドボックスに入れる前に Winsock を温める。ファイルは 1 つずつ broker が開く |
+| 2. 名前付きのセクション | 名前の無いセクションは作れた。`Local\…` の名前付きは断られた | カーネル側では `shm.c` のセクションに名前を付けない |
 | 3. インスタンスの SID | カーネル側から自分の ydkproc と fork の子を pid で開け、メモリとスレッドの操作も `DebugActiveProcess` もできた。別のインスタンスの ydkproc は開けなかった | カーネル側の既定の DACL にもインスタンスの SID を入れる（LKL の `thread_join` が自分のスレッドを開く） |
 | 4. hostfs | 渡したハンドルでの ftruncate、unlink、LockFileEx はできた。行き先がパスの rename は断られた | rename と、読むだけのハンドルの ftruncate は broker の操作 |
 | 5. ydkproc に渡す「ydkd 自身」のハンドル | 道具では決められない | カーネル側の SYNCHRONIZE だけのハンドルを渡し、見張らせる |
 | 6. ファイアウォールの規則が付く exe | 試していない | カーネル側も同じ ydkd.exe で、ソケットは broker が作る（確かめていない） |
-| 7. LKL をカーネル側のトークンで起動する | 閉じ込める前に lkl.dll を読めば、`lkl_init` から `lkl_sys_halt` までできた | DLL の読み込みと Winsock は閉じ込める前に済ませる |
+| 7. LKL をカーネル側のトークンで起動する | サンドボックスに入れる前に lkl.dll を読めば、`lkl_init` から `lkl_sys_halt` までできた | DLL の読み込みと Winsock はサンドボックスに入れる前に済ませる |
 | 8. slirp の 3 つ目のプロセスの制限の SID | NULL SID だけで、Winsock を温めればネットワークが使えた | 11 のとおり、3 つ目のプロセスには分けなかった |
 | 9. ジョブで子プロセスを作らせない | 断られたが、制限トークンが先に効いたとみられる | ジョブの上限は付けておく。効き目の確かめは残り |
 | 10. 動的なコードの禁止 | 付けると、ptrace の書き込み（`server.c`）の `VirtualProtectEx` が断られた | 付けない。付けるなら、ptrace の書き込みを ydkproc の側でさせる |
@@ -167,7 +171,7 @@ ydkproc の形に能力なしの AppContainer を重ねて試し（`splitprobe a
 （[security.md](security.md) の「AppContainer を重ねた」）。重ねた形では、`\Device\Afd\Endpoint` での端点も `socket()` も
 断られ（fork の子からも）、D3DKMT は通る。起動がときどき 0xC0000135（DLL が無い）で落ちたが、子の
 `RTL_USER_PROCESS_PARAMETERS.LoaderThreads`（公開されていない位置 0x40c）を 1 にすると落ちなかった。カーネル側の起動では
-これを入れた（`split.c` の `one_loader_thread`）。起動、イベントの往復、fork の速さは、重ねる前と後でばらつきの中だった。
+これを入れた（`split.c` の `one_loader_thread`）。起動、イベントのラウンドトリップ、fork の速さは、重ねる前と後でばらつきの中だった。
 
 ### カーネル側を AppContainer に入れる試し
 
@@ -193,6 +197,6 @@ Windows のドライブのファイルの名前を引く操作（stat など）�
 
 - `tests/perf/splitperf.sh` と `splitperf2.sh` では、fork + exec、64MB の書き込みと読み込み、小さな書き込みは、ばらつきの
   中で変わらなかった
-- 受け渡しそのものは速い。回って待つときの往復は 0.35 µs で、ホスト操作の往復は broker の処理より 1 µs ほど長いだけ
+- 受け渡しそのものは速い。回って待つときのラウンドトリップは 0.35 µs で、ホスト操作のラウンドトリップは broker の処理より 1 µs ほど長いだけ
   （`YDK_SPLIT_STATS=1`）。残りの増え分は、broker の中の hostfs の処理（1 回 45〜50 µs）が分けないときより遅いためと
   見ている（分けない形の同じ処理は測っていないので、差からの推測）

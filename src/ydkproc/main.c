@@ -16,6 +16,7 @@
 #include <lkl.h>
 #include <lkl_host.h>
 #include "ydkproc.h"
+#include "../tt.h"
 
 /*
  * 調査用: 環境変数 YDK_DBG にデバッガ (src/ydkdbg) のパスがあれば、付くまで待つ。開始時は自分で起動する。
@@ -116,6 +117,7 @@ static void gui_preload(void)
 int main(int argc, char **argv)
 {
 	lkr_progname = "ydkproc";
+	tt_init("proc");
 	lkr_log_init();
 	dbg_attach_self(0);
 	lkr_no_throttle();
@@ -183,7 +185,7 @@ int main(int argc, char **argv)
 	struct lkp_slot *sh = MapViewOfFileEx((HANDLE)(uintptr_t)v[1], FILE_MAP_ALL_ACCESS, 0, 0, 0,
 					      (void *)v[0]);
 	if (!sh) {
-		lkr_log("スロットを 0x%llx に写せません (err %lu)", (unsigned long long)v[0], GetLastError());
+		lkr_log("スロットを 0x%llx にマップできません (err %lu)", (unsigned long long)v[0], GetLastError());
 		return 1;
 	}
 	void *rpc = rpc_init(sh, (HANDLE)(uintptr_t)v[1], (HANDLE)(uintptr_t)v[2], (HANDLE)(uintptr_t)v[3],
@@ -240,6 +242,15 @@ int main(int argc, char **argv)
 		LK1(__lkl__NR_close, xfd);
 	if (ifd >= 0)
 		LK1(__lkl__NR_close, ifd);
+	if (loaded == -2) {
+		/* i386 の ELF を 64 ビット用の ydkproc で受けた (セッションの最初のプロセスなど。execve なら ydkd が
+		 * ydkproc32.exe を選ぶ): 同じ引数で execve し直し、ydkd に ydkproc32.exe で起動させる (internal/ia32.md) */
+		if (lkr_verbose)
+			lkr_log("i386 の ELF なので ydkproc32 で起動し直します (TEB %p)", (void *)NtCurrentTeb());
+		i64 r = lk_execveat(LKL_AT_FDCWD, lkr_exe, largv, lenvp, 0);
+		lkr_log("i386 の %s を ydkproc32 で起動し直せません (%lld)", lkr_exe, (long long)r);
+		lk_exit(127);
+	}
 	if (loaded < 0)
 		lk_exit(127);
 	trap_init(&img);

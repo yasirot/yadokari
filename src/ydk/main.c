@@ -392,9 +392,12 @@ static void usage(void)
 			"       ydk --list               (ydk.conf の名前と、動いている ydkd)\n"
 			"       ydk [-n 名前] [-u ユーザー] --desktop [xfce|weston|apps]   (デスクトップを Windows に出します)\n"
 			"       ydk [-n 名前] --system [コマンド [引数...]]   (システムディストリ system.img で root として)\n"
-			"       ydk --import 名前 置き場 元 [--size GB] [--vhdx | --dir]   (元: Windows の tar、https://...、docker://イメージ:タグ)\n"
+			"       ydk --import 名前 置き場 元 [--size GB] [--vhdx | --dir]   (元: Windows の tar、https://...、docker://イメージ:タグ。\n"
+			"                 置き場は --install の --location と同じ)\n"
 			"       ydk --install ディストリ [--name 名前] [--location 置き場] [--size GB] [--vhdx | --dir]   (ydk --install --list)\n"
-			"                 (--vhdx: 使った分の大きさになる rootfs.vhdx に。--dir: 置き場\\rootfs のフォルダに展開します)\n"
+			"                 (置き場: D:\\vm\\ubuntu.vhdx のように .img か .vhdx のファイル名ならそのファイルに、フォルダならその中の\n"
+			"                  名前.img に作ります。省くと %%LOCALAPPDATA%%\\ydk\\distros。.vhdx は使った分の大きさになります。\n"
+			"                  --vhdx: フォルダのときに 名前.vhdx に。--dir: 置き場\\rootfs のフォルダに展開します)\n"
 			"       ydk --new-disk ファイル [--size GB]   (ext4 の空のディスク。.vhdx なら使った分の大きさ。ydk.conf の disk = に)\n"
 			"       ydk --unregister 名前 [--yes]   (止めて、イメージと ydk.conf の節を削除します)\n"
 			"設定: %s\n", acp_to_utf8(ydkconf_file()));
@@ -468,6 +471,133 @@ static char **utf8_argv(int argc)
 	return v;
 }
 
+/* Windows のパス (X:\... か X:/...) を Linux のパス (/mnt/x/...) にして o[*ol] から足す。ほか (相対、UNC、X: だけ) は
+ * 変換できない (WSL2 と同じ): -1 */
+static int wslenv_path(char *o, size_t *ol, const char *w, size_t n)
+{
+	if (n < 3 || !((w[0] | 0x20) >= 'a' && (w[0] | 0x20) <= 'z') || w[1] != ':' || (w[2] != '\\' && w[2] != '/'))
+		return -1;
+	*ol += (size_t)sprintf(o + *ol, "/mnt/%c", w[0] | 0x20);
+	for (size_t i = 2; i < n; i++)
+		o[(*ol)++] = w[i] == '\\' ? '/' : w[i];
+	return 0;
+}
+
+/* 変換できなかったパス: UNC のときだけ知らせる (WSL2 と同じ。相対パスと X: だけのものは黙って捨てる) */
+static void wslenv_warn(const char *name, const char *w, size_t n)
+{
+	if (n >= 2 && w[0] == '\\' && w[1] == '\\')
+		fprintf(stderr, "ydk: WSLENV: %s の %.*s を Linux のパスにできません\n", name, (int)n, w);
+}
+
+/*
+ * WSLENV (WSL と同じ形): ':' で区切った「名前[/フラグ]」に挙がった Windows の環境変数を、Linux のコマンドに渡す。
+ * フラグ: p は値を Linux のパスにする、l は ';' 区切りのパスの一覧を 1 つずつ Linux のパスにして ':' でつなぐ、
+ * u は Windows から Linux へだけ、w は Linux から Windows へだけ (ここでは渡さない)。WSLENV そのものも渡す。
+ * Windows に無い変数は空で渡す (WSL2 と同じ)。env の前に足す (-e のほうが後で勝つ)。足した後の数を返す
+ */
+static int wslenv_env(const char **env, int envc, int max)
+{
+	DWORD n = GetEnvironmentVariableW(L"WSLENV", NULL, 0);
+	if (!n)
+		return envc;
+	const char *add[256];
+	int na = 0;
+	char *list = NULL;
+	wchar_t *wl = malloc(n * sizeof *wl);
+	if (wl && GetEnvironmentVariableW(L"WSLENV", wl, n) < n) {
+		int ul = WideCharToMultiByte(CP_UTF8, 0, wl, -1, NULL, 0, NULL, NULL);
+		list = ul > 0 ? malloc(ul) : NULL;
+		if (list && WideCharToMultiByte(CP_UTF8, 0, wl, -1, list, ul, NULL, NULL) == ul) {
+			char *kv = malloc(ul + 7);
+			sprintf(kv, "WSLENV=%s", list);
+			add[na++] = kv;
+		} else {
+			free(list);
+			list = NULL;
+		}
+	}
+	free(wl);
+	for (char *q = list, *next; q && na < max - envc; q = next) {
+		next = strchr(q, ':');
+		if (next)
+			*next++ = 0;
+		char *f = strchr(q, '/');
+		if (f)
+			*f++ = 0;
+		if (!*q || strchr(q, '=') || !_stricmp(q, "WSLENV") || (f && strchr(f, 'w')))
+			continue;
+		int path = f && strchr(f, 'p'), plist = f && strchr(f, 'l');
+		int wn = MultiByteToWideChar(CP_UTF8, 0, q, -1, NULL, 0);
+		wchar_t *wname = wn > 0 ? malloc(wn * sizeof *wname) : NULL;
+		DWORD vn = 0;
+		if (wname && MultiByteToWideChar(CP_UTF8, 0, q, -1, wname, wn) == wn)
+			vn = GetEnvironmentVariableW(wname, NULL, 0);
+		wchar_t *wv = vn ? malloc(vn * sizeof *wv) : NULL;
+		char *v = NULL;
+		if (wv && GetEnvironmentVariableW(wname, wv, vn) < vn) {
+			int ul = WideCharToMultiByte(CP_UTF8, 0, wv, -1, NULL, 0, NULL, NULL);
+			v = ul > 0 ? malloc(ul) : NULL;
+			if (v && WideCharToMultiByte(CP_UTF8, 0, wv, -1, v, ul, NULL, NULL) != ul)
+				free(v), v = NULL;
+		}
+		free(wname), free(wv);
+		if (!v) {
+			/* Windows に無い変数は空で渡す (WSL2 と同じ) */
+			char *kv = malloc(strlen(q) + 2);
+			sprintf(kv, "%s=", q);
+			add[na++] = kv;
+			continue;
+		}
+		/* パスは X: が /mnt/x になって、要素ごとに 4 バイト長くなる */
+		size_t vl = strlen(v), ol = 0, start;
+		char *kv = malloc(strlen(q) + 2 + vl * 5 + 8);
+		ol = start = (size_t)sprintf(kv, "%s=", q);
+		int keep = 1;
+		if (plist) {
+			/* 空の要素と変換できない要素は捨てる。1 つも残らなければ変数ごと渡さない (WSL2 と同じ) */
+			for (char *s = v, *sn; s; s = sn) {
+				sn = strchr(s, ';');
+				size_t sl = sn ? (size_t)(sn - s) : strlen(s);
+				if (sn)
+					sn++;
+				if (!sl)
+					continue;
+				size_t before = ol;
+				if (ol > start)
+					kv[ol++] = ':';
+				if (wslenv_path(kv, &ol, s, sl) < 0) {
+					ol = before;
+					wslenv_warn(q, s, sl);
+				}
+			}
+			keep = ol > start;
+		} else if (path) {
+			if (wslenv_path(kv, &ol, v, vl) < 0) {
+				wslenv_warn(q, v, vl);
+				keep = 0;
+			}
+		} else {
+			memcpy(kv + ol, v, vl);
+			ol += vl;
+		}
+		kv[ol] = 0;
+		free(v);
+		if (keep)
+			add[na++] = kv;
+		else
+			free(kv);
+	}
+	free(list);
+	if (!na)
+		return envc;
+	if (na > max - envc)
+		na = max - envc;
+	memmove(env + na, env, envc * sizeof *env);
+	memcpy(env, add, na * sizeof *env);
+	return envc + na;
+}
+
 /* --unregister: 動いていれば止め、イメージ (と既定の場所のログ) と ydk.conf の [名前] を消す */
 static int unregister(const char *name, int yes)
 {
@@ -515,9 +645,10 @@ static int unregister(const char *name, int yes)
 		char log[MAX_PATH + 8];
 		snprintf(log, sizeof log, "%s.log", img);
 		DeleteFileA(log);
-		/* ydk --import が作ったフォルダなら空になる */
+		/* 前の ydk --import は 置き場\rootfs.img (.vhdx) を作ったので、そのフォルダが空になれば消す。今は 名前.img を
+		 * 使う人のフォルダに置くので、ほかの名前のときはフォルダを残す */
 		char *slash = strrchr(img, '\\');
-		if (slash) {
+		if (slash && (!_stricmp(slash + 1, "rootfs.img") || !_stricmp(slash + 1, "rootfs.vhdx"))) {
 			*slash = 0;
 			RemoveDirectoryA(img);
 		}
@@ -820,6 +951,9 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
+	/* WSLENV に挙がった Windows の環境変数 (-e が後で勝つ) */
+	envc = wslenv_env(env, envc, 256);
+
 	/* ydk.conf の gui = apps: GUI のアプリを VcXsrv (-multiwindow) の窓に出す。DISPLAY と XAUTHORITY を足す
 	 * (-e DISPLAY=... があればそれを使う)。gui = rail: RAIL の Weston と ydkrdp.exe -r を用意する (DISPLAY と
 	 * WAYLAND_DISPLAY は、ソケットがあれば ydkd が付ける)。--system は root の道具を動かすだけなので付けない */
@@ -835,14 +969,14 @@ int main(int argc, char **argv)
 			env[envc++] = gui_x;
 		} else if (!strcmp(gui, "rail")) {
 			if (desktop_rail_ensure(name) != 0)
-				fprintf(stderr, "ydk: gui = rail の Weston を用意できません。GUI のアプリは窓に出ません\n");
+				fprintf(stderr, "ydk: gui = rail の Weston を用意できません。GUI のアプリはウィンドウに出ません\n");
 			else
 				envc = desktop_rail_scale_env(name, env, envc, 256);
 		} else if (desktop_is_win32rail(gui)) {
 			/* HiDPI は Weston がアプリに倍率 (wl_output と wp_fractional_scale_v1) を知らせるので、rail のように GTK と
 			 * Qt の倍率を足さない (足すと 2 重に大きくなる) */
 			if (desktop_win32rail_ensure(name, gui) != 0)
-				fprintf(stderr, "ydk: gui = %s の Weston を用意できません。GUI のアプリは窓に出ません\n", gui);
+				fprintf(stderr, "ydk: gui = %s の Weston を用意できません。GUI のアプリはウィンドウに出ません\n", gui);
 		}
 	}
 
@@ -888,7 +1022,9 @@ int main(int argc, char **argv)
 		SetConsoleCP(CP_UTF8);
 		SetConsoleOutputCP(CP_UTF8);
 		SetConsoleMode(con_in, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT);
-		SetConsoleMode(con_out, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING |
+		/* ENABLE_WRAP_AT_EOL_OUTPUT: 右端で折り返す (Linux の端末の既定の DECAWM。無いと、右端まで書いて折り返しに
+		 * 任せるプログラム (interop の edit.exe など) の 2 行目からが 1 行目に重なって消えた) */
+		SetConsoleMode(con_out, ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING |
 						DISABLE_NEWLINE_AUTO_RETURN);
 		CreateThread(NULL, 0, tty_input, NULL, 0, NULL);
 	} else if (!desktop) { /* --desktop は入力を送らない (すぐ終わる) */

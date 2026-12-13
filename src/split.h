@@ -42,6 +42,15 @@ enum {
 	BK_ENV = 0x600,
 	/* 走査のキャッシュのファイル (src/ydkd/scancache.c)。h[1]、h[2] は ydkproc.exe の版 */
 	BK_SCANFILE = 0x700,
+	/* interop (src/ydkd/interop.c): Windows のプロセスを作る (a[0] flags、a[1] 桁、a[2] 行、a[3] 引数の数、data は
+	 * ix_req の後ろの文字列)。r は番号、h[] はプロセスとパイプ、data は Windows のエラーと pid */
+	BK_INTEROP = 0x800,
+	BK_INTEROP_RESIZE,  /* a[0] 番号、a[1] 桁、a[2] 行 */
+	BK_INTEROP_SIGNAL,  /* a[0] 番号、a[1] シグナル。ジョブを終わらせたら r が 1 */
+	BK_INTEROP_RELEASE, /* a[0] 番号 */
+	/* ydkopen (src/ydkd/open.c): URL かファイルを開く (a[0] 種類、data は文字列)。r は 0 か Linux のエラー (負) か
+	 * Windows のエラー (正) */
+	BK_OPEN = 0x900,
 };
 
 struct bk_slot {

@@ -1,5 +1,5 @@
 # Waydroid を ydk のディストリで動かす入口 (internal/android.md)。中で tools/waydroid の *.sh を ydk で動かす
-#   tools\waydroid\waydroid.ps1 setup     # waydroid init の後に 1 回 (Android の像の手当て)
+#   tools\waydroid\waydroid.ps1 setup     # waydroid init の後に 1 回 (Android のイメージの手当て)
 #   tools\waydroid\waydroid.ps1 start     # 起動して、終わったら画面を出す
 #   tools\waydroid\waydroid.ps1 show      # 画面をもう一度出す
 #   tools\waydroid\waydroid.ps1 logcat    # Android の logcat

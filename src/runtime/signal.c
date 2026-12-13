@@ -22,6 +22,7 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>
+#include <x86intrin.h>
 #include <lkl.h>
 #include "runtime.h"
 
@@ -557,6 +558,242 @@ static void restart_syscall_at(CONTEXT *c, u64 sysnr)
 	c->Rip = t ? t : site;
 }
 
+/* --- i386 のシグナル (internal/ia32.md。Linux の arch/x86/kernel/signal_32.c と同じ形) ------------------------- */
+struct sigcontext_32 {
+	u16 gs, gsh, fs, fsh, es, esh, ds, dsh;
+	u32 di, si, bp, sp, bx, dx, cx, ax;
+	u32 trapno, err, ip;
+	u16 cs, csh;
+	u32 flags, sp_at_signal;
+	u16 ss, ssh;
+	u32 fpstate, oldmask, cr2;
+};
+struct ucontext_ia32 {
+	u32 uc_flags, uc_link;
+	u32 ss_sp;
+	int32_t ss_flags;
+	u32 ss_size;
+	struct sigcontext_32 mc;
+	u64 sigmask;
+} __attribute__((packed));
+struct rt_sigframe_ia32 {
+	u32 pretcode;
+	int32_t sig;
+	u32 pinfo, puc;
+	u8 info[128];
+	struct ucontext_ia32 uc;
+	u8 retcode[8];
+} __attribute__((packed));
+/* SA_SIGINFO の無いハンドラの古い形 (sigreturn 119 で戻る) */
+struct sigframe_ia32 {
+	u32 pretcode;
+	int32_t sig;
+	struct sigcontext_32 sc;
+	u8 fpstate_unused[624];
+	u32 extramask;
+	u8 retcode[8];
+} __attribute__((packed));
+_Static_assert(sizeof(struct sigcontext_32) == 88, "sigcontext_32");
+_Static_assert(sizeof(struct ucontext_ia32) == 116, "ucontext_ia32");
+/* fpstate: 112 バイトの fsave の形 (ここでは 0。magic 0 は「後ろに fxsave あり」) と fxsave の 512 バイト */
+#define FP32_SIZE (112 + 512)
+
+/* x86-64 の siginfo を i386 の形に (共用体の始まりが 16 から 12 に、ポインタと long と clock_t が 4 バイトに) */
+void sig_siginfo_to32(const u8 *si, u8 *o)
+{
+	memset(o, 0, 128);
+	memcpy(o, si, 12);
+	int32_t signo, code;
+	memcpy(&signo, si, 4);
+	memcpy(&code, si + 8, 4);
+	if (code > 0 && (signo == S_SEGV || signo == S_BUS || signo == 4 || signo == 8 || signo == 5)) {
+		memcpy(o + 12, si + 16, 4); /* si_addr */
+	} else if (code > 0 && signo == 17) {
+		memcpy(o + 12, si + 16, 12); /* pid uid status */
+		int32_t ut = (int32_t) * (const i64 *)(si + 32), st = (int32_t) * (const i64 *)(si + 40);
+		memcpy(o + 24, &ut, 4);
+		memcpy(o + 28, &st, 4);
+	} else if (signo == 31 && code == 1) { /* SYS_SECCOMP: call_addr (4 バイト)、syscall、arch */
+		memcpy(o + 12, si + 16, 4);
+		memcpy(o + 16, si + 24, 4);
+		memcpy(o + 20, si + 28, 4);
+	} else if (code > 0 && signo == 29) {
+		int32_t band = (int32_t) * (const i64 *)(si + 16);
+		memcpy(o + 12, &band, 4);
+		memcpy(o + 16, si + 24, 4); /* fd */
+	} else {
+		memcpy(o + 12, si + 16, 12); /* pid uid (tid overrun) と sigval の下位 */
+	}
+}
+
+/* 互換モードのハンドラへ: lkr_sig_tramp と同じくフレームを rsp にコピーし、eax = sig、edx = info、ecx = uc で lretq */
+void lkr_sig_tramp32(void);
+__asm__(".text\n"
+	".globl lkr_sig_tramp32\n"
+	"lkr_sig_tramp32:\n"
+	"	cld\n"
+	"	mov %rsi, %r11\n"
+	"	mov 0(%r11), %rcx\n"
+	"	lea 64(%r11), %rsi\n"
+	"	mov %rsp, %rdi\n"
+	"	rep movsb\n"
+	"	mov 8(%r11), %eax\n"
+	"	mov 16(%r11), %edx\n"
+	"	mov 24(%r11), %ecx\n"
+	"	pushq $0x23\n"
+	"	pushq 32(%r11)\n"
+	"	lretq\n");
+
+static void fill_sc32(struct sigcontext_32 *m, const CONTEXT *c, u64 fpdst, u64 oldmask, int s, const u8 *info)
+{
+	m->gs = 0x63, m->fs = (u16)c->SegFs, m->es = 0x2b, m->ds = 0x2b;
+	m->di = (u32)c->Rdi, m->si = (u32)c->Rsi, m->bp = (u32)c->Rbp, m->sp = (u32)c->Rsp;
+	m->bx = (u32)c->Rbx, m->dx = (u32)c->Rdx, m->cx = (u32)c->Rcx, m->ax = (u32)c->Rax;
+	m->ip = (u32)c->Rip, m->cs = 0x23, m->flags = c->EFlags, m->sp_at_signal = (u32)c->Rsp, m->ss = 0x2b;
+	m->fpstate = (u32)fpdst;
+	m->oldmask = (u32)oldmask;
+	if (s == S_SEGV || s == S_BUS)
+		m->cr2 = (u32) * (const u64 *)(info + 16);
+}
+
+static void setup_frame32(CONTEXT *c, int s, const struct ksa *a, const u8 *info)
+{
+	struct lthread *t = lkr_cur;
+	int rt = (a->flags & 4 /* SA_SIGINFO */) != 0;
+	t->busy = 1;
+	u64 sp = (u32)c->Rsp;
+	int onstack = on_altstack(t, sp);
+	if ((a->flags & SA_ONSTACK) && !(t->altstack.flags & SS_DISABLE) && !onstack) {
+		sp = t->altstack.sp + t->altstack.size;
+		onstack = 1;
+	}
+	sp = (sp - FP32_SIZE) & ~63ull;
+	u64 fpdst = sp;
+	sp -= rt ? sizeof(struct rt_sigframe_ia32) : sizeof(struct sigframe_ia32);
+	sp = ((sp + 4) & ~15ull) - 4; /* ハンドラの入口で (esp + 4) が 16 の倍数 */
+	if (onstack && !on_altstack(t, sp))
+		lk_sigexit(S_SEGV);
+	struct sigtramp *tr = &t->tramp;
+	u8 *fp = tr->buf + (fpdst - sp);
+	memset(tr->buf, 0, fpdst + FP32_SIZE - sp);
+	u64 oldmask = t->saved_valid ? t->saved_mask : t->blocked;
+	t->saved_valid = 0;
+	u32 pinfo = 0, puc = 0;
+	if (rt) {
+		struct rt_sigframe_ia32 *f = (struct rt_sigframe_ia32 *)tr->buf;
+		/* retcode (movl $173,%eax; int $0x80) は gdb などが見る印として置くだけ */
+		f->retcode[0] = 0xb8;
+		f->retcode[1] = 173;
+		f->retcode[5] = 0xcd;
+		f->retcode[6] = 0x80;
+		/* sa_restorer が無ければ vDSO の __kernel_rt_sigreturn (Linux の i386 と同じ。glibc は vDSO があると付けない) */
+		f->pretcode = (a->flags & SA_RESTORER) ? (u32)a->restorer : (u32)ia32_vdso_base() + 0x800 + 0x110;
+		f->sig = s;
+		f->pinfo = pinfo = (u32)(sp + offsetof(struct rt_sigframe_ia32, info));
+		f->puc = puc = (u32)(sp + offsetof(struct rt_sigframe_ia32, uc));
+		sig_siginfo_to32(info, f->info);
+		f->uc.ss_sp = (u32)t->altstack.sp;
+		f->uc.ss_flags = on_altstack(t, (u32)c->Rsp) ? SS_ONSTACK : (int32_t)t->altstack.flags;
+		f->uc.ss_size = (u32)t->altstack.size;
+		struct sigcontext_32 m;
+		memset(&m, 0, sizeof m);
+		fill_sc32(&m, c, fpdst, oldmask, s, info);
+		memcpy(&f->uc.mc, &m, sizeof m);
+		f->uc.sigmask = oldmask;
+	} else {
+		/* 古い形: popl %eax; movl $119,%eax; int $0x80 */
+		struct sigframe_ia32 *f = (struct sigframe_ia32 *)tr->buf;
+		f->retcode[0] = 0x58;
+		f->retcode[1] = 0xb8;
+		f->retcode[2] = 119;
+		f->retcode[6] = 0xcd;
+		f->retcode[7] = 0x80;
+		f->pretcode = (a->flags & SA_RESTORER) ? (u32)a->restorer : (u32)ia32_vdso_base() + 0x800 + 0x100;
+		f->sig = s;
+		struct sigcontext_32 m;
+		memset(&m, 0, sizeof m);
+		fill_sc32(&m, c, fpdst, oldmask, s, info);
+		memcpy(&f->sc, &m, sizeof m);
+		f->extramask = (u32)(oldmask >> 32);
+	}
+	memcpy(fp + 112, &c->FltSave, 512);
+	t->busy = 0;
+
+	u64 nb = t->blocked | a->mask;
+	if (!(a->flags & SA_NODEFER))
+		nb |= BIT(s);
+	set_blocked(nb);
+	if (a->flags & SA_RESETHAND) {
+		AcquireSRWLockExclusive(&act_lock);
+		if (act[s].handler == a->handler) {
+			act[s].handler = H_DFL;
+			act[s].flags &= ~SA_RESETHAND;
+		}
+		ReleaseSRWLockExclusive(&act_lock);
+		mirror_action(s);
+	}
+	tr->len = fpdst + FP32_SIZE - sp;
+	tr->rdi = (u64)s;
+	tr->rsi = pinfo;
+	tr->rdx = puc;
+	tr->handler = (u32)a->handler;
+	c->Rsp = sp;
+	c->Rip = (u64)lkr_sig_tramp32;
+	c->SegCs = 0x33; /* スタブは 64 ビット (ia32_fix_resume に触らせない) */
+	c->Rsi = (u64)tr;
+	c->EFlags &= ~(0x400ull | 0x100ull | 0x40000ull);
+	c->MxCsr = 0x1f80;
+	c->FltSave.MxCsr = 0x1f80;
+	c->FltSave.ControlWord = 0x37f;
+}
+
+/* sigcontext_32 から戻す */
+static void restore_sc32(CONTEXT *c, const struct sigcontext_32 *m)
+{
+	c->Rdi = m->di, c->Rsi = m->si, c->Rbp = m->bp, c->Rsp = m->sp;
+	c->Rbx = m->bx, c->Rdx = m->dx, c->Rcx = m->cx, c->Rax = m->ax;
+	c->Rip = m->ip;
+	c->SegCs = 0x23;
+	const u64 user = 0x0cd5ull | 0x40000ull;
+	c->EFlags = (c->EFlags & ~user) | (m->flags & user);
+	if (m->fpstate) {
+		u8 fx[512];
+		if (uc_copy(fx, (void *)(uintptr_t)(m->fpstate + 112), sizeof fx) >= 0) {
+			memcpy(&c->FltSave, fx, 512);
+			c->MxCsr = c->FltSave.MxCsr;
+		}
+	}
+}
+
+/* i386 の sigreturn (119、古い形): __restore が popl %eax をした後なので、フレームは esp - 8 */
+void sig_sigreturn32_old(CONTEXT *c)
+{
+	struct sigframe_ia32 f;
+	if (uc_copy(&f, (void *)(uintptr_t)((u32)c->Rsp - 8), sizeof f) < 0) {
+		lkr_log("i386: sigreturn のフレームを読めません (esp 0x%llx)", (unsigned long long)c->Rsp);
+		lk_sigexit(S_SEGV);
+	}
+	struct sigcontext_32 m;
+	memcpy(&m, &f.sc, sizeof m);
+	restore_sc32(c, &m);
+	set_blocked((u64)m.oldmask | (u64)f.extramask << 32);
+	sig_deliver(c, 0, 0);
+}
+/* i386 の rt_sigreturn: esp はハンドラの ret で pretcode を外した後 (フレームの 4 バイト先) */
+void sig_sigreturn32(CONTEXT *c)
+{
+	struct rt_sigframe_ia32 f;
+	if (uc_copy(&f, (void *)(uintptr_t)((u32)c->Rsp - 4), sizeof f) < 0) {
+		lkr_log("i386: rt_sigreturn のフレームを読めません (esp 0x%llx)", (unsigned long long)c->Rsp);
+		lk_sigexit(S_SEGV);
+	}
+	struct sigcontext_32 m;
+	memcpy(&m, &f.uc.mc, sizeof m);
+	restore_sc32(c, &m);
+	set_blocked(f.uc.sigmask);
+	sig_deliver(c, 0, 0);
+}
+
 /* シグナル s のハンドラを呼ぶように c を書き換える。from_syscall なら中断された syscall の再実行を決める */
 static void setup_frame(CONTEXT *c, int s, const struct ksa *a, const u8 *info, int from_syscall, u64 sysnr)
 {
@@ -570,6 +807,10 @@ static void setup_frame(CONTEXT *c, int s, const struct ksa *a, const u8 *info, 
 			/* ハンドラから戻ったら syscall をやり直す */
 			restart_syscall_at(c, sysnr);
 		}
+	}
+	if (c->SegCs == 0x23) {
+		setup_frame32(c, s, a, info);
+		return;
 	}
 	if (!(a->flags & SA_RESTORER)) {
 		lkr_log("シグナル %d のハンドラに sa_restorer がありません", s);
@@ -768,7 +1009,7 @@ void sig_seccomp_trap(u64 nr, u32 data, u64 ip)
 	*(int32_t *)(info + 8) = 1;            /* SYS_SECCOMP */
 	*(u64 *)(info + 16) = ip;               /* si_call_addr: syscall 命令の次 */
 	*(int32_t *)(info + 24) = (int32_t)nr;  /* si_syscall */
-	*(u32 *)(info + 28) = 0xc000003eu;      /* si_arch: AUDIT_ARCH_X86_64 */
+	*(u32 *)(info + 28) = lkr_ia32 ? 0x40000003u : 0xc000003eu; /* si_arch: AUDIT_ARCH_I386 / X86_64 */
 	t->pending |= BIT(S_SYS);
 }
 
@@ -789,6 +1030,7 @@ void sig_async_restore(CONTEXT *c)
 	c->Rsp = a->Rsp;
 	c->Rip = a->Rip;
 	c->EFlags = a->EFlags;
+	c->SegCs = a->SegCs; /* i386 のプログラムなら互換モード (0x23) に戻る (ia32_fix_resume) */
 	t->async_pending = 0;
 }
 
@@ -833,7 +1075,9 @@ static int try_interrupt(struct lthread *t)
 	 * is_linux_code はそれを Linux のコードと見て、向け直しが rsp を処理用のスタックの上端にし、使っている途中の
 	 * フレームを上書きして ydkproc が落ちていた (QEMU を起動すると、スタックの上の番地を実行して SIGSEGV)
 	 */
-	if (GetThreadContext(t->handle, &ctx) && is_linux_code(ctx.Rip) &&
+	/* i386 のプログラムは互換モード (cs 0x23) のときだけ。vDSO のページの 64 ビットのスタブ (ia32.c) も「イメージでない実行の
+	 * ページ」なので、そこで止めると 64 ビットの文脈を i386 のハンドラのフレームにしてしまう */
+	if (GetThreadContext(t->handle, &ctx) && is_linux_code(ctx.Rip) && (!lkr_ia32 || ctx.SegCs == 0x23) &&
 	    !(t->kstack && ctx.Rsp >= (u64)t->kstack && ctx.Rsp < (u64)t->kstack + KSTACK_SIZE)) {
 		static int warned;
 		if (t->async_pending && !warned++)
@@ -841,6 +1085,7 @@ static int try_interrupt(struct lthread *t)
 		t->async_ctx = ctx;
 		t->async_pending = 1;
 		ctx.Rip = (u64)lkr_async_sigtrap;
+		ctx.SegCs = 0x33; /* i386 のプログラムでも向け先は 64 ビット (元の cs は async_ctx にある) */
 		/* VEH (Windows が積む例外の記録を含む) は処理用のスタックで動かす。無ければ red zone の下。
 		 * 元の rsp は async_ctx にある */
 		if (t->kstack)
@@ -870,10 +1115,14 @@ static int queued(struct lthread *t)
 #define MON_MAX 16
 struct mon {
 	struct mon *next;
-	HANDLE go;     /* t が決まった */
+	HANDLE go;     /* t が決まった (眠っているときだけ鳴らす) */
 	HANDLE parked; /* t を手放した (sig_monitor_stop が待つ) */
 	struct lthread *volatile t;
+	volatile LONG sleeping; /* go で眠っている (sig_monitor_start が見る) */
+	volatile LONG quit;     /* 使い回さずに終わる */
 };
+/* 手放した後に次のスレッドを回って待つ長さ (TSC のサイクル。3GHz で約 50µs。thread.c の WORKER_SPIN と同じ考え) */
+#define MON_SPIN 150000ull
 static struct mon *mon_idle;
 static int mon_n;
 static SRWLOCK mon_lock = SRWLOCK_INIT;
@@ -890,7 +1139,19 @@ static DWORD WINAPI sig_thread(void *arg)
 		lk_thread_attach(NULL);
 		m->t = NULL;
 		SetEvent(m->parked);
-		if (WaitForSingleObject(m->go, INFINITE) != WAIT_OBJECT_0 || !m->t)
+		/* 次のスレッドを少し回って待ち、来なければ眠る。sig_monitor_start は t を書いてから sleeping を見る */
+		struct lthread *n = NULL;
+		for (u64 t0 = __rdtsc(); !(n = __atomic_load_n(&m->t, __ATOMIC_ACQUIRE)) && !m->quit && __rdtsc() - t0 < MON_SPIN;)
+			_mm_pause();
+		while (!n && !m->quit) {
+			__atomic_store_n(&m->sleeping, 1, __ATOMIC_SEQ_CST);
+			if (!(n = __atomic_load_n(&m->t, __ATOMIC_SEQ_CST)) && !m->quit &&
+			    WaitForSingleObject(m->go, INFINITE) != WAIT_OBJECT_0)
+				break;
+			__atomic_store_n(&m->sleeping, 0, __ATOMIC_SEQ_CST);
+			n = __atomic_load_n(&m->t, __ATOMIC_SEQ_CST);
+		}
+		if (!n)
 			break;
 	}
 	CloseHandle(m->go);
@@ -958,9 +1219,10 @@ void sig_monitor_start(struct lthread *t)
 	}
 	ReleaseSRWLockExclusive(&mon_lock);
 	if (m) {
-		m->t = t;
 		t->monitor = m;
-		SetEvent(m->go);
+		__atomic_store_n(&m->t, t, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&m->sleeping, __ATOMIC_SEQ_CST))
+			SetEvent(m->go);
 		return;
 	}
 	m = calloc(1, sizeof *m);
@@ -969,7 +1231,9 @@ void sig_monitor_start(struct lthread *t)
 	m->go = CreateEventA(NULL, FALSE, FALSE, NULL);
 	m->parked = CreateEventA(NULL, FALSE, FALSE, NULL);
 	m->t = t;
-	HANDLE h = m->go && m->parked ? CreateThread(NULL, 64 << 10, sig_thread, m, 0, NULL) : NULL;
+	/* スタックは予約だけを指定し、使う分だけ Windows がガードページで伸ばす (Linux のスレッドごとにあるので、64KB を
+	 * コミットすると Waydroid のスレッド 2000 本あまりで 150MB ほどになっていた) */
+	HANDLE h = m->go && m->parked ? CreateThread(NULL, 256 << 10, sig_thread, m, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL) : NULL;
 	if (!h) {
 		if (m->go)
 			CloseHandle(m->go);
@@ -985,13 +1249,28 @@ void sig_monitor_start(struct lthread *t)
 	t->monitor = m;
 }
 
+/*
+ * 終わるスレッドは、止めるように知らせてから (sig_monitor_stop_begin) LKL の exit を往復し、通信路を閉じる前に
+ * sig_monitor_stop で手放したのを待つ。前は知らせてすぐ待っていて、監視スレッドを起こして手放したと知らされるまでの
+ * 2 回の起こしの間 (10µs ほど) 何もしていなかった。往復の間に監視スレッドは手放し終えている
+ */
+void sig_monitor_stop_begin(struct lthread *t)
+{
+	if (!t->monitor)
+		return;
+	t->exiting = 1;
+	SetEvent(t->sig_evt);
+}
+
 void sig_monitor_stop(struct lthread *t)
 {
 	struct mon *m = t->monitor;
 	if (!m)
 		return;
-	t->exiting = 1;
-	SetEvent(t->sig_evt);
+	if (!t->exiting) {
+		t->exiting = 1;
+		SetEvent(t->sig_evt);
+	}
 	WaitForSingleObject(m->parked, INFINITE); /* もう t を触らない */
 	t->monitor = NULL;
 	AcquireSRWLockExclusive(&mon_lock);
@@ -1002,8 +1281,10 @@ void sig_monitor_stop(struct lthread *t)
 		mon_n++;
 	}
 	ReleaseSRWLockExclusive(&mon_lock);
-	if (!keep)
-		SetEvent(m->go); /* t が NULL のまま起こすと終わる */
+	if (!keep) {
+		__atomic_store_n(&m->quit, 1, __ATOMIC_SEQ_CST); /* t が NULL のまま起こすと終わる */
+		SetEvent(m->go);
+	}
 }
 
 void sig_after_fork(void)

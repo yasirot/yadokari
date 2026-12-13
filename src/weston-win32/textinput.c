@@ -478,7 +478,7 @@ static void nest_get_input(struct wl_client *client, struct wl_resource *resourc
 	uid_t u;
 	gid_t g;
 	wl_client_get_credentials(rel, &p, &u, &g);
-	weston_log("win32: 入れ子のコンポジタ (pid %d) の窓に IME を付けられるようにしました (ydk_nest_v1)\n", (int)p);
+	weston_log("win32: 入れ子のコンポジタ (pid %d) のウィンドウに IME を付けられるようにしました (ydk_nest_v1)\n", (int)p);
 	ti_add(ti, t);
 }
 

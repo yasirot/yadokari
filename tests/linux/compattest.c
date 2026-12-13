@@ -199,17 +199,25 @@ static void poll_widths(void)
 	close(p[1]);
 }
 
-/* 古い getdents (x86-64 の 78)。名前と d_type の位置が getdents64 と違う */
+/* 古い getdents (x86-64 の 78、i386 の 141)。名前と d_type の位置が getdents64 と違う。d_ino と d_off は long なので、
+ * reclen と名前の位置は x86-64 で 16 と 18、i386 で 8 と 10 */
 static void old_getdents(void)
 {
+#ifdef __i386__
+	enum { RL = 8, NM = 10 };
+#else
+	enum { RL = 16, NM = 18 };
+#endif
 	int fd = open("/", O_RDONLY | O_DIRECTORY);
 	char buf[4096];
 	long n = syscall(SYS_getdents, fd, buf, sizeof buf);
 	int found = 0;
 	for (long pos = 0; n > 0 && pos < n;) {
 		unsigned short reclen;
-		memcpy(&reclen, buf + pos + 16, 2);
-		if (!strcmp(buf + pos + 18, "etc") && buf[pos + reclen - 1] == DT_DIR)
+		memcpy(&reclen, buf + pos + RL, 2);
+		if (!reclen)
+			break;
+		if (!strcmp(buf + pos + NM, "etc") && buf[pos + reclen - 1] == DT_DIR)
 			found = 1;
 		pos += reclen;
 	}

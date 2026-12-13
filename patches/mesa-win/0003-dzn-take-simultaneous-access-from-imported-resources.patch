@@ -1,0 +1,30 @@
+dzn: take simultaneous access from imported image resources
+
+When an image is bound to memory imported from a D3D12 resource (a
+dedicated import through an NT handle), dzn uses that resource as the
+image but keeps the description it built from VkImageCreateInfo. If the
+exporter created the resource with
+D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, dzn still records texture
+barriers with layouts such as D3D12_BARRIER_LAYOUT_RENDER_TARGET, which
+are invalid for such resources, and ID3D12GraphicsCommandList::Close
+fails (vkEndCommandBuffer returns VK_ERROR_OUT_OF_HOST_MEMORY).
+
+Copy the flag from the imported resource, so the existing simultaneous
+access paths keep the layout COMMON.
+
+yadokari's 32-bit Vulkan bridge imports Android's window buffers this way
+(VK_ANDROID_native_buffer, internal/vk32.md).
+diff --git a/src/microsoft/vulkan/dzn_image.c b/src/microsoft/vulkan/dzn_image.c
+index e20849e..5a5a072 100644
+--- a/src/microsoft/vulkan/dzn_image.c
++++ b/src/microsoft/vulkan/dzn_image.c
+@@ -819,6 +819,9 @@ dzn_BindImageMemory2(VkDevice dev,
+          assert(pBindInfos[i].memoryOffset == 0);
+          image->res = mem->dedicated_res;
+          ID3D12Resource_AddRef(image->res);
++         /* An imported resource created with simultaneous access always uses the COMMON layout. */
++         D3D12_RESOURCE_DESC rdesc = dzn_ID3D12Resource_GetDesc(image->res);
++         image->desc.Flags |= rdesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+       } else if (device->dev10 && image->castable_format_count > 0) {
+          D3D12_RESOURCE_DESC1 desc = {
+             .Dimension = image->desc.Dimension,

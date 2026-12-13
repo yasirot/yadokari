@@ -30,7 +30,7 @@ static uint32_t mm_used[MM_PAGES / 32], mm_head[MM_PAGES / 32];
 #define SETB(a, i) ((a)[(i) / 32] |= 1u << ((i) % 32))
 #define CLRB(a, i) ((a)[(i) / 32] &= ~(1u << ((i) % 32)))
 
-/* lkl.dll の像の範囲。関数の番地は exe の中の取り込みの飛び先になるので、lkl.dll の変数 (auto-import) で調べる */
+/* lkl.dll のイメージの範囲。関数の番地は exe の中の取り込みの飛び先になるので、lkl.dll の変数 (auto-import) で調べる */
 static int dll_range(uintptr_t *lo, uintptr_t *hi)
 {
 	MEMORY_BASIC_INFORMATION mbi;

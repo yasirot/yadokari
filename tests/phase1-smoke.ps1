@@ -58,7 +58,7 @@ if ($Exe -notmatch 'ydkrun') {
 	Set-Content -LiteralPath "$hfs\sub\日本語.txt" -Value 'nihongo' -Encoding utf8NoBOM
 	$cases += , @('/usr/bin/bash', (& $tolx ([System.IO.Path]::GetFullPath("$PSScriptRoot\..\tests\hostfs\hostfstest.sh"))), (& $tolx $hfs))
 	# Phase 4 から足したテスト (tests/linux/build-tests.sh が build/tests に作る。hostfs から動かす)
-	foreach ($t in @('clocktest', 'clocktest-dyn', 'ptracetest', 'ptracetest-dyn', 'nstest', 'nstest-dyn', 'compattest', 'compattest-dyn', 'exectest', 'exectest-dyn', 'phmaptest', 'phmaptest-dyn', 'phhinttest', 'phhinttest-dyn', 'sigregtest', 'memfdtest', 'tunaddrtest', 'looptest', 'bindertest', 'pvmtest', 'pvmtest-dyn', 'segmaptest', 'segmaptest-dyn')) {
+	foreach ($t in @('clocktest', 'clocktest-dyn', 'ptracetest', 'ptracetest-dyn', 'nstest', 'nstest-dyn', 'compattest', 'compattest-dyn', 'exectest', 'exectest-dyn', 'phmaptest', 'phmaptest-dyn', 'phhinttest', 'phhinttest-dyn', 'sigregtest', 'memfdtest', 'tunaddrtest', 'looptest', 'bindertest', 'pvmtest', 'pvmtest-dyn', 'segmaptest', 'segmaptest-dyn', 'thrstress')) {
 		if (Test-Path (Join-Path $bt $t)) { $cases += , @((& $tolx (Join-Path $bt $t))) }
 	}
 }

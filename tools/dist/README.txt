@@ -8,16 +8,21 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
   ydk.exe       使う側のコマンド (wsl.exe に当たるもの)
   ydkd.exe      LKL を動かす常駐のプロセス (ydk が要るときに起動する)
   ydkproc.exe   Linux のプログラム 1 つにつき 1 つ動く
-  ydkrdp.exe    ydk --desktop weston の窓と、gui = rail のアプリの窓 (Windows の RDP の部品を使う。
+  ydkproc32.exe 32 ビット (i386) の Linux のプログラムを動かすもの (ydkproc.exe と同じ中身)
+  ydkrdp.exe    ydk --desktop weston のウィンドウと、gui = rail のアプリのウィンドウ (Windows の RDP の部品を使う。
                 gui = win32-rail では使わない)
   lkl.dll       Linux のカーネル (LKL)
   libslirp-0.dll ほか 4 つ   ydk.conf の net = true (Docker のコンテナが外に出る道) で使う
   system.img    システムディストリ (音、Weston、ydk --install の道具。読み取り専用)
+  waydroid\     Waydroid の GPU の道の部品 (ydk.conf の native_gpu = true のとき)。vendor は ydkd が Waydroid に置く
+                Android の Mesa と 32 ビットの Vulkan の部品、vk32 は 32 ビットのアプリの GPU に使う dzn (Mesa)
+                ydk-waydroid.tar.gz は Waydroid を入れる一式、*.ps1 は下の 2 つの bat の中身 (下の「Waydroid」)
+  waydroid_install.bat、waydroid.bat   Waydroid (Android) を入れる・動かす
   linux-headers-<版>_amd64.deb   外部のカーネルモジュールをビルドするもの (要る人だけディストリに入れる。下)
   ydk.conf.sample   ydk.conf の見本
-  licenses\     LICENSE (MIT。yadokari)、GPL-2.0.txt (LKL。lkl.dll、ydkd.exe、ydkproc.exe が従う)、
+  licenses\     LICENSE (MIT。yadokari)、GPL-2.0.txt (LKL。lkl.dll、ydkd.exe、ydkproc.exe、ydkproc32.exe が従う)、
                 NOTICE.md (どのファイルがどのライセンスか)、同梱の DLL のライセンス、system.img の中の
-                アプリ単位の窓の Weston (ydkg-rail-*。weston-mirror、FreeRDP-mirror、wslg)
+                アプリ単位のウィンドウの Weston (ydkg-rail-*。weston-mirror、FreeRDP-mirror、wslg)
 
 すべて同じフォルダに置いたまま使う (ydk.exe は隣の ydkd.exe と system.img を使う)。
 
@@ -44,19 +49,19 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
                                      (--dir を付けると、イメージでなく 置き場\rootfs のフォルダに展開する)
   ydk --unregister 名前              消す (イメージと ydk.conf の節)
   ydk --system コマンド              システムディストリで root として動かす
-  ydk --desktop weston               Weston のデスクトップを窓に出す (ydkrdp.exe)
+  ydk --desktop weston               Weston のデスクトップをウィンドウに出す (ydkrdp.exe)
                                      (最初の証明書の警告は「今後確認しない」に印を付けて「はい」)
-  ydk.conf の節に gui = rail         Linux の GUI のアプリの窓を 1 枚ずつ Windows の窓に出す (WSLg と同じ形。試作)
-  ydk.conf の節に gui = win32-rail   同じく窓を 1 枚ずつ出すが、RDP を通さず Weston が Windows の窓を直接作る (試作。
+  ydk.conf の節に gui = rail         Linux の GUI のアプリのウィンドウを 1 枚ずつ Windows のウィンドウに出す (WSLg と同じ形。試作)
+  ydk.conf の節に gui = win32-rail   同じくウィンドウを 1 枚ずつ出すが、RDP を通さず Weston が Windows のウィンドウを直接作る (試作。
                                      X のアプリは uid 1000 のユーザーで動かす。クリップボードの文字は Windows と
                                      やり取りする。GTK や Firefox の入力欄で Windows の IME を使う形を入れた
                                      (まだ試している途中))
-  ydk.conf の節に gui = win32-gpu-rail  win32-rail と同じで、Weston が窓の絵を DirectComposition (GPU) で出す
+  ydk.conf の節に gui = win32-gpu-rail  win32-rail と同じで、Weston がウィンドウの絵を DirectComposition (GPU) で出す
                                      (試作。絵が正しく出るかと速さは確かめている途中)
-  ydk.conf の節に gui-scale = 100    win32-rail と win32-gpu-rail は、窓のあるモニターの Windows の表示倍率に合わせて
+  ydk.conf の節に gui-scale = 100    win32-rail と win32-gpu-rail は、ウィンドウのあるモニターの Windows の表示スケールに合わせて
                                      アプリに大きく描かせる (foot や GTK 4 はくっきり、X のアプリは広げるのでぼやける)。
                                      auto (既定) か 100〜500 の % (どのモニターもその倍率)。100 にすると倍率 1 で描く。
-                                     変えたら ydk --shutdown。モニターの抜き差しや表示倍率の変更の後も ydk --shutdown
+                                     変えたら ydk --shutdown。モニターの抜き差しや表示スケールの変更の後も ydk --shutdown
   読み戻さない Mesa (system.img の中)  win32-gpu-rail で、OpenGL (EGL) の Wayland のアプリの絵を CPU に読み戻さずに
                                      Weston に渡す (試作。ディストリの Mesa は替えず、選んだアプリだけ)。
                                      ydk.conf の節に次の 1 行を足すと、そのディストリのアプリが使う
@@ -80,11 +85,39 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
        sudo apt install /mnt/c/Users/<名前>/Downloads/linux-headers-$(uname -r)_amd64.deb
        make -C /lib/modules/$(uname -r)/build M=$PWD
   新しい版にしたら、新しい .deb を入れ直す (DKMS のモジュールはそのとき作り直される)。ディストリの .ko は読めない
-- Linux のプロセスは閉じ込めて動かす (Windows のファイル、レジストリ、ほかのプロセス、クリップボード、画面に直接は
-  届かない。Windows のファイルは /mnt/c などから使う)。閉じ込めないなら ydk.conf の節に sandbox = false
+- Linux のプロセスはサンドボックスに入れて動かす (Windows のファイル、レジストリ、ほかのプロセス、クリップボード、画面に直接は
+  届かない。Windows のファイルは /mnt/c などから使う)。サンドボックスに入れないなら ydk.conf の節に sandbox = false
 
+■ Waydroid (Android)
+
+1. 入れる (1 回。既定のディストリに入れる。別のディストリなら waydroid_install.bat 名前)
+
+     waydroid_install.bat
+
+   ディストリが Ubuntu か Debian かを確かめ、変える内容を見せて聞いてから、%USERPROFILE%\.ydk.conf のその節を
+   net = true、gpu = true、native_gpu = true、gui = win32-gpu-rail、memory-max = 8G にし (.ydk.conf.bak に控える)、
+   中に Waydroid と Android のイメージ (約 1GB) を入れる。数分かかる。
+
+   - native_gpu = true は Android を GPU で描くためのもので、このディストリの Linux のプログラムが Windows の
+     d3d12.dll を直接呼べるようになり、サンドボックスが少し緩くなる。外すと (.ydk.conf から消す) ソフトウェアで描く
+   - gui = win32-gpu-rail で、このディストリの GUI のアプリのウィンドウも GPU で出す形になる
+
+2. 使う
+
+     waydroid.bat                     起動して Android の画面を出す (初回は数分)
+     waydroid.bat compile             最初に 1 回。アプリを AOT でコンパイルして速くする
+     waydroid.bat install C:\path\to\app.apk   アプリを入れる (動いているときに)
+     waydroid.bat show                ウィンドウを閉じた後にもう一度出す
+     waydroid.bat stop                止める (Android を止めてからディストリも止める)
+
+   既定のディストリでなければ waydroid.bat -n 名前 ...。32 ビットのアプリも動く。Play ストアは使えない
+   (Google のアプリ入りのイメージは、ディストリの中で /tmp/ydk-waydroid/install.sh --gapps)。Android は 2〜3GB の
+   メモリを使う。
+
+   手で入れるときは waydroid\ydk-waydroid.tar.gz を一時フォルダにコピーし (ydk.exe のフォルダは Linux から見えない)、
+   ディストリの中で root で tar xzf して install.sh を動かす。
 ■ 気をつけること
 
 - system.img は 2GB (中身は 600MB ほど)。zip から出すと 2GB を使う
 - 新しい版にするときは、exe と system.img を全部入れ替える (ydk.exe と system.img の版が違うと動かないことがある)
-- まだ試作。ydk.conf のキーは ydk.conf.sample に説明がある。仕組みと守りは、ソースの README.md と docs\ の文書
+- まだ試作。ydk.conf のキーは ydk.conf.sample に説明がある。仕組みとセキュリティは、ソースの README.md と docs\ の文書

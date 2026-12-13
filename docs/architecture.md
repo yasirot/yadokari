@@ -58,7 +58,7 @@ flowchart TB
 
   subgraph srv["ydkd.exe"]
     st["サーバースレッド<br/>Linux のスレッド<br/>ごとに 1 つ"]
-    mgr["スロットと区画の管理<br/>予備の ydkproc<br/>走査のキャッシュ<br/>セッション<br/>コンソール ⇄ pty の中継"]
+    mgr["スロットとセクションの管理<br/>予備の ydkproc<br/>スキャンのキャッシュ<br/>セッション<br/>コンソール ⇄ pty の中継"]
     subgraph lkl["LKL（Linux カーネル）"]
       task["プロセス、スレッド<br/>シグナル、ptrace<br/>名前空間、cgroup"]
       vfs["VFS<br/>ext4、hostfs、proc<br/>sysfs、devpts、ramfs"]
@@ -83,7 +83,7 @@ flowchart TB
 
 ydkd は ydk.conf の名前ごとに 1 つ動く。一時実行（最初のプロセスが終わると全体が終わる）と、常駐（`ydkd serve`）の
 2 通りがある。LKL は Linux 6.12 を nommu、CPU 1 つで動かしている。ydk.conf の `split = true` では、LKL を動かす側を
-別の ydkd.exe に分けて閉じ込め、Windows に触る操作は仲介役（broker）の ydkd が行う（[ydkd-split.md](ydkd-split.md)）。
+別の ydkd.exe に分けてサンドボックスに入れ、Windows に触る操作は仲介役（broker）の ydkd が行う（[ydkd-split.md](ydkd-split.md)）。
 
 | 部品 | 役目 | ソース |
 |---|---|---|
@@ -106,7 +106,7 @@ Linux のプログラムの `syscall` 命令をそのまま実行すると、NT 
 flowchart TD
   code["Linux のコードの syscall 命令<br/>（読み込み時に書き換え済み）"]
   code --> q{"直前の 1〜2 命令を<br/>トランポリンへコピーできたか"}
-  q -- "はい：速い経路" --> tr["jmp でトランポリンへ<br/>コピーした命令を実行"]
+  q -- "はい：ファストパス" --> tr["jmp でトランポリンへ<br/>コピーした命令を実行"]
   q -- "いいえ" --> i3["int3 → VEH（例外ハンドラ）<br/>CONTEXT から番号と引数を取る"]
   tr --> chk{"rax が<br/>rt_sigreturn か"}
   chk -- "はい" --> i3
@@ -116,31 +116,31 @@ flowchart TD
   sys --> local{"ydkproc の中で済むか"}
   local -- "mmap、brk、mprotect、arch_prctl、<br/>プロセス内の futex、時計、getpid など" --> back
   local -- "それ以外" --> mar["marshal.c<br/>ポインタの先をスロットのデータ部にコピー<br/>不正なポインタは EFAULT（ucopy.c）"]
-  mar --> rpc["rpc.c<br/>ydkd との往復（下の図）"]
+  mar --> rpc["rpc.c<br/>ydkd とのラウンドトリップ（下の図）"]
   rpc --> back["出力を Linux 側へ書き戻し、<br/>レジスタを戻して syscall 命令の次へ"]
 ```
 
 - **書き換え**: 自前の命令長デコーダ（`src/runtime/x86dec.c`）で実行できる範囲を先頭からたどり、命令の境界にある
-  `0f 05` を探す（走査）。ld.so が共有ライブラリを `mmap(PROT_EXEC)` したときも同じように書き換える。走査の結果は
+  `0f 05` を探す（スキャン）。ld.so が共有ライブラリを `mmap(PROT_EXEC)` したときも同じように書き換える。スキャンの結果は
   ydkd がファイルごとに覚え（`scancache.c`。常駐ならディスクにも残す）、2 回目からはデコードを省く
-- **速い経路**: 直前の 1〜2 命令が別の番地へコピーできて、合わせて 5 バイト以上あれば、それをトランポリンにコピーして
+- **ファストパス**: 直前の 1〜2 命令が別の番地へコピーできて、合わせて 5 バイト以上あれば、それをトランポリンにコピーして
   `jmp` にする。ld.so では 55 個のうち 54 個、libc では 565 個のうち 558 個がこの経路に乗る。残りは int3 の経路を通る。
   Linux のスタックには何も積まず、TEB の TLS の枠にある処理用のスタックに移ってから動く（Go のゴルーチンのスタックは
   下端に余裕が無い）。レジスタを全部入れ替える rt_sigreturn だけは int3 の経路に回す。clone、clone3、vfork は、子の
-  レジスタを作る CONTEXT を速い経路の中で組み立てる（`fast.c` の `lkr_fast_syscall`）
+  レジスタを作る CONTEXT をファストパスの中で組み立てる（`fast.c` の `lkr_fast_syscall`）
 - **seccomp**: アプリが入れたフィルタ（classic BPF）は、`sys.c` の `sys_call` が syscall の入口ごとに ydkproc の中で
   評価する（`seccomp.c`。ptrace の入口の報告の後）。LKL は asm-generic の番号で syscall を受け、ydkproc の中で済む
   syscall は LKL を通らないので、x86-64 の番号で書いたフィルタは LKL では評価できない。TRAP の SIGSYS は、syscall から
-  戻るところ（速い経路は `lkr_fast_sigtrap`）で rax を syscall の番号にして配送する。フィルタはスレッドごとに持ち、
+  戻るところ（ファストパスは `lkr_fast_sigtrap`）で rax を syscall の番号にして配送する。フィルタはスレッドごとに持ち、
   execve の先には ydkd がスロットの開始情報の後ろに置いて渡す。番号だけで ALLOW と決まる syscall は表で引く（Linux の
-  action_cache と同じ）ので、フィルタがあってもふつうの syscall の速さは変わらない。SIGSYS の往復は約 2µs
+  action_cache と同じ）ので、フィルタがあってもふつうの syscall の速さは変わらない。SIGSYS のラウンドトリップは約 2µs
 - **vDSO**: `clock_gettime`、`gettimeofday`、`time`、`clock_getres`、`getcpu` は、ydkproc の中の vDSO が答える（29〜62ns）
 - **%fs**（TLS）は命令を書き換えず、`wrfsbase` で設定する。Windows に消されたら、例外で入れ直す。Go のコードの
   g の読み出し（`%fs:-8`）だけは書き換える
 - **%gs**（ARCH_SET_GS。Firefox の RLBox など）を使う命令は、プロセスが使い始めたときに書き換える
-- syscall 1 回の往復（getppid）は約 0.36µs
+- syscall 1 回のラウンドトリップ（getppid）は約 0.36µs
 
-### ydkd との往復
+### ydkd とのラウンドトリップ
 
 ```mermaid
 sequenceDiagram
@@ -162,7 +162,7 @@ sequenceDiagram
 ### スロット（ydkd と ydkproc の共有メモリ）
 
 Linux のスレッド 1 本につき、2MB のスロットを 1 つ持つ。スロットは**両方のプロセスで同じ仮想アドレス**
-（`0x600000000000 + 番号 × 2MB`）に写す。そのため、ydkproc がスロットの中を指すように書き換えたポインタは ydkd の
+（`0x600000000000 + 番号 × 2MB`）にマップする。そのため、ydkproc がスロットの中を指すように書き換えたポインタは ydkd の
 中でもそのまま使え、LKL に手を加えずに渡せる（`src/lkp.h`）。LKL が読み書きできるユーザーのメモリは、そのスレッドの
 スロットのデータ部だけに限る（パッチ 0015）。
 
@@ -178,9 +178,9 @@ flowchart LR
     b1["ydkd、LKL"]
     b2["0x600000000000 + n × 2MB<br/>スロット n"]
   end
-  sec[("区画<br/>（ページファイル裏付け）")]
-  a2 <-- "同じ番地に写す" --> sec
-  sec <-- "同じ番地に写す" --> b2
+  sec[("セクション<br/>（ページファイル裏付け）")]
+  a2 <-- "同じ番地にマップする" --> sec
+  sec <-- "同じ番地にマップする" --> b2
 ```
 
 | スロットの中 | 中身 |
@@ -236,7 +236,7 @@ fork やスレッドの形で複製する」`host_task_clone` をパッチ 0002 
 
 ### fork
 
-Windows に fork は無いので、Windows のプロセスの複製（`RtlCloneUserProcess`、書き込み時コピー）と、LKL のタスクの
+Windows に fork は無いので、Windows のプロセスの複製（`RtlCloneUserProcess`、コピーオンライト）と、LKL のタスクの
 複製を組み合わせる。
 
 ```mermaid
@@ -251,8 +251,8 @@ sequenceDiagram
   SV->>K: host_task_clone(親の tid, flags)
   Note over K: 子のタスクを作る<br/>fd 表は複製、CLONE_NEW* なら新しい名前空間
   SV-->>PP: 子のスロットとイベントのハンドルを複製して応答
-  PP->>CP: RtlCloneUserProcess（書き込み時コピーで複製）
-  Note over CP: 親のスロットを外して自分のスロットを写し、<br/>fork() の戻り値 0 で Linux に戻る
+  PP->>CP: RtlCloneUserProcess（コピーオンライトで複製）
+  Note over CP: 親のスロットを外して自分のスロットをマップし、<br/>fork() の戻り値 0 で Linux に戻る
   PP->>SV: LKP_REQ_FORK_DONE（子の Windows の pid）
   SV->>SV: 子のサーバースレッドを動かし始める
   Note over PP: fork() の戻り値は子の pid<br/>（親の名前空間で見た値）
@@ -293,7 +293,7 @@ sequenceDiagram
   SV-->>O: 応答 0
   O->>SV: スロットの exec_ack を立て、自分を終える
   SV->>N: go を鳴らす（同じスロット、同じタスク、同じ pid）
-  N->>SV: LKP_REQ_SCAN（走査のキャッシュを引く）
+  N->>SV: LKP_REQ_SCAN（スキャンのキャッシュを引く）
   Note over N: ELF を読み込み、syscall 命令を書き換えて<br/>エントリへ。AT_SECURE などはスロットから受け取る
   Note over SV: 裏のスレッドで次の予備を作る
 ```
@@ -319,9 +319,9 @@ ELF のインタプリタ（PT_INTERP）も、Linux の `load_elf_binary` と同
 スレッドを終わらせ、fd の表を分けてから作る。それより前に頭を読むときは fd を介さない。AT_EXECFN は、Linux と同じく
 execve に渡された名前（fd からなら `/dev/fd/N`、スクリプトならスクリプトの名前）で、ydkd が開始情報で渡す。
 
-256KB 以上の実行ファイル（動的リンクも静的リンクも）と、ld.so が写す 128KB 以上の共有ライブラリは、読むだけの区画の
-ビューで写し、プロセスの間で共有する。syscall 命令を書き換えたページだけが、書き込み時コピーでプロセスごとの私有の
-メモリになる。posix_spawn で `/bin/true` を動かして待つまでは約 2.3ms（WSL1 は約 2.0ms）。
+256KB 以上の実行ファイル（動的リンクも静的リンクも）と、ld.so がマップする 128KB 以上の共有ライブラリは、読むだけの
+セクションのビューでマップし、プロセスの間で共有する。syscall 命令を書き換えたページだけが、コピーオンライトで
+プロセスごとのプライベートメモリになる。posix_spawn で `/bin/true` を動かして待つまでは約 2.3ms（WSL1 は約 2.0ms）。
 
 ### ptrace
 
@@ -379,7 +379,7 @@ flowchart LR
 - ydk.conf の `image` に Windows のフォルダを書くと（`ydk --import --dir` で取り込んだものなど）、`/` も hostfs になる
 - hostfs のシンボリックリンクは、WSL と同じ再解析ポイント（LX_SYMLINK）で表す。Windows のシンボリックリンクと
   ジャンクションも読める
-- `/proc/self/maps` は LKL のタスクに mm が無いので、ydkproc が open を横取りして、自分の写像から作る（`procmaps.c`）
+- `/proc/self/maps` は LKL のタスクに mm が無いので、ydkproc が open を横取りして、自分のマップから作る（`procmaps.c`）
 - LKL のページキャッシュは LKL のメモリ（既定 256M、ydk.conf の `memory-min`。捨てられないもので足りなくなると
   `memory-max` まで増える）に入る。入りきらないファイルは、読むたびに
   イメージから読み直す
@@ -410,27 +410,28 @@ TUN の番地）へ bind、connect するソケットと、そこへ最初に se
 ```mermaid
 flowchart LR
   A["ydkproc A"] -- "mmap(MAP_SHARED)、shmat、<br/>ファイルの MAP_SHARED" --> req["LKP_REQ_SHM"]
-  req --> sv["ydkd：区画（ページファイル裏付け）<br/>を作り、ハンドルを渡す"]
-  sv -- "同じ区画を写す" --> A
-  sv -- "同じ区画を写す" --> B["ydkproc B"]
-  A -- "共有の futex<br/>（FUTEX_PRIVATE_FLAG なし）" --> fq["LKP_REQ_FUTEX<br/>ydkd の待ち行列<br/>鍵は（区画, 位置）"]
+  req --> sv["ydkd：セクション（ページファイル裏付け）<br/>を作り、ハンドルを渡す"]
+  sv -- "同じセクションをマップする" --> A
+  sv -- "同じセクションをマップする" --> B["ydkproc B"]
+  A -- "共有の futex<br/>（FUTEX_PRIVATE_FLAG なし）" --> fq["LKP_REQ_FUTEX<br/>ydkd の待ち行列<br/>鍵は（セクション, 位置）"]
   B --> fq
 ```
 
 - 匿名の共有メモリは fork の子にも共有のまま引き継がれる
-- ファイルの MAP_SHARED は、同じファイルを写すプロセスどうしで同じ区画を使い、write は写像に映る。写像への書き込みは
-  msync / munmap（とプロセスの終わり）でファイルへ書き戻す
-- 読むだけのファイルの MAP_PRIVATE（ELF など）も、読むだけの区画のビューで写して共有する。書ける MAP_PRIVATE で写す
-  データのファイル（1MB 以上の写像）も、同じ区画の書き込み時コピーのビューにし、書いたページだけがそのプロセスの私有の
-  メモリになる（hostfs でない 256MB より大きなファイルは、写す長さがファイルの 1/4 以上のときだけ）
-- PROT_NONE の予約の途中に MAP_FIXED で写す、読むだけか実行の 64KB 以上のファイルのセグメント（Android の linker が写す
-  ライブラリ、ART の oat）も、その範囲だけ予約を placeholder に戻して区画のビューを置く（`src/runtime/ph.c` の
-  `ph_reserve_split`、`sys.c` の `seg_view`）。書けるセグメントと hostfs のファイルは私有のコピーにする
-- 区画はふつう、写すときにファイル全体を読み込み、中身はページファイルに置く。.ydk.conf の `file-cache` を書くと、読む
-  だけの MAP_PRIVATE の区画の中身は、そのディレクトリのファイルに置く（既定は置かない）。hostfs の
-  256KB 以上のデータのファイルは、Windows のファイルを写す区画を読むだけの権限で渡す（パッチ 0024、`src/boot/hostfs.c`
-  の `h_map`）。触ったページだけを Windows が読み、書ける MAP_PRIVATE は書き込み時コピーのビューにする。守りは
-  [security.md](security.md)
+- ファイルの MAP_SHARED は、同じファイルをマップするプロセスどうしで同じセクションを使い、write はマップに映る。マップ
+  への書き込みは msync / munmap（とプロセスの終わり）でファイルへ書き戻す
+- 読むだけのファイルの MAP_PRIVATE（ELF など）も、読むだけのセクションのビューでマップして共有する。書ける MAP_PRIVATE で
+  マップするデータのファイル（1MB 以上のマップ）も、同じセクションのコピーオンライトのビューにし、書いたページだけがその
+  プロセスのプライベートメモリになる（hostfs でない 256MB より大きなファイルは、マップする長さがファイルの 1/4 以上のとき
+  だけ）
+- PROT_NONE の予約の途中に MAP_FIXED でマップする、読むだけか実行の 64KB 以上のファイルのセグメント（Android の linker が
+  マップするライブラリ、ART の oat）も、その範囲だけ予約を placeholder に戻してセクションのビューを置く（`src/runtime/ph.c`
+  の `ph_reserve_split`、`sys.c` の `seg_view`）。書けるセグメントと hostfs のファイルはプライベートなコピーにする
+- セクションはふつう、マップするときにファイル全体を読み込み、中身はページファイルに置く。.ydk.conf の `file-cache` を
+  書くと、読むだけの MAP_PRIVATE のセクションの中身は、そのディレクトリのファイルに置く（既定は置かない）。hostfs の
+  256KB 以上のデータのファイルは、Windows のファイルをマップするセクションを読むだけの権限で渡す（パッチ 0024、
+  `src/boot/hostfs.c` の `h_map`）。触ったページだけを Windows が読み、書ける MAP_PRIVATE はコピーオンライトのビューに
+  する。セキュリティは [security.md](security.md)
 - プロセスの中だけの futex は、ydkproc の中で処理する
 
 ## 端末と常駐
@@ -439,7 +440,7 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-  con["Windows のコンソール<br/>VT モード、UTF-8"] -- "ReadConsoleInputW / WriteConsole<br/>窓の大きさの変更" --> io["ydkd の入力・出力スレッド"]
+  con["Windows のコンソール<br/>VT モード、UTF-8"] -- "ReadConsoleInputW / WriteConsole<br/>ウィンドウの大きさの変更" --> io["ydkd の入力・出力スレッド"]
   io -- "キー入力と出力<br/>大きさは TIOCSWINSZ" --> ptmx["/dev/ptmx（主側）"]
   ptmx --- tty["LKL の tty 層（n_tty）<br/>行編集、エコー<br/>Ctrl-C → SIGINT、Ctrl-Z → SIGTSTP"]
   tty --- pts["/dev/pts/0（従側）"]
@@ -456,7 +457,7 @@ flowchart LR
   a["ydk.exe<br/>（コンソール A）"]
   b["ydk.exe<br/>（コンソール B）"]
   c["ydk.exe --shutdown"]
-  pipe(["名前付きパイプ ydkd-名前<br/>キー入力、出力、窓の大きさ、終了コード"])
+  pipe(["名前付きパイプ ydkd-名前<br/>キー入力、出力、ウィンドウの大きさ、終了コード"])
   srv["ydkd serve"]
   s1["セッション 1：bash（pty）"]
   s2["セッション 2：nginx（パイプ）<br/>終わると切断"]
@@ -494,7 +495,7 @@ flowchart TB
     g4["受け渡しと待ち<br/>0018 シグナルの保留<br/>0020 CPU の返し方<br/>0023 cond_resched の割り込み"]
     g5["メモリとディスク<br/>0013 OOM でキャッシュを捨てる<br/>0014 virtio-blk の DISCARD<br/>0027 使う分だけコミット<br/>0035 virtio-blk をホストのスレッドで<br/>0038 空いたページを返す"]
     g6["カーネルモジュール<br/>0029 x86-64 のモジュールを読む<br/>0030 モジュールのファイルをホストのメモリに読む"]
-    g7["/proc の数え方<br/>0032 空いている時間を steal に<br/>0033 カーネルの外のタスクの状態<br/>0034 CPU 時間とメモリをホストに聞く"]
+    g7["/proc の数え方<br/>0032 空いている時間を steal に<br/>0033 カーネルの外のタスクの状態<br/>0034 CPU 時間とメモリをホストに聞く<br/>0043 sched_clock をホストの安い時計で"]
   end
   subgraph core["Linux カーネル本体"]
     hostfs["fs/hostfs：0007、0021、0024"]
@@ -502,7 +503,7 @@ flowchart TB
     others["fs/proc：0011、0033、0034<br/>fs/open.c：0022<br/>fs/exec.c：0025、0026<br/>fs/binfmt_*、kernel/fork.c：0025<br/>mm：0010、0013、0029<br/>ipc：0016、lib：0015<br/>kernel/signal.c：0018<br/>kernel/sched：0019、0023、0031、0033、0034<br/>kernel/time：0012、kernel/module：0030"]
     mod["include/linux/export.h、scripts：0028<br/>PE でも EXPORT_SYMBOL を残す"]
     net["net/ipv4、net/ipv6：0006<br/>inet_family_ops を static でなくする"]
-    binder["drivers/android：0037<br/>binder の写像をアプリケーションに任せる"]
+    binder["drivers/android：0037<br/>binder のマップをアプリケーションに任せる"]
     body["ほかは無改変<br/>プロセス、シグナル、VFS、ext4、tty<br/>epoll、futex、SysV IPC<br/>名前空間、cgroup、TCP/IP"]
   end
 ```
@@ -513,12 +514,12 @@ LKL を mingw でビルドしたときの弱いシンボルは、`tools/build/pe
 
 | ディレクトリ | 図の中の場所 |
 |---|---|
-| `src/lkp.h` | スロットの配置と往復の手順（ydkd と ydkproc の取り決め）、予備の ydkproc |
+| `src/lkp.h` | スロットの配置とラウンドトリップの手順（ydkd と ydkproc の取り決め）、予備の ydkproc |
 | `src/lkc.h` | ydk.exe と ydkd serve の名前付きパイプの取り決め |
-| `src/ydkd/` | ydkd：サーバースレッドと fork / execve / ptrace（`server.c`）、区画と共有メモリ（`shm.c`）、走査のキャッシュ（`scancache.c`）、常駐（`serve.c`、`session.c`）、ydkproc の閉じ込め（`sandbox.c`）、Go のプロセスのデバッガ（`faultdbg.c`）、ydkd を 2 つに分ける形（`split.c`） |
+| `src/ydkd/` | ydkd：サーバースレッドと fork / execve / ptrace（`server.c`）、セクションと共有メモリ（`shm.c`）、スキャンのキャッシュ（`scancache.c`）、常駐（`serve.c`、`session.c`）、ydkproc のサンドボックス（`sandbox.c`）、Go のプロセスのデバッガ（`faultdbg.c`）、ydkd を 2 つに分ける形（`split.c`） |
 | `src/boot/` | LKL の起動、rootfs と /mnt のマウント、コンソール ⇄ pty の中継（`boot.c`）、hostsock（`hostsock.c`）、hostfs（`hostfs.c`）、時計とタイマー（`hosttime.c`）、LKL の待ちの受け渡し（`hostsync.c`）。ydkd と ydkrun で共有 |
-| `src/ydkproc/` | ydkproc：往復（`rpc.c`）、詰め替え（`marshal.c`）、起動と fork / execve（`main.c`） |
-| `src/runtime/` | Linux 側の実行部：ELF ローダ（`elf.c`）、命令長デコーダ（`x86dec.c`）、速い経路（`fast.c`）、VEH（`trap.c`）、syscall の変換（`sys.c`）、ユーザーのメモリの読み書き（`ucopy.c`）、シグナルの配送（`signal.c`）、スレッドと vfork（`thread.c`）、seccomp（`seccomp.c`）、futex（`futex.c`）、共有メモリ（`shm.c`）、%gs の命令（`gs.c`、`gsseg.c`。ART の JIT のコードは `jit.c`）、/dev/dxg と native_gpu（Linux のコードに Windows の d3d12.dll を呼ばせる。`dxg.c`。Android 側の入口は `src/android/d3d12shim.c`）、DRM の render node（`drm.c`、`virtgpu.c`）、binder の写像（`binder.c`）、GPU を使うプロセスの大きな予約の placeholder と、予約の途中に置くファイルのビュー（`ph.c`）、vDSO（`vdso.c`）、`/proc/self/maps`（`procmaps.c`）。ydkproc と ydkrun で共有 |
+| `src/ydkproc/` | ydkproc：ラウンドトリップ（`rpc.c`）、詰め替え（`marshal.c`）、起動と fork / execve（`main.c`） |
+| `src/runtime/` | Linux 側の実行部：ELF ローダ（`elf.c`）、命令長デコーダ（`x86dec.c`）、ファストパス（`fast.c`）、VEH（`trap.c`）、syscall の変換（`sys.c`）、ユーザーのメモリの読み書き（`ucopy.c`）、シグナルの配送（`signal.c`）、スレッドと vfork（`thread.c`）、seccomp（`seccomp.c`）、futex（`futex.c`）、共有メモリ（`shm.c`）、%gs の命令（`gs.c`、`gsseg.c`。ART の JIT のコードは `jit.c`）、/dev/dxg と native_gpu（Linux のコードに Windows の d3d12.dll を呼ばせる。`dxg.c`。Android 側の入口は `src/android/d3d12shim.c`）、DRM の render node（`drm.c`、`virtgpu.c`）、binder のマップ（`binder.c`）、GPU を使うプロセスの大きな予約の placeholder と、予約の途中に置くファイルのビュー（`ph.c`）、vDSO（`vdso.c`）、`/proc/self/maps`（`procmaps.c`）。ydkproc と ydkrun で共有 |
 | `src/ydk/` | ydk.exe |
 | `src/ydkrun/` | 単一プロセス版 |
 | `patches/lkl/` | LKL のパッチ 0001〜0038 |

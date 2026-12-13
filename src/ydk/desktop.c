@@ -380,7 +380,7 @@ static const char xfce_weston_launch[] =
 /* 番号は lock とソケットの無いもの。GTK は WAYLAND_DISPLAY を外しても $XDG_RUNTIME_DIR/wayland-0 を見つけて
  * Wayland でつなぎ、xfce4-session がそのディスプレイ名を子に渡して xfwm4 などが落ちるので GDK_BACKEND=x11 */
 static const char xfce_weston_body[] =
-	"echo \"== $(date '+%F %T') XFCE を Weston の Xwayland の窓に出します ($1)\"\n"
+	"echo \"== $(date '+%F %T') XFCE を Weston の Xwayland のウィンドウに出します ($1)\"\n"
 	"n=1\n"
 	"while [ -e /tmp/.X$n-lock ] || [ -e /tmp/.X11-unix/X$n ]; do n=$((n+1)); done\n"
 	"export XAUTHORITY=\"$HOME/.Xauthority\"\n"
@@ -407,7 +407,7 @@ static int start_xfce_weston(const char *name, const char *gui, const char *size
 	}
 	v[0] = "/bin/sh", v[1] = "-c", v[2] = (char *)xfce_weston_launch, v[3] = "ydk-xfce", v[4] = sdup(size);
 	v[5] = (char *)xfce_weston_body;
-	fprintf(stderr, "ydk: XFCE を gui = %s の Weston に、Xwayland の窓 1 枚で出します (ログは ~/.cache/ydk-desktop.log)\n",
+	fprintf(stderr, "ydk: XFCE を gui = %s の Weston に、Xwayland のウィンドウ 1 枚で出します (ログは ~/.cache/ydk-desktop.log)\n",
 		gui);
 	return 6;
 }
@@ -421,7 +421,7 @@ int desktop_start(const char *name, const char *mode, const char **user, char **
 		int display = desktop_apps_env(name, d, sizeof d, x, sizeof x);
 		if (display < 0)
 			return -1;
-		fprintf(stderr, "ydk: VcXsrv (:%d) でアプリを1つずつ窓に出します。ydk.conf に gui = apps と書けば、ydk のたびに "
+		fprintf(stderr, "ydk: VcXsrv (:%d) でアプリを1つずつウィンドウに出します。ydk.conf に gui = apps と書けば、ydk のたびに "
 				"DISPLAY が入ります (例: ydk mousepad)\n", display);
 		return 1;
 	}

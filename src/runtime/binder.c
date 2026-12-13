@@ -207,7 +207,7 @@ static void fill_buffer(i64 fd, u64 buf, u64 guess)
 		i64 r = LK3(__lkl__NR_ioctl, fd, BINDER_HOST_READ_BUFFER, &rd);
 		set_pages(buf + off, want, 0);
 		if (r < 0) {
-			lkr_log("binder: バッファ 0x%llx を写せません (%lld)", (unsigned long long)buf, (long long)r);
+			lkr_log("binder: バッファ 0x%llx をコピーできません (%lld)", (unsigned long long)buf, (long long)r);
 			return;
 		}
 		off += rd.len;

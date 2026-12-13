@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 12:06:52 +0900
+Subject: [PATCH] mm: give tmpfs without CONFIG_SHMEM the root mode and owner
+ of tmpfs
+
+Without CONFIG_SHMEM (which needs an MMU), tmpfs is ramfs, and the root
+directory of a new mount gets ramfs's default mode, 0755, instead of
+tmpfs's 1777, and the uid= and gid= options are ignored. Programs that
+mount a tmpfs expect what tmpfs does: Waydroid's container manager mounts
+one as the container's /dev, and Android's hardware composer service,
+which does not run as root, creates /dev/input there for the pipes that
+carry the window's input; systemd mounts the runtime directory of a user
+(/run/user/<uid>) with uid= and gid=, and the user's service manager
+fails when it cannot write there.
+
+Wrap the fs_context operations of the ramfs-backed tmpfs: parse uid= and
+gid= and make them the owner of the root directory, and parse "mode=1777"
+when the context is set up. The options that ramfs knows (mode=) go to
+ramfs after that and still win.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mm/shmem.c | 100 ++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 99 insertions(+), 1 deletion(-)
+
+diff --git a/mm/shmem.c b/mm/shmem.c
+index cf07de16e..b477da104 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -5143,9 +5143,107 @@ struct kobj_attribute thpsize_shmem_enabled_attr =
+  * effectively equivalent, but much lighter weight.
+  */
+ 
++/*
++ * tmpfs without CONFIG_SHMEM is ramfs. Give the root directory of a new mount
++ * what tmpfs gives it, as programs that mount a tmpfs expect: mode 1777 by
++ * default (ramfs makes it 0755), and the owner of the uid= and gid= options
++ * (ramfs ignores them). A container manager mounts a tmpfs as /dev, where
++ * unprivileged services create directories, and systemd mounts the runtime
++ * directory of a user (/run/user/<uid>) with uid= and gid=. The options that
++ * ramfs knows (mode=) go to ramfs, after the default mode, so they still win.
++ */
++struct shmem_ramfs_opts {
++	const struct fs_context_operations *ops;	/* ramfs's */
++	kuid_t uid;
++	kgid_t gid;
++	bool set_uid, set_gid;
++};
++
++enum { Opt_ramfs_uid, Opt_ramfs_gid };
++
++static const struct fs_parameter_spec shmem_ramfs_params[] = {
++	fsparam_u32("uid", Opt_ramfs_uid),
++	fsparam_u32("gid", Opt_ramfs_gid),
++	{}
++};
++
++static int shmem_ramfs_parse_param(struct fs_context *fc,
++				   struct fs_parameter *param)
++{
++	struct shmem_ramfs_opts *o = fc->fs_private;
++	struct fs_parse_result result;
++	int opt = fs_parse(fc, shmem_ramfs_params, param, &result);
++
++	if (opt == -ENOPARAM)
++		return o->ops->parse_param(fc, param);
++	if (opt < 0)
++		return opt;
++	if (opt == Opt_ramfs_uid) {
++		o->uid = make_kuid(current_user_ns(), result.uint_32);
++		if (!uid_valid(o->uid))
++			return invalfc(fc, "Invalid uid");
++		o->set_uid = true;
++	} else {
++		o->gid = make_kgid(current_user_ns(), result.uint_32);
++		if (!gid_valid(o->gid))
++			return invalfc(fc, "Invalid gid");
++		o->set_gid = true;
++	}
++	return 0;
++}
++
++static int shmem_ramfs_get_tree(struct fs_context *fc)
++{
++	struct shmem_ramfs_opts *o = fc->fs_private;
++	int err = o->ops->get_tree(fc);
++
++	if (!err) {
++		struct inode *inode = d_inode(fc->root);
++
++		if (o->set_uid)
++			inode->i_uid = o->uid;
++		if (o->set_gid)
++			inode->i_gid = o->gid;
++	}
++	return err;
++}
++
++static void shmem_ramfs_free(struct fs_context *fc)
++{
++	struct shmem_ramfs_opts *o = fc->fs_private;
++
++	if (o->ops->free)
++		o->ops->free(fc);
++	kfree(o);
++}
++
++static const struct fs_context_operations shmem_ramfs_context_ops = {
++	.free		= shmem_ramfs_free,
++	.parse_param	= shmem_ramfs_parse_param,
++	.get_tree	= shmem_ramfs_get_tree,
++};
++
++static int shmem_ramfs_init_fs_context(struct fs_context *fc)
++{
++	struct shmem_ramfs_opts *o = kzalloc(sizeof(*o), GFP_KERNEL);
++	int err;
++
++	if (!o)
++		return -ENOMEM;
++	err = ramfs_init_fs_context(fc);
++	if (err) {
++		kfree(o);
++		return err;
++	}
++	o->ops = fc->ops;
++	fc->fs_private = o;
++	fc->ops = &shmem_ramfs_context_ops;
++	return vfs_parse_fs_string(fc, "mode", "1777", 4);
++}
++
+ static struct file_system_type shmem_fs_type = {
+ 	.name		= "tmpfs",
+-	.init_fs_context = ramfs_init_fs_context,
++	.init_fs_context = shmem_ramfs_init_fs_context,
+ 	.parameters	= ramfs_fs_parameters,
+ 	.kill_sb	= ramfs_kill_sb,
+ 	.fs_flags	= FS_USERNS_MOUNT,
+-- 
+2.53.0
+

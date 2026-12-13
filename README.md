@@ -8,7 +8,7 @@ Linux Kernel Library（LKL）を使い、Linux のカーネルを Windows のプ
 ライブラリにしたもの。Linux のプログラムは、1 つずつ Windows のプロセス（ydkproc.exe）として動く。
 
 WSL の代わりになるように作っている実験的なプロジェクトで、WSL の代わりとして使えるとはまだ言えない。文書は日本語だけ。
-仕組みは [docs/architecture.md](docs/architecture.md)、ビルドは [docs/build.md](docs/build.md)、守りは
+仕組みは [docs/architecture.md](docs/architecture.md)、ビルドは [docs/build.md](docs/build.md)、セキュリティは
 [docs/security.md](docs/security.md)。
 
 ## WSL1、WSL2 との違い
@@ -38,8 +38,8 @@ Docker や GPU まで使えるようにするのがねらい。
 
 ## 使う前に
 
-- **悪意のあるプログラムを閉じ込める境界ではない。** Linux のプログラムは Windows の API を直接呼べる。そのため、
-  Linux のプロセス（ydkproc）は既定で閉じ込めて動かす。使っているのは、制限トークン、AppContainer、別のデスクトップ、
+- **悪意のあるプログラムを防ぐセキュリティの境界ではない。** Linux のプログラムは Windows の API を直接呼べる。
+  そのため、Linux のプロセス（ydkproc）は既定でサンドボックスに入れて動かす。使っているのは、制限トークン、AppContainer、別のデスクトップ、
   ジョブ。それでも、信用できないプログラムやコンテナを安全に動かせる作りとしては扱わない。LKL のカーネルは、ydkd の
   中でユーザーの権限のまま動く。前提と残る弱いところは [docs/security.md](docs/security.md)
 - **カーネルは自動では更新されない。** カーネルは LKL の決まった版（今は 6.12。[LKL_COMMIT](LKL_COMMIT)）で、WSL2 の
@@ -48,7 +48,7 @@ Docker や GPU まで使えるようにするのがねらい。
 - **Linux のプログラムのメモリの上限はまだ決められない。** Linux のプログラムのメモリは Windows のコミットから取る。
   WSL2 の `memory=` に当たる設定は無い（ydk.conf の `memory-min` と `memory-max` は LKL のカーネルのメモリ）。Windows の
   コミットの残りが上限の 1/16（1GB 以上）を切ると、それ以上の確保を断る。Windows には overcommit が無いので、Linux
-  なら数えるだけで済む分（fork の子が受け継ぐ私有のメモリ、スレッドのスタックなど）も、そのままコミットになる
+  なら数えるだけで済む分（fork の子が受け継ぐプライベートメモリ、スレッドのスタックなど）も、そのままコミットになる
 - **テスト環境は少ないです** Windows 11 の PC 3 台でしか試していない（下の「動作条件」）
 - **配布物の exe には署名が無い。** ダウンロードして動かすと、SmartScreen の警告が出ることがある
 
@@ -87,11 +87,11 @@ Expand-Archive DIST.zip $env:LOCALAPPDATA                      # %LOCALAPPDATA%\
 - 名前空間、cgroup v2、overlayfs、loop デバイス（`mount -o loop`、`losetup`）が使える。flatpak で Flathub のアプリが
   一般ユーザーで動く
 - 外部のカーネルモジュールを、ディストリの中でビルドして読み込める（`insmod`、`modprobe`、DKMS。ソフトだけで動くもの）
-- Linux のアプリの窓を、1 枚ずつ Windows の窓に出せる。WSLg と同じく Weston の RDP の RAIL を使う形（`gui = rail`）と、
-  Weston が Windows の窓を直接作る形（`gui = win32-rail`）がある。win32-rail では、Windows の枠、クリップボードの文字、
-  Windows の IME の日本語入力も使える。ほかに、Windows の X サーバー（VcXsrv）に XFCE やアプリごとの窓を出す形と、
-  Weston のデスクトップもある。Firefox 160 も動く
-- Hyprland のような入れ子のコンポジタを、win32-rail の窓 1 枚の中で GPU で動かせる
+- Linux のアプリのウィンドウを、1 枚ずつ Windows のウィンドウに出せる。WSLg と同じく Weston の RDP の RAIL を使う形
+  （`gui = rail`）と、Weston が Windows のウィンドウを直接作る形（`gui = win32-rail`）がある。win32-rail では、Windows の枠、
+  クリップボードの文字、Windows の IME の日本語入力も使える。ほかに、Windows の X サーバー（VcXsrv）に XFCE やアプリごとの
+  ウィンドウを出す形と、Weston のデスクトップもある。Firefox 160 も動く
+- Hyprland のような入れ子のコンポジタを、win32-rail のウィンドウ 1 枚の中で GPU で動かせる
 - systemd を PID 1 にできる（`/etc/ydk.conf` の `systemd = true`）。`service docker start` も使える
 - rootfs は、ext4 のイメージ（生のイメージか VHDX）か、Windows のディレクトリ（hostfs）に置ける。生のイメージは
   スパースファイルで、消した分は縮む。ydk が作る VHDX も、使った分の大きさに保つ。WSL2 のディストリの `ext4.vhdx` も、
@@ -104,8 +104,8 @@ Expand-Archive DIST.zip $env:LOCALAPPDATA                      # %LOCALAPPDATA%\
   当たる）が、音（pulseaudio を WASAPI で鳴らす）と Weston を受け持つ。`ydk --install ubuntu` や
   `ydk --import 名前 置き場 docker://debian:stable-slim` でディストリを足す
 - Android の binder（binderfs）が使える。ディストリの中で Waydroid（Android 13）が動き、Android の画面が
-  `gui = win32-rail` の窓に出る。描画は既定でソフトウェア（SwiftShader）で、Android 向けにビルドした Mesa が Windows の
-  d3d12.dll を直接呼ぶ GPU の形も試せる。まだ試しの段階
+  `gui = win32-rail` のウィンドウに出る。描画は既定でソフトウェア（SwiftShader）で、Android 向けにビルドした Mesa が
+  Windows の d3d12.dll を直接呼ぶ GPU の形も試せる。まだ試験的な段階
 
 ## 速度
 
@@ -165,9 +165,9 @@ build\host\ydk.exe --shutdown              # 止める
 ### デスクトップ、GPU、音、ディストリ、Android
 
 ```powershell
-build\host\ydk.exe --desktop win32-rail   # アプリ単位の窓 (RDP を通さない)。ydk.conf の gui = win32-rail なら自動
-build\host\ydk.exe --desktop rail         # アプリ単位の窓 (RAIL)。gui = rail なら自動
-build\host\ydk.exe --desktop              # VcXsrv の窓に XFCE (ydk.conf の desktop で既定を変えられる)
+build\host\ydk.exe --desktop win32-rail   # アプリ単位のウィンドウ (RDP を通さない)。ydk.conf の gui = win32-rail なら自動
+build\host\ydk.exe --desktop rail         # アプリ単位のウィンドウ (RAIL)。gui = rail なら自動
+build\host\ydk.exe --desktop              # VcXsrv のウィンドウに XFCE (ydk.conf の desktop で既定を変えられる)
 build\host\ydk.exe --desktop weston       # システムディストリの Weston のデスクトップを ydkrdp.exe で
 build\host\ydk.exe nvidia-smi             # GPU の部品は ydkd が /usr/lib/wsl に見せる
 build\host\ydk.exe --install alpine       # %LOCALAPPDATA%\ydk\alpine。ydk.conf に [alpine] (system.img が要る)
@@ -190,7 +190,7 @@ WSL1 のように、Linux のプログラムが Windows のプロセスとして
 など、いくつかのファイルは GPL-2.0（Linux カーネルと同じ）で、その一覧は [NOTICE.md](NOTICE.md) にある。
 
 ydkd.exe と ydkrun.exe は、LKL（Linux カーネル）を lkl.dll として読み込む。ソースは MIT だが、lkl.dll と一緒に配る
-ときは GPL-2.0 の条件にも従う。ydkproc.exe も、カーネルから写した `src/runtime/seccomp.c`（GPL-2.0）を含むので、
+ときは GPL-2.0 の条件にも従う。ydkproc.exe も、カーネルからコピーした `src/runtime/seccomp.c`（GPL-2.0）を含むので、
 GPL-2.0 の条件に従う。LKL の中で動かす Linux のプログラムには、ふつうの Linux で動くプログラムと同じく、カーネルの
 GPL は及ばない。
 

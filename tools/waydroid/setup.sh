@@ -1,12 +1,18 @@
 #!/bin/bash
 # Waydroid の Android を yadokari で動かすための手当て (root で。waydroid init の後に 1 回。何度動かしてもよい)。
-# 中身と理由は internal/android.md。Android の像は Waydroid の overlay (/var/lib/waydroid/overlay。像の上に重なる) に写しを
+# 中身と理由は internal/android.md。Android のイメージは Waydroid の overlay (/var/lib/waydroid/overlay。イメージの上に重なる) に写しを
 # 置いて変える (overlay の中の写しを消せば元に戻る)。セッションを起動し直すと効く。
 #   ydk -n waydroid -- bash /mnt/c/path/to/yadokari/tools/waydroid/setup.sh
+#   既定では 32 ビットのプログラムも動かす (yadokari の ydkproc32.exe。internal/ia32.md)。前に当てた 32 ビットの手当てが
+#   あれば、overlay の写しを消して元に戻す
+#   --no32: 32 ビットを止める手当て (サービスを止める、ABI を x86_64 だけにする、音声の HAL の入れ物、omx を外す、
+#   packages.xml の ABI) を当てる (ydkproc32.exe の無い yadokari のとき)。--keep32 は前の名残 (既定と同じ)
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 W=/var/lib/waydroid
 O=$W/overlay
+KEEP32=1
+[ "${1:-}" = --no32 ] && KEEP32=0
 [ "$(id -u)" = 0 ] || { echo "root で動かしてください"; exit 1; }
 [ -f $W/waydroid.cfg ] || { echo "先に waydroid init をしてください"; exit 1; }
 if ! command -v gcc >/dev/null; then
@@ -15,17 +21,17 @@ if ! command -v gcc >/dev/null; then
 	command -v gcc >/dev/null || { echo "gcc を入れられません"; exit 1; }
 fi
 
-# 元の像を読む: セッションが動いていればその rootfs、無ければ像を読むだけでマウントする
+# 元のイメージを読む: セッションが動いていればその rootfs、無ければイメージを読むだけでマウントする
 R=$W/rootfs
 if [ ! -f $R/system/build.prop ]; then
 	img=$(python3 -c 'import configparser; c = configparser.ConfigParser(); c.read("/var/lib/waydroid/waydroid.cfg"); print(c["waydroid"].get("images_path", "/var/lib/waydroid/images"))')
 	R=$(mktemp -d)
 	trap 'umount "$R/vendor" 2>/dev/null; umount "$R" 2>/dev/null; rmdir "$R"' EXIT
 	mount -o ro,loop "$img/system.img" "$R" && mount -o ro,loop "$img/vendor.img" "$R/vendor" ||
-		{ echo "$img の像をマウントできません"; exit 1; }
+		{ echo "$img のイメージをマウントできません"; exit 1; }
 fi
 
-# 像の中のパス → overlay の写し (無ければ作る) のパス
+# イメージの中のパス → overlay の写し (無ければ作る) のパス
 put() {
 	local dst=$O/$1
 	mkdir -p "$(dirname "$dst")"
@@ -34,7 +40,30 @@ put() {
 }
 is32() { [ "$(head -c 5 "$1" | od -An -tx1 | tr -d ' \n')" = 7f454c4601 ]; }
 
-# 1. 32 ビットの x86 のプログラムは動かない (yadokari は x86-64 だけ)
+if [ $KEEP32 = 1 ]; then
+	# 前に当てた 32 ビットの手当ての写しを消す (overlay の写しを消せばイメージの元のものになる)
+	for f in system/etc/init/hw/init.rc vendor/etc/init/boringssl_self_test.rc system/etc/init/hw/init.zygote64_32.rc \
+		vendor/etc/vintf/manifest.xml system/build.prop vendor/build.prop vendor/odm/etc/build.prop \
+		vendor/bin/hw/android.hardware.audio.service; do
+		rm -f "$O/$f"
+	done
+	# 32 ビットのサービスに disabled を付けた rc (下の 1. が作るもの) と、音声の HAL の rc (3.) だけを消す
+	bins32=$(for f in "$R"/system/bin/* "$R"/system/bin/hw/* "$R"/vendor/bin/* "$R"/vendor/bin/hw/*; do
+		[ -f "$f" ] && is32 "$f" && echo "${f#$R}"
+	done)
+	for rc in $(cd "$R" && ls system/etc/init/*.rc vendor/etc/init/*.rc 2>/dev/null); do
+		[ -f "$O/$rc" ] || continue
+		for b in $bins32; do
+			if grep -qE "^service [^ ]+ $b( |$)" "$R/$rc"; then
+				rm -f "$O/$rc"
+				break
+			fi
+		done
+	done
+	rm -f "$O/vendor/etc/init/android.hardware.audio.service.rc" "$O/system/etc/init/init.waydroid.rc"
+	echo "== 32 ビットの手当てを外しました (32 ビットのプログラムを ydkproc32 で動かします)"
+else
+# 1. 32 ビットの x86 のプログラムは動かない (yadokari が 32 ビットを動かせないとき)
 #  - 32 ビットの自己試験 (失敗すると reboot_on_failure で Android ごと再起動する): 起動の条件を立たない名前に替える
 for f in system/etc/init/hw/init.rc vendor/etc/init/boringssl_self_test.rc; do
 	[ -f "$R/$f" ] || continue
@@ -115,63 +144,67 @@ for rc in vendor/etc/init/android.hardware.audio.service.rc system/etc/init/init
 	awk '$1=="service" {svc=$2} !(svc=="vendor.audio-hal" && $1=="disabled") {print}' "$d" > "$d.new" && mv "$d.new" "$d"
 done
 echo "== 音声の HAL を 64 ビットの入れ物で動かします"
+fi
 
-# 4. /dev/input を作る。Waydroid の入力 (窓のマウスとキー) は、hwcomposer が /dev/input/wl_*_events のパイプに書き、
-#    EventHub が読む。/dev/input は ueventd が入力の装置を見つけたときに作るもので、yadokari には入力の装置が無いので
-#    無く、パイプを作れずに入力が届かなかった。early-init で作ると init が止まる (起動の初めに /dev/input があると、init
-#    が中のパイプを開いて待つとみられる) ので、zygote の前 (post-fs-data) に作る
-mkdir -p $O/system/etc/init
-cat > $O/system/etc/init/yadokari.rc <<'EOF'
-# yadokari: Waydroid の入力のパイプの置き場 (tools/waydroid/setup.sh)
-on post-fs-data
-    mkdir /dev/input 0775 system input
-EOF
-echo "== /dev/input を作ります"
-
+# 4. /dev/input の rc (前の setup.sh が置いたもの) を消す。Waydroid の hwcomposer は /dev/input を自分で作る。作れなかったのは、
+#    LKL の tmpfs (MMU が無いので ramfs) の根の権限が 755 だったため。LKL のパッチ 0040 で Linux と同じ 1777 にした
+rm -f $O/system/etc/init/yadokari.rc
 # 5. Android のプロパティ (waydroid.cfg の [properties] に書き、waydroid upgrade で作り直されても残す)
-#  - 描画は既定でソフトウェア (swiftshader)。GPU の道 (Windows の d3d12.dll を直接呼ぶ Mesa) は gpu.sh on で替える
-#  - ART の JIT を切る (JIT は動くが、既定にするかは決めていない。internal/android.md の「次にやること」)
-#  - 代わりにアプリを AOT (speed) でコンパイルする。installd は既定で 32 ビットの dex2oat32 を起動し、yadokari では
-#    Exec format error になるので 64 ビットを使わせる。JIT が無いとプロファイルがたまらず speed-profile では何も
-#    コンパイルされないので、入れたときと暇なときのコンパイルを speed にする
-#  - プロファイルも切る (usejitprofiles)。JIT を切っても、プロファイルを取るために ART はプロセスごとに JIT の置き場
-#    (64MB の memfd、jit-cache) を作る。Linux では触ったページしか使わないが、yadokari では Windows の区画として 64MB を
-#    コミットし、区画を作るときに全部読むので LKL にも 64MB のゼロのページが残っていた (アプリ 28 個で約 4GB)
-python3 - <<'EOF'
-import configparser
+#  - 描画: native_gpu のとき ydkd が Waydroid の overlay に GPU の道の部品を置き (/var/lib/waydroid/ydk-gpu.list がある)、
+#    起動のたびに waydroid_base.prop の gralloc と EGL を合わせる (部品があれば gbm と mesa、無ければソフトウェアの default と
+#    swiftshader。src/ydkd/waydroid.c)。ここでも同じに合わせ (ydkd を起動し直す前に Waydroid を動かすとき)、waydroid.cfg には書かない
+#  - ART の JIT は Android の既定のまま使う (前は切っていた。JIT の置き場の memfd を yadokari が予約だけの区画にして、
+#    触った分しかコミットしなくなった。internal/android.md)。前の setup.sh が書いた usejit=false などは消す。切りたいときは
+#    waydroid.cfg の [properties] に dalvik.vm.usejit = false と書いて waydroid upgrade -o
+#  - 32 ビットを動かさないとき (--no32) だけ: installd は既定で 32 ビットの dex2oat32 を起動するので 64 ビットを
+#    使わせる
+python3 - "$KEEP32" <<'EOF'
+import configparser, sys
+import os
+keep32 = sys.argv[1] == "1"
 cfg = "/var/lib/waydroid/waydroid.cfg"
-want = {"ro.hardware.gralloc": "default", "ro.hardware.egl": "swiftshader", "dalvik.vm.usejit": "false",
-        "dalvik.vm.usejitprofiles": "false",
-        "dalvik.vm.dex2oat64.enabled": "true", "pm.dexopt.install": "speed", "pm.dexopt.bg-dexopt": "speed"}
+gpu = os.path.exists("/var/lib/waydroid/ydk-gpu.list")
+want = {}
+# gralloc と EGL は ydkd が起動のたびに waydroid_base.prop に合わせる (src/ydkd/waydroid.c)。ここでも同じに合わせ、
+# waydroid.cfg からは消す (前の setup.sh が書いたもの)
+if gpu:
+    base_only = {"ro.hardware.gralloc": "gbm", "ro.hardware.egl": "mesa", "gralloc.gbm.device": "/dev/dri/renderD128"}
+else:
+    base_only = {"ro.hardware.gralloc": "default", "ro.hardware.egl": "swiftshader"}
+if not keep32:
+    want["dalvik.vm.dex2oat64.enabled"] = "true"
+drop = ["dalvik.vm.usejit", "dalvik.vm.usejitprofiles", "pm.dexopt.install", "pm.dexopt.bg-dexopt"]
+if keep32:
+    drop.append("dalvik.vm.dex2oat64.enabled")
+drop += ["ro.hardware.gralloc", "ro.hardware.egl", "gralloc.gbm.device"]
 c = configparser.ConfigParser()
 c.optionxform = str
 c.read(cfg)
 if not c.has_section("properties"):
     c.add_section("properties")
+for k in drop:
+    c.remove_option("properties", k)
 for k, v in want.items():
     c["properties"][k] = v
 with open(cfg, "w") as f:
     c.write(f)
 base = "/var/lib/waydroid/waydroid_base.prop"
-lines = [l for l in open(base).read().splitlines() if l.split("=", 1)[0] not in want]
-lines += [k + "=" + v for k, v in want.items()]
+both = dict(base_only, **want)
+lines = [l for l in open(base).read().splitlines() if l.split("=", 1)[0] not in both and l.split("=", 1)[0] not in drop]
+lines += [k + "=" + v for k, v in both.items()]
 open(base, "w").write("\n".join(lines) + "\n")
 EOF
-echo "== プロパティ: gralloc=default、egl=swiftshader、usejit=false、usejitprofiles=false、dex2oat64、dexopt は speed"
-
-# 6. ネット (Waydroid の LXC のスクリプト。パッケージを上げると戻る): raw ソケットが無いので iptables-legacy でなく nft、
-#    dnsmasq を起動できなくても続ける
-n=/usr/lib/waydroid/data/scripts/waydroid-net.sh
-if [ -f $n ]; then
-	sed -i 's/^LXC_USE_NFT="false"/LXC_USE_NFT="true"/' $n
-	sed -i 's/--dhcp-authoritative \$LXC_IPV6_ARG || cleanup$/--dhcp-authoritative $LXC_IPV6_ARG || echo "yadokari: dnsmasq を起動できません (DHCP なしで続けます)"/' $n
-	echo "== ネットのスクリプト: nft を使う"
+if [ -f /var/lib/waydroid/ydk-gpu.list ]; then
+	echo "== プロパティ: gralloc=gbm、egl=mesa (GPU の道。ydkd が部品を置いた) (JIT は Android の既定のまま)"
+else
+	echo "== プロパティ: gralloc=default、egl=swiftshader (JIT は Android の既定のまま)"
 fi
-
 # 7. 2. より前に Android を起動したデータには、PackageManager が覚えた 32 ビットの ABI が残る (調べ直すのは最初の起動と
 #    アップデートのときだけ)。WebView (32 ビットを優先する use32bitAbi) は primaryCpuAbi=x86 のままで、ページを描く
 #    プロセス (WebView zygote) を 32 ビットの zygote に頼んで失敗した。Android が止まっているときに packages.xml を直す
-if lxc-info -P $W/lxc -n waydroid -s 2>/dev/null | grep -q RUNNING; then
+if [ $KEEP32 = 1 ]; then
+	:
+elif lxc-info -P $W/lxc -n waydroid -s 2>/dev/null | grep -q RUNNING; then
 	echo "== Android が動いているので、packages.xml の ABI は直しません (セッションを止めてからもう一度動かしてください)"
 else
 	for f in /home/*/.local/share/waydroid/data/system/packages{,-backup}.xml \

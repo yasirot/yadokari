@@ -193,7 +193,7 @@ struct w32_frame *w32_frame_create(struct weston_compositor *c, const char *spec
 		strcat(list, i ? "、" : "");
 		strcat(list, f->rules[i]);
 	}
-	weston_log("win32: Windows の枠を付ける窓: app_id [%s]%s\n", list, f->global ? "、サーバー側の枠を求めたアプリ (xdg-decoration)" : "");
+	weston_log("win32: Windows の枠を付けるウィンドウ: app_id [%s]%s\n", list, f->global ? "、サーバー側の枠を求めたアプリ (xdg-decoration)" : "");
 	return f;
 }
 

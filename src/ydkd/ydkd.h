@@ -31,6 +31,10 @@ struct server {
 	 * 作り置きを使い回すので、スレッドの終わりは待てない) */
 	HANDLE ready, go, done;
 	int started;               /* ready と同じ (タスクを作り終えた。server_start は回ってこれを見る) */
+	volatile int go_set;       /* go と同じ (server_go。サーバースレッドは回ってこれを見て、眠るときだけ go を待つ) */
+	volatile int go_sleeping;  /* サーバースレッドが go で眠っている (server_go はこのときだけ go を鳴らす) */
+	struct server *jan_next;   /* 片付け役が解放するのを待つ列 (server.c の jan_free) */
+	int keep_req;              /* ydkproc が exit でスロットを取っておくと知らせた (server.c の kept_put) */
 	long from;                 /* host_task_clone の複製元 */
 	unsigned long clone_flags;
 	int exec;                  /* 複製の後で CLOEXEC の fd を閉じる (execve 相当) */
@@ -69,6 +73,9 @@ struct server {
 	 */
 	int gui_spawn;
 	int gui;
+	/* 次に作る ydkproc を ydkproc32.exe (i386 の ELF を動かすもの。internal/ia32.md) にする。do_execve が立て、
+	 * server_spawn が下ろす */
+	int ia32_spawn;
 	/* seccomp のフィルタを、no_new_privs なしに CAP_SYS_ADMIN で入れた (LKP_REQ_SECCOMP)。fork とスレッドは受け継ぎ、execve を
 	 * またいで残る。権限が上がる execve にフィルタを渡してよいかを見る (server.c の do_execve) */
 	int sc_admin;
@@ -132,6 +139,9 @@ long long bk_call_host(unsigned op, const long long *a, int na, const void *in, 
 /* session.c: 常駐 (ydkd serve) の待ち受けとセッション。session_broker_listen は分けたときの broker で、パイプを作って
  * 待ち受けの 0 番にする */
 int session_listen(const char *name);
+/* host0 の fd 0/1/2 を /dev/null でふさぐ (session_listen もする)。ほかのスレッドが LKL を使い始める前に呼ぶ。空いた
+ * fd 0〜2 をほかのスレッドの open が受け取ると、セッションの端末の fd 0 を閉じられることがある */
+void session_std_fds(void);
 int session_broker_listen(const char *name);
 /* pipesec.c: ydkd を動かしているユーザー、SYSTEM、Administrators だけが触れるパイプの属性。作れなければ NULL */
 SECURITY_ATTRIBUTES *pipe_user_sa(void);
@@ -162,6 +172,10 @@ DWORD64 sandbox_mitigation_gui(void);
 BOOL sandbox_create_process_gui(const char *exe, char *cmd, DWORD flags, STARTUPINFOA *si, PROCESS_INFORMATION *pi);
 int sandbox_limit_gui_job(HANDLE job);
 int session_run_detached(const char *cmd);
+/* ydk.conf の env で付けた値 (session.c。無ければ NULL) */
+const char *session_conf_env(const char *name);
+/* Waydroid の overlay に GPU の部品を置く / 外す (waydroid.c) */
+void waydroid_gpu_sync(int on, const char *adapter);
 /* システムディストリ (boot_set_system) に chroot して root で /bin/sh -c cmd を動かす。envs は NULL で終わる
  * 追加の環境変数 (NULL でもよい)。マウントできていなければ -1 */
 int session_run_system(const char *cmd, const char *const *envs);
@@ -220,6 +234,23 @@ void audio_on_broker(struct bk_slot *c);
 #define RDP_PORT 3390
 #define RDP_NETNS "/run/ydkg/rdp-netns"
 int rdp_start(void);
+/* interop.c: Linux から Windows の .exe を動かす (ydk.conf の interop = true)。interop_set は起動の前に、interop_start は
+ * boot_kernel の後で (LKL の中で待ち始める。待てなければ切る)。interop_enabled は do_execve が MZ を中継に替えるか */
+void interop_set(int on);
+int interop_enabled(void);
+int interop_start(void);
+/* Windows の PATH を Linux の PATH の最後に足すか (ydk.conf の interop_path。既定は足す。interop_start の前に)。
+ * interop_winpath は足すもの (':' 区切り。足さないときは NULL) */
+void interop_set_path(int on);
+const char *interop_winpath(void);
+/* 分けたときの broker: Windows のプロセスを作るなどの頼み (BK_INTEROP*) */
+void interop_on_broker(struct bk_slot *c);
+/* open.c: Linux から URL とファイルを Windows の既定のアプリで開く (ydkopen。ydk.conf の open。既定は入れる)。open_set は
+ * 起動の前に、open_start は boot_kernel の後で。open_on_broker は分けたときの broker の頼み (BK_OPEN) */
+void open_set(int on);
+int open_enabled(void);
+int open_start(void);
+void open_on_broker(struct bk_slot *c);
 /* server.c: ydkproc を入れるジョブ */
 HANDLE server_job(void);
 /* relay.c: 名前付きパイプと LKL の中の unix ソケットの中継を始める ("名前=パス") */

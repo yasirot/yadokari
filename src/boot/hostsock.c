@@ -26,6 +26,7 @@
 #include <lkl_host.h>
 #include "boot.h"
 #include "../runtime/runtime.h"
+#include "../lkp.h"
 
 /* mingw のヘッダに無いもの (Windows SDK の値) */
 #ifndef SIO_UDP_CONNRESET
@@ -923,6 +924,8 @@ static long long hs_send(long long hd, const void *buf, unsigned long long len, 
 			 int alen)
 {
 	struct hsock *h = H(hd);
+	/* Winsock は予約だけのスロットのページで失敗する (lkp.h) */
+	lkp_slot_commit(buf, (size_t)len);
 	if (h->icmp)
 		return icmp_send(h, buf, len, addr, alen);
 	int wf = ((flags & LX_MSG_OOB) ? MSG_OOB : 0) | ((flags & LX_MSG_DONTROUTE) ? MSG_DONTROUTE : 0);
@@ -940,6 +943,8 @@ static long long hs_send(long long hd, const void *buf, unsigned long long len, 
 	}
 	if (r < 0) {
 		int e = WSAGetLastError();
+		if (e == WSAEFAULT)
+			lkr_log("hostsock: 送る元 %p を読めません (WSAEFAULT)", buf);
 		if (e == WSAENOTCONN && h->type == SOCK_DGRAM)
 			return -LE_DESTADDRREQ;
 		if (e == WSAENOTCONN && h->type == SOCK_STREAM)
@@ -1014,6 +1019,7 @@ static int recv_pktinfo(struct hsock *h, char *buf, int n, int wf, struct sockad
 static long long hs_recv(long long hd, void *buf, unsigned long long len, int *flags, void *addr, int *alen)
 {
 	struct hsock *h = H(hd);
+	lkp_slot_commit(buf, (size_t)len);
 	if (h->icmp)
 		return icmp_recv(h, buf, len, flags, addr, alen);
 	int wf = ((*flags & LX_MSG_OOB) ? MSG_OOB : 0) | ((*flags & LX_MSG_PEEK) ? MSG_PEEK : 0);
@@ -1049,8 +1055,11 @@ static long long hs_recv(long long hd, void *buf, unsigned long long len, int *f
 		return r;
 	}
 	r = recv(h->s, buf, n, wf);
-	if (r < 0)
+	if (r < 0) {
+		if (WSAGetLastError() == WSAEFAULT)
+			lkr_log("hostsock: 受け先 %p に書けません (WSAEFAULT)", buf);
 		return werr();
+	}
 	if (alen)
 		*alen = 0;
 	return r;
@@ -1217,6 +1226,7 @@ static int hs_setsockopt(long long hd, int level, int opt, const void *val, int 
 		struct linger l = {(u_short)(lv[0] && lv[1] == 0), 0};
 		return setsockopt(h->s, SOL_SOCKET, SO_LINGER, (char *)&l, sizeof l) ? (int)werr() : 0;
 	}
+	lkp_slot_commit(val, (size_t)len);
 	if (setsockopt(h->s, wl, wo, val, len)) {
 		/* TCP_MAXSEG は Windows では読むだけ。Linux は付けられる (pasta が付ける) ので、受け付けて何もしない */
 		if (wl == IPPROTO_TCP && wo == TCP_MAXSEG)

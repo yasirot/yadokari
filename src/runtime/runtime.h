@@ -39,6 +39,39 @@ struct linux_image {
 	u64 brk_max;    /* brk の上限 (予約済みの範囲の終わり) */
 };
 
+/*
+ * ia32.c: i386 の ELF を x86 の互換モード (cs=0x23) で動かす (internal/ia32.md)。lkr_ia32 はこのプロセスのプログラムが
+ * i386 のとき 1 (elf.c が立てる)
+ */
+extern int lkr_ia32;
+#define IA32_TOP 0xffffe000ull       /* i386 のプログラムが使える番地の上端 (Linux の 64 ビットのカーネルの i386 と同じ) */
+#define IA32_MMAP_TOP 0xf7ff0000ull  /* 番地の指定の無い mmap はここから下に置く */
+int ia32_capable(void);              /* TEB が 4GB より下にある (ydkproc32.exe) */
+u64 ia32_find_free(u64 size, u64 below); /* below より下の空いた所の一番上 (64KB 境界)。無ければ 0 */
+u32 ia32_mmap_anon(u32 len);              /* 4GB より下の無名の写像 (Linux の mmap)。0 なら失敗 */
+void ia32_munmap_anon(u32 addr, u32 len);
+/* vk32.c: 32 ビットの Vulkan のブリッジ。i386 の yadokari だけの syscall (ia32.c の VK32_NR) */
+i64 vk32_syscall(u32 id, u32 args, u32 retp);
+__attribute__((noreturn)) void lkr_ia32_enter(u64 entry, u64 sp); /* 互換モードの entry へ (esp = sp) */
+void ia32_fix_resume(struct _CONTEXT *c); /* VEH から続ける文脈が互換モードなら、64 ビットのスタブを通して戻す */
+int ia32_trap(struct _CONTEXT *c, struct _EXCEPTION_RECORD *er); /* 互換モードの int $0x80 なら処理して 1 */
+u64 ia32_sysinfo(void);              /* AT_SYSINFO (__kernel_vsyscall) */
+u64 ia32_vdso_base(void);            /* AT_SYSINFO_EHDR (32 ビットの vDSO) */
+u32 ia32_sigtrap_ret(u32 ip);        /* 速い経路の後でシグナルを配る int3 なら、戻り先 (vsyscall の ret)。違えば 0 */
+void fast_xsave_init(void);          /* fast.c */
+/* gs32.c: i386 のプログラムの %gs (Linux のベースは TEB の TLS の枠、%gs の命令はトランポリンへ) */
+int gs32_init(void);
+void gs32_set(u32 base);
+u32 gs32_get(void);
+void gs32_patch(u8 *code, u32 addr, u64 len); /* code は書ける写し (addr の中身) */
+u32 gs32_redirect(u32 ip);           /* int3 にした %gs の命令ならそのトランポリン */
+int gs32_seg_load(struct _CONTEXT *c); /* %gs / %fs へのセレクタの mov (#GP) を真似たら 1 */
+void gs32_fork_lock(int lock);       /* fork の間 (elf_fork_lock から) */
+void gs32_forget(u32 addr, u64 len); /* 外した範囲の int3 の行を消す (elf_forget から) */
+void sig_sigreturn32(struct _CONTEXT *c);           /* signal.c: i386 の rt_sigreturn */
+void sig_sigreturn32_old(struct _CONTEXT *c);       /* signal.c: i386 の sigreturn (119) */
+void sig_siginfo_to32(const u8 *si, u8 *o);         /* signal.c: x86-64 の siginfo を i386 の形に */
+
 /* ucopy.c: ユーザーのメモリの読み書き。例外 (不正なポインタ) なら -EFAULT (-14) */
 i64 uc_copy(void *dst, const void *src, u64 n);
 i64 uc_strnlen(const char *s, u64 max);
@@ -108,8 +141,15 @@ void lk_thread_owner(void);
 void lk_native_wait(int on);
 /* その通信路にシグナルが届いたときに鳴るイベント (無ければ NULL) */
 void *lk_thread_sigevent(void *rpc);
+/* その通信路のスレッドを futex の待ちから起こした: ydkd のサーバーが眠っていれば起こしておく (rpc.c) */
+void lk_thread_poke(void *rpc);
 /* LKL のタスクを exit で終え、通信路を閉じる (呼んだスレッドの通信路でなくてもよい) */
 void lk_thread_exit(void *rpc, int code);
+/* lk_thread_exit を分けたもの: exit の往復 (スレッドの CPU 時間 (ns) も一緒に知らせる)。1 を返したら通信路は次のスレッドに使い回す
+ * ので閉じずに lk_thread_detach で外すだけにし、0 なら lk_thread_close で閉じる (ydkproc/rpc.c の exit_call) */
+int lk_thread_exit_call(void *rpc, int code, u64 utime_ns, u64 stime_ns);
+void lk_thread_close(void *rpc);
+void lk_thread_detach(void *rpc);
 /* fork の子で、親のほかのスレッドの通信路を外す */
 void lk_thread_drop(void *rpc);
 /*
@@ -150,6 +190,10 @@ static inline i64 lk6(long nr, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f)
 i64 lk_shm_get(int kind, i64 a, i64 b, HANDLE *section, u64 *gid, u64 *size);
 /* 直前の lk_shm_get がファイルの区画を返したときの、区画を作ったときのファイルの大きさ (その先の区画の中身は 0) */
 u64 lk_shm_fsize(void);
+/* 同じく、区画が予約だけで作ったもの (SEC_RESERVE。触ったページだけをコミットする) か */
+u64 lk_shm_lazy(void);
+/* 同じく、共有の写像で後から書けるようにできないか (VM_MAYWRITE 無し) */
+u64 lk_shm_nowrite(void);
 /* ファイルの区画 gid の [off, off + len) で、ファイルと違うページをファイルに書き戻す (msync、munmap) */
 #define LK_SHM_SYNC 5
 i64 lk_shm_sync(u64 gid, u64 off, u64 len);
@@ -162,11 +206,14 @@ i64 lk_shm_remap(u64 gid, u64 need, HANDLE have, HANDLE *section, u64 *ngid, u64
 /* LK_SHM_FILE で、fd が O_RDWR でも必ず読むだけのハンドルにする (読むだけのファイルの MAP_PRIVATE を共有の区画で
  * 写す。書き込みはそのプロセスの書き込み時コピーにする。shm.c の shm_mmap_private) */
 #define LK_SHM_FILE_RO 8
+/* LK_SHM_FAULT: オンデマンド読み込みのファイル区画 (lazy == 2) の [off, off + len) をコミットして読む */
+#define LK_SHM_FAULT 9
 /* LK_SHM_FILE と LK_SHM_FILE_RO に足す: 書き込みも実行も無いデータの写像で、MAP_FIXED でない。hostfs の大きなファイル
  * なら、ydkd は Windows のファイルを写す区画 (全体を読み込まない。大きさはファイルの大きさちょうどで、ページの倍数とは
  * 限らない) を渡してよい (ydkd/shm.c の file_section) */
 #define LK_SHM_DIRECT 0x100
 i64 lk_shm_detached(void);
+i64 lk_shm_fault(u64 gid, u64 off, u64 len);
 /* プロセスをまたぐ futex (共有の区画の上のもの)。op は LK_FX_*。timeout は 100ns 単位 (負なら無期限) */
 #define LK_FX_QUEUE 1   /* 待つ者として並ぶ (値を確かめる前) */
 #define LK_FX_UNQUEUE 2 /* 並んだのを取り消す */
@@ -256,6 +303,10 @@ int ph_split(u64 addr, u64 len);
 int ph_unsplit(u64 addr, u64 len);
 void *ph_split_view(HANDLE h, u64 addr, u64 off, u64 len, int exec);
 int ph_unsplit_view(u64 addr, u64 len);
+int ph_demand_ok(void);
+void *ph_demand_reserve(u64 len);
+int ph_demand_map(HANDLE h, u64 addr, u64 off, u64 len, DWORD prot);
+void ph_demand_unmap(u64 base, u64 len);
 
 /* procmaps.c: /proc/self/maps を ydkproc が答える */
 #define MAPS_NOT (1ll << 62)          /* maps_open: 自分の maps ではない (LKL に渡す) */
@@ -358,6 +409,8 @@ extern size_t lkr_auxv_len;
 int ncpu_count(void);
 /* sys.c: タスクの CPU 時間を LKL に知らせる (1: 終わるプロセスの全体、0: 終わるスレッド、2: 動いているスレッド) */
 void sys_report_cputime(int whole);
+/* sys.c: 終わるスレッドの CPU 時間 (100ns) を数え、知らせ済みに足す (知らせるのは exit の要求で。lk_thread_exit_call) */
+void sys_thread_exit_cputime(u64 *ut, u64 *st);
 /* sys.c: RLIMIT_CPU を LKL から読み直す (起動したときと変えたとき) */
 void sys_rlimit_cpu_refresh(void);
 
@@ -405,8 +458,51 @@ int mem_commit_low(u64 want);
 int mem_lazy_fault(u64 addr, u64 kind);
 void mem_commit_range(u64 addr, u64 len);
 void mem_commit_stack(u64 sp);
+/* スタックを syscall のたびに伸ばす (sys.c)。mem_stack_lazy: スレッドが Linux のコードを始める前に、そのスレッド (t) の
+ * スタック (sp) の下を遅延にする。mem_stack_check: syscall の入口で、rsp の下の余白が少なければコミットする */
+struct lthread;
+void mem_stack_lazy(struct lthread *t, u64 sp);
+void mem_stack_grow(struct lthread *t, u64 rsp);
+void mem_stack_stop(void);              /* このプロセスでやめる (今のスレッドは今、ほかは次の syscall で全部コミット) */
+void mem_stack_unlazy(struct lthread *t);
+void mem_stack_teb_restore(struct lthread *t); /* スレッドの終わりに TEB の DeallocationStack を戻す */
+void mem_stack_enter(struct lthread *t);
+/* fork の子と書き込み時コピーで共有する私有のメモリ (sys.c の cow) */
+int mem_cow_fault(u64 addr, u64 kind);
+DWORD mem_cow_prot(u64 a);
+int thread_stack_hit(u64 lo, u64 hi); /* thread.c */
+extern int lkr_stk_stop;
+#define mem_stack_check(t, rsp)                                                                                         \
+	do {                                                                                                            \
+		struct lthread *t_ = (t);                                                                               \
+		u64 r_ = (rsp);                                                                                         \
+		if (t_ && t_->stk_commit && lkr_stk_stop)                                                              \
+			mem_stack_unlazy(t_);                                                                           \
+		if (t_ && t_->stk_commit && r_ >= t_->stk_lo && r_ < t_->stk_top &&                         \
+		    (r_ < t_->stk_commit || r_ - t_->stk_commit < t_->stk_grow / 2))                                         \
+			mem_stack_grow(t_, r_);                                                                         \
+		if (t_ && t_->stk_commit)                                                                               \
+			mem_stack_enter(t_);                                                                            \
+	} while (0)
+/* TEB の StackLimit を 0x10000 に戻す (カーネルがガードページでスタックを伸ばすと書き換える。trap.c の kstack_enter) */
+static inline void mem_stack_limit(void)
+{
+	u64 sl;
+	__asm__ volatile("mov %%gs:0x10, %0" : "=r"(sl));
+	if (sl != 0x10000)
+		__asm__ volatile("movq $0x10000, %%gs:0x10" : : : "memory");
+}
 void mem_lazy_off(void);
 void mem_lazy_forget(u64 addr, u64 len); /* 範囲を遅延の表から外す (解放する前に) */
+/* 予約だけの共有の区画のビューを遅延の範囲にする / 保護を変える / コミット済みの所だけコピーする (sys.c) */
+void mem_lazy_view(u64 lo, u64 hi, DWORD prot, int commit);
+void mem_demand_view(u64 lo, u64 hi, DWORD prot, u64 gid, u64 goff, HANDLE h);
+void mem_protect_range(u64 lo, u64 hi, DWORD prot);
+void mem_copy_committed(void *dst, u64 a, u64 n);
+/* jit.c: 遅延のコミットで [lo, hi) が使えるようになった (書く側のビューの見張りを付け直す) */
+void jit_lazy_committed(u64 lo, u64 hi);
+/* jit.c: jit_pair で見つけた W を読むだけにする (shm.c が自分の錠を放してから呼ぶ) */
+void jit_pair_flush(void);
 int mem_query(u64 addr, MEMORY_BASIC_INFORMATION *mi);
 void mem_fork_lock(int lock);
 /* trap.c: ydkd のデバッガが例外を最初の機会で受けている (Go のプロセス) */
@@ -416,7 +512,7 @@ int maps_in_main_stack(u64 addr);
 
 /* vdso.c: 自前の vDSO と時計 */
 void vdso_init(void);      /* LKL の MONOTONIC と REALTIME の差を読む (最初のスレッドで、エントリの前に) */
-u64 vdso_image(void);      /* AT_SYSINFO_EHDR に渡す ELF の像 */
+u64 vdso_image(void);      /* AT_SYSINFO_EHDR に渡す ELF のイメージ */
 /* syscall が終わるたびに 1 増える (sys_call)。粗い時計の控えを捨てる印。どのスレッドも書くので、読むだけの値と
  * キャッシュラインを分ける */
 struct vdso_gen {
@@ -503,12 +599,19 @@ struct lthread {
 	u64 cpu_seen[2];          /* thread_post_local が前に見た CPU のサイクル数 (ITIMER_VIRTUAL、PROF ごと) */
 	u64 cpu_report_at;        /* CPU 時間を LKL に前に知らせた時刻 (GetTickCount64。sys.c) */
 	u64 base_k, base_u;       /* 始めたときの Windows のスレッドの CPU 時間 (100ns。スレッドを使い回すので引く。thread_times) */
+	u64 exit_cpu[2];          /* 終わるスレッドのユーザーとカーネルの CPU 時間 (100ns。exit の要求に載せる。sys_thread_exit_cputime) */
 	volatile int released;    /* 終わった後、Windows のスレッドが exit_stack を離れた (使い回すとき。reap が解放してよい) */
 	u64 clear_child_tid;      /* set_tid_address / CLONE_CHILD_CLEARTID */
 	u64 robust_head;          /* set_robust_list (futex.c が終わるときにたどる) */
 	struct _CONTEXT *ctx;     /* int3 の経路で処理中の syscall の CONTEXT (clone が使う)。速い経路では NULL */
 	u64 fast_nr;              /* 速い経路でいま処理している syscall */
 	u64 sys_rsp;              /* いま処理している syscall の Linux のスタックの rsp (sigaltstack が見る) */
+	/* syscall のたびに伸ばすスタック (sys.c の mem_stack_lazy)。[stk_lo, stk_commit) は遅延、[stk_commit, stk_top) は
+	 * コミット済み。stk_commit が 0 なら扱っていない */
+	u64 stk_lo, stk_top, stk_commit;
+	u64 stk_grow; /* syscall のときに rsp の下をこれだけコミットしておく (スタックの大きさの 1/8、256KB〜1MB) */
+	u64 stk_dealloc; /* 書き換える前の TEB の DeallocationStack (スレッドの終わりに戻す。0 なら書き換えていない) */
+	u64 stk_dl;      /* 次の syscall の入口で TEB の DeallocationStack にする値 (0 なら無し) */
 	u64 sys_ip;               /* いま処理している syscall の命令の次の番地 (seccomp_data の instruction_pointer) */
 	/* seccomp (seccomp.c)。sc_mode は 0 (無し)、1 (strict)、2 (フィルタ)。ほかのスレッドの TSYNC も書く */
 	struct sc_filter *sc;
@@ -553,6 +656,12 @@ struct lthread {
 	 * 取る前の vdso_gen */
 	i64 crs_ns[2], crs_at[2];
 	u32 crs_gen[2];
+	/* i386 のプログラム (ia32.c): set_thread_area の枠 (GDT の 12〜14) のベースと、使っているか。clone は親のものを受け継ぐ */
+	u32 ia32_tls[3];
+	u8 ia32_tls_set[3];
+	int ia32_settls_idx;      /* clone の CLONE_SETTLS の user_desc の枠 (0〜2。ia32.c が入れ、thread_clone が見る) */
+	int ia32_gs_idx;          /* いま %gs に入っている枠 (0〜2。gs32.c) */
+	u64 ia32_unmap_at, ia32_unmap_len; /* 例外の記録が載っている自分のスタックの munmap。exit のときに外す (ia32.c) */
 	/* 終了処理用のスタック。clear_child_tid に 0 を書くと glibc はこのスレッドのスタックを使い回すので、
 	 * 書く前にここへ移る (Linux ではカーネルが最後に書く) */
 	u8 exit_stack[64 << 10] __attribute__((aligned(16)));
@@ -653,6 +762,8 @@ u64 thread_cpu_time(long tid);
 /* 非同期の配送のための監視スレッドを起こす / 止める */
 void sig_monitor_start(struct lthread *t);
 void sig_monitor_stop(struct lthread *t);
+/* 監視スレッドに止まるように知らせるだけ (待たない)。sig_monitor_stop は後で (通信路を閉じる前に) 呼ぶ */
+void sig_monitor_stop_begin(struct lthread *t);
 /* fork の子で呼ぶ (保留中のシグナルを捨て、監視スレッドを作り直す) */
 void sig_after_fork(void);
 /* シグナルの syscall。扱ったら 1 を返し *ret に結果 */

@@ -134,7 +134,7 @@ try {
 		Usr "setsid -f sh -c 'timeout 120 foot' </dev/null >/dev/null 2>&1" | Out-Null
 		$hf = Wait-Window 'foot'
 		Start-Sleep -Milliseconds 1500
-		$id = Sys "sed -n `"s/^.*窓 \([0-9]*\) (トップレベル.*を作りました: .*'foot'.*/\1/p`" /run/ydkg/weston.log | tail -n 1"
+		$id = Sys "sed -n `"s/^.*ウィンドウ \([0-9]*\) (トップレベル.*を作りました: .*'foot'.*/\1/p`" /run/ydkg/weston.log | tail -n 1"
 		if ($hf -eq [IntPtr]::Zero -or $id -notmatch '^\d+$') {
 			Check $false "foot の窓が出る (weston.log の窓の番号 $id)"
 		} else {
@@ -148,17 +148,17 @@ try {
 			Drag $hf $tx $ty $steps 50
 			$r1 = Rect $hf
 			$w1 = $r1.R - $r1.L
-			$sw1 = [int](Sys "grep -c '窓 $id をモニター .* (動かしている' /run/ydkg/weston.log")
+			$sw1 = [int](Sys "grep -c 'ウィンドウ $id をモニター .* (動かしている' /run/ydkg/weston.log")
 			Check ($r1.L + $tx * $s2 / $s1 -ge $half -and [Math]::Abs($w0 / $s1 - $w1 / $s2) -le 2) "foot を右のモニターへドラッグすると右のモニターの倍率になる (($($r1.L),$($r1.T)) ${w1}x$($r1.B - $r1.T))"
 			Check ($sw1 -eq 1) "境目を越えたとき、窓のモニターは 1 度だけ替わる ($sw1 回)"
-			$last = Sys "grep '窓 $id の絵' /run/ydkg/weston.log | tail -n 1 | grep -c 'そのまま'"
+			$last = Sys "grep 'ウィンドウ $id の絵' /run/ydkg/weston.log | tail -n 1 | grep -c 'そのまま'"
 			Check ($last -eq '1') 'foot は右のモニターの倍率で描き直し、窓は伸び縮みさせずに出す'
 			$tx2 = [int](100 * $s2); $ty2 = [int](18 * $s2)
 			$dist = ($r1.L + $tx2) - $half + 300
 			Drag $hf $tx2 $ty2 ([int][Math]::Ceiling($dist / 50)) (-50)
 			$r2 = Rect $hf
 			$w2 = $r2.R - $r2.L
-			$sw2 = [int](Sys "grep -c '窓 $id をモニター .* (動かしている' /run/ydkg/weston.log")
+			$sw2 = [int](Sys "grep -c 'ウィンドウ $id をモニター .* (動かしている' /run/ydkg/weston.log")
 			Check ($r2.L + $tx2 * $s1 / $s2 -lt $half -and [Math]::Abs($w2 - $w0) -le 2) "左へ戻すと元の大きさに戻る (($($r2.L),$($r2.T)) ${w2}x$($r2.B - $r2.T))"
 			Check ($sw2 -eq 2) "戻すときも窓のモニターは 1 度だけ替わる (合わせて $sw2 回)"
 		}

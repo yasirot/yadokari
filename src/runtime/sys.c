@@ -22,6 +22,8 @@
 #include <lkl.h>
 #include <lkl_host.h>
 #include "runtime.h"
+#include "../lkp.h"
+#include "../tt.h"
 
 /* --- x86-64 の syscall 番号 (arch/x86/entry/syscalls/syscall_64.tbl) -------- */
 enum {
@@ -637,10 +639,14 @@ static void split_release(u64 lo, u64 hi)
 #define SEG_SHARE_MIN (64ull << 10)  /* 予約の途中への MAP_FIXED を共有の区画で写す最小の大きさ (seg_view) */
 #define SEG_FILE_MAX (256ull << 20)  /* これより大きなファイルは、写す長さがファイルの 1/4 以上のときだけ (seg_view) */
 #define LAZY_CHUNK (256ull << 10)
+#define DEMAND_CHUNK (4ull << 10)
 
 static struct lazy {
 	u64 lo, hi;
 	DWORD prot;
+	u64 gid;  /* 非 0: オンデマンド読み込みのファイル区画 (LK_SHM_FAULT) */
+	u64 goff; /* lo に対応する区画内オフセット */
+	HANDLE h; /* 非 NULL: placeholder 予約 + MapViewOfFile3 による原子的マッピング */
 } *lazy;
 static int nlazy, caplazy;
 static CRITICAL_SECTION lazy_cs;
@@ -678,8 +684,8 @@ static int lazy_index(u64 a)
 	return l;
 }
 
-/* [lo, hi) を保護 prot の遅延の範囲にする (prot が 0 なら外す)。lazy_cs を持って。表を広げられなければ -1 */
-static int lazy_set(u64 lo, u64 hi, DWORD prot)
+/* [lo, hi) を保護 prot の遅延の範囲にする (prot が 0 なら外す)。gid != 0 はオンデマンドファイル区画。lazy_cs を持って */
+static int lazy_set_ex(u64 lo, u64 hi, DWORD prot, u64 gid, u64 goff, HANDLE h)
 {
 	if (lo >= hi)
 		return 0;
@@ -700,17 +706,21 @@ static int lazy_set(u64 lo, u64 hi, DWORD prot)
 	struct lazy ins[3];
 	int n = 0;
 	if (i < j && lazy[i].lo < lo)
-		ins[n++] = (struct lazy){lazy[i].lo, lo, lazy[i].prot};
+		ins[n++] = (struct lazy){lazy[i].lo, lo, lazy[i].prot, lazy[i].gid, lazy[i].goff, lazy[i].h};
 	if (prot)
-		ins[n++] = (struct lazy){lo, hi, prot};
-	if (i < j && lazy[j - 1].hi > hi)
-		ins[n++] = (struct lazy){hi, lazy[j - 1].hi, lazy[j - 1].prot};
+		ins[n++] = (struct lazy){lo, hi, prot, gid, goff, h};
+	if (i < j && lazy[j - 1].hi > hi) {
+		u64 tail_goff = lazy[j - 1].gid ? lazy[j - 1].goff + (hi - lazy[j - 1].lo) : 0;
+		ins[n++] = (struct lazy){hi, lazy[j - 1].hi, lazy[j - 1].prot, lazy[j - 1].gid, tail_goff, lazy[j - 1].h};
+	}
 	memmove(&lazy[i + n], &lazy[j], (nlazy - j) * sizeof *lazy);
 	memcpy(&lazy[i], ins, n * sizeof *ins);
 	nlazy += n - (j - i);
-	/* 隣り合って同じ保護ならまとめる */
+	/* 隣り合って同じ保護・同じ区画かつ連続ならまとめる */
 	for (int k = i > 0 ? i - 1 : 0; k + 1 < nlazy && k <= i + n;) {
-		if (lazy[k].hi == lazy[k + 1].lo && lazy[k].prot == lazy[k + 1].prot) {
+		int same_src = lazy[k].gid == lazy[k + 1].gid && lazy[k].h == lazy[k + 1].h &&
+			       (!lazy[k].gid || lazy[k].goff + (lazy[k].hi - lazy[k].lo) == lazy[k + 1].goff);
+		if (lazy[k].hi == lazy[k + 1].lo && lazy[k].prot == lazy[k + 1].prot && same_src) {
 			lazy[k].hi = lazy[k + 1].hi;
 			memmove(&lazy[k + 1], &lazy[k + 2], (nlazy - k - 2) * sizeof *lazy);
 			nlazy--;
@@ -719,6 +729,11 @@ static int lazy_set(u64 lo, u64 hi, DWORD prot)
 		}
 	}
 	return 0;
+}
+
+static int lazy_set(u64 lo, u64 hi, DWORD prot)
+{
+	return lazy_set_ex(lo, hi, prot, 0, 0, NULL);
 }
 
 /* [lo, hi) と重なる遅延の範囲があるか (lazy_cs を持って) */
@@ -812,14 +827,25 @@ static int lazy_commit(u64 lo, u64 hi, DWORD prot)
  */
 int mem_commit_low(u64 want)
 {
+	/* 十分な空きコミットがある間は 50ms 以内の小さな要求で毎回 GlobalMemoryStatusEx を呼ばない */
+	static volatile LONG64 ok_until;
+	if (want < (16ull << 20)) {
+		u64 now = GetTickCount64();
+		if (now < (u64)__atomic_load_n(&ok_until, __ATOMIC_RELAXED))
+			return 0;
+	}
 	MEMORYSTATUSEX ms = {sizeof ms};
 	if (!GlobalMemoryStatusEx(&ms))
 		return 0;
 	u64 reserve = ms.ullTotalPageFile / 16;
 	if (reserve < (1ull << 30))
 		reserve = 1ull << 30;
-	if (ms.ullAvailPageFile >= reserve && ms.ullAvailPageFile - reserve >= want)
+	if (ms.ullAvailPageFile >= reserve && ms.ullAvailPageFile - reserve >= want) {
+		if (ms.ullAvailPageFile - reserve >= (256ull << 20))
+			__atomic_store_n(&ok_until, (LONG64)(GetTickCount64() + 50), __ATOMIC_RELAXED);
 		return 0;
+	}
+	__atomic_store_n(&ok_until, 0, __ATOMIC_RELAXED);
 	static volatile LONG64 logged; /* 最後に出した時刻 (GetTickCount64)。10 秒に 1 回まで */
 	u64 now = GetTickCount64(), last = (u64)logged;
 	if (now - last >= 10000 && InterlockedCompareExchange64(&logged, (LONG64)now, (LONG64)last) == (LONG64)last)
@@ -829,14 +855,71 @@ int mem_commit_low(u64 want)
 	return 1;
 }
 
+static SRWLOCK demand_locks[64];
+
 int mem_lazy_fault(u64 addr, u64 kind)
 {
 	if (!__atomic_load_n(&nlazy, __ATOMIC_RELAXED))
 		return 0;
 	int ok = 0, oom = 0;
+	u64 clo = 0, chi = 0; /* コミットした範囲 */
 	lazy_lock();
 	int i = lazy_index(addr);
 	if (i < nlazy && lazy[i].lo <= addr) {
+		if (lazy[i].gid) {
+			/* オンデマンド読み込みのファイル区画: ydkd に 4 KiB チャンクを完全に読ませてから、
+			 * placeholder を MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) で原子的に公開する */
+			DWORD prot = lazy[i].prot;
+			if (!prot_allows(prot, kind)) {
+				lazy_unlock();
+				return 0;
+			}
+			u64 lo = addr & ~(DEMAND_CHUNK - 1), hi = lo + DEMAND_CHUNK, pg = PAGE_DOWN(addr);
+			if (lo < lazy[i].lo)
+				lo = lazy[i].lo;
+			if (hi > lazy[i].hi)
+				hi = lazy[i].hi;
+			u64 gid = lazy[i].gid;
+			u64 foff = lazy[i].goff + (lo - lazy[i].lo);
+			u64 flen = hi - lo;
+			HANDLE h = lazy[i].h;
+			lazy_unlock();
+			SRWLOCK *dl = &demand_locks[(lo >> 12) & 63];
+			AcquireSRWLockExclusive(dl);
+			MEMORY_BASIC_INFORMATION mi;
+			if (VirtualQuery((void *)pg, &mi, sizeof mi) && mi.State == MEM_COMMIT) {
+				int allow = prot_allows(mi.Protect, kind);
+				ReleaseSRWLockExclusive(dl);
+				return allow;
+			}
+			if (mem_commit_low(flen)) {
+				ReleaseSRWLockExclusive(dl);
+				lkr_log("Windows のコミットが足りないので、プロセスを終わらせます (OOM。番地 0x%llx)",
+					(unsigned long long)addr);
+				lk_sigexit(9);
+			}
+			i64 r = lk_shm_fault(gid, foff, flen);
+			if (r == 0) {
+				if (h) {
+					if (!ph_demand_map(h, lo, foff, flen, prot)) {
+						ReleaseSRWLockExclusive(dl);
+						return 0;
+					}
+				} else if (prot != PAGE_READONLY) {
+					DWORD old;
+					VirtualProtect((void *)lo, flen, prot, &old);
+				}
+				ReleaseSRWLockExclusive(dl);
+				return 1;
+			}
+			ReleaseSRWLockExclusive(dl);
+			if (r == -12 /* ENOMEM */) {
+				lkr_log("Windows のコミットが足りないので、プロセスを終わらせます (OOM。番地 0x%llx)",
+					(unsigned long long)addr);
+				lk_sigexit(9);
+			}
+			return 0;
+		}
 		u64 lo = addr & ~(LAZY_CHUNK - 1), hi = lo + LAZY_CHUNK, pg = PAGE_DOWN(addr);
 		if (lo < lazy[i].lo)
 			lo = lazy[i].lo;
@@ -859,25 +942,177 @@ int mem_lazy_fault(u64 addr, u64 kind)
 			return ok;
 		}
 		ok = lazy_commit(lo, hi, lazy[i].prot);
-		if (!ok) /* まとまりでコミットできない (コミットの上限): そのページだけ */
+		if (!ok) { /* まとまりでコミットできない (コミットの上限): そのページだけ */
 			ok = lazy_commit(pg, pg + PAGE_SZ, lazy[i].prot);
+			lo = pg, hi = pg + PAGE_SZ;
+		}
+		if (ok)
+			clo = lo, chi = hi;
 		/* ほかのスレッドが先にコミットした: 触れる保護ならやり直させる (触れないなら本物の違反) */
 		MEMORY_BASIC_INFORMATION mi;
 		if (!ok && VirtualQuery((void *)pg, &mi, sizeof mi) && mi.State == MEM_COMMIT)
 			ok = prot_allows(mi.Protect, kind);
 	}
 	lazy_unlock();
+	/* 共有の区画のビューでコミットしたページは、同じ区画のほかのビューにも現れる (写したときの保護で)。ART の JIT の
+	 * 書く側のビューの見張り (jit.c) を付け直す */
+	if (chi)
+		jit_lazy_committed(clo, chi);
 	return ok;
 }
 
+/*
+ * 予約だけで作った共有の区画 (ydkd/shm.c の new_section の lazy) のビューの [lo, hi) を、保護 prot の遅延の範囲にする
+ * (shm.c の map_section)。コミット済みの所 (ほかのビューやプロセスがコミットした) の保護は今 prot にする (予約とコミットの
+ * 混ざった範囲の VirtualProtect はまとめて失敗する)。遅延をやめたプロセス (mem_lazy_off) か commit なら全部コミットする
+ */
+void mem_lazy_view(u64 lo, u64 hi, DWORD prot, int commit)
+{
+	lazy_lock();
+	int all = commit || !lazy_on;
+	for (u64 p = lo; p < hi;) {
+		MEMORY_BASIC_INFORMATION mi;
+		if (!VirtualQuery((void *)p, &mi, sizeof mi))
+			break;
+		u64 rend = (u64)mi.BaseAddress + mi.RegionSize;
+		if (rend > hi)
+			rend = hi;
+		DWORD old;
+		if (mi.State == MEM_COMMIT)
+			VirtualProtect((void *)p, rend - p, prot, &old);
+		else if (mi.State == MEM_RESERVE && all)
+			VirtualAlloc((void *)p, rend - p, MEM_COMMIT, prot);
+		p = rend;
+	}
+	if (!all)
+		lazy_set(lo, hi, prot);
+	lazy_unlock();
+}
+
+void mem_demand_view(u64 lo, u64 hi, DWORD prot, u64 gid, u64 goff, HANDLE h)
+{
+	lazy_lock();
+	if (!h && prot != PAGE_READONLY) {
+		for (u64 p = lo; p < hi;) {
+			MEMORY_BASIC_INFORMATION mi;
+			if (!VirtualQuery((void *)p, &mi, sizeof mi))
+				break;
+			u64 rend = (u64)mi.BaseAddress + mi.RegionSize;
+			if (rend > hi)
+				rend = hi;
+			if (mi.State == MEM_COMMIT) {
+				DWORD old;
+				VirtualProtect((void *)p, rend - p, prot, &old);
+			}
+			p = rend;
+		}
+	}
+	lazy_set_ex(lo, hi, prot, gid, goff, h);
+	lazy_unlock();
+}
+
+static int lazy_has_demand(u64 lo, u64 hi)
+{
+	for (int i = lazy_index(lo); i < nlazy && lazy[i].lo < hi; i++)
+		if (lazy[i].gid)
+			return 1;
+	return 0;
+}
+
+static void lazy_reprot(u64 lo, u64 hi, DWORD prot)
+{
+	u64 cur = lo;
+	while (cur < hi) {
+		int i = lazy_index(cur);
+		if (i >= nlazy || lazy[i].lo >= hi)
+			break;
+		u64 a = lazy[i].lo > cur ? lazy[i].lo : cur;
+		u64 b = lazy[i].hi < hi ? lazy[i].hi : hi;
+		u64 gid = lazy[i].gid;
+		u64 goff = gid ? lazy[i].goff + (a - lazy[i].lo) : 0;
+		HANDLE h = lazy[i].h;
+		lazy_set_ex(a, b, prot, gid, goff, h);
+		cur = b;
+	}
+}
+
+/* [lo, hi) の保護を prot にする: コミット済みの所は今、遅延の範囲の所は触ってコミットするとき (jit.c の見張り) */
+void mem_protect_range(u64 lo, u64 hi, DWORD prot)
+{
+	lazy_lock();
+	for (u64 p = lo; p < hi;) {
+		MEMORY_BASIC_INFORMATION mi;
+		if (!VirtualQuery((void *)p, &mi, sizeof mi))
+			break;
+		u64 rend = (u64)mi.BaseAddress + mi.RegionSize;
+		if (rend > hi)
+			rend = hi;
+		DWORD old;
+		if (mi.State == MEM_COMMIT)
+			VirtualProtect((void *)p, rend - p, prot, &old);
+		p = rend;
+	}
+	if (lazy_overlaps(lo, hi))
+		lazy_reprot(lo, hi, prot);
+	lazy_unlock();
+}
+
+/* 予約だけのビュー [a, a + n) のうち、コミット済みの所だけを dst にコピーする (残りは 0 にする)。shm.c の mremap */
+void mem_copy_committed(void *dst, u64 a, u64 n)
+{
+	for (u64 p = a; p < a + n;) {
+		MEMORY_BASIC_INFORMATION mi;
+		if (!VirtualQuery((void *)p, &mi, sizeof mi))
+			break;
+		u64 rend = (u64)mi.BaseAddress + mi.RegionSize;
+		if (rend > a + n)
+			rend = a + n;
+		if (mi.State == MEM_COMMIT)
+			memcpy((u8 *)dst + (p - a), (void *)p, rend - p);
+		p = rend;
+	}
+}
+
+static void cow_writable(u64 lo, u64 hi);
+static void cow_privatize(u64 lo, u64 hi);
+
 void mem_commit_range(u64 addr, u64 len)
 {
+	if (addr + len >= addr)
+		cow_writable(addr, addr + len); /* fork の子と共有している所 (cow) も書けるように */
 	if (!__atomic_load_n(&nlazy, __ATOMIC_RELAXED) || addr + len < addr)
 		return;
 	u64 lo = PAGE_DOWN(addr), hi = PAGE_UP(addr + len);
+	u64 cur = lo;
 	lazy_lock();
-	for (int i = lazy_index(lo); i < nlazy && lazy[i].lo < hi; i++)
-		lazy_commit(lazy[i].lo > lo ? lazy[i].lo : lo, lazy[i].hi < hi ? lazy[i].hi : hi, lazy[i].prot);
+	while (cur < hi) {
+		int i = lazy_index(cur);
+		if (i >= nlazy || lazy[i].lo >= hi)
+			break;
+		u64 a = lazy[i].lo > cur ? lazy[i].lo : cur;
+		u64 b = lazy[i].hi < hi ? lazy[i].hi : hi;
+		if (lazy[i].gid) {
+			u64 gid = lazy[i].gid, foff = lazy[i].goff + (a - lazy[i].lo);
+			HANDLE h = lazy[i].h;
+			DWORD prot = lazy[i].prot;
+			lazy_unlock();
+			if (lk_shm_fault(gid, foff, b - a) == 0 && h && prot != PAGE_NOACCESS) {
+				for (u64 pg = a; pg < b; pg += DEMAND_CHUNK) {
+					u64 clen = b - pg < DEMAND_CHUNK ? b - pg : DEMAND_CHUNK;
+					SRWLOCK *dl = &demand_locks[(pg >> 12) & 63];
+					AcquireSRWLockExclusive(dl);
+					MEMORY_BASIC_INFORMATION mi;
+					if (VirtualQuery((void *)pg, &mi, sizeof mi) && mi.State == MEM_RESERVE)
+						ph_demand_map(h, pg, foff + (pg - a), clen, prot);
+					ReleaseSRWLockExclusive(dl);
+				}
+			}
+			lazy_lock();
+		} else {
+			lazy_commit(a, b, lazy[i].prot);
+		}
+		cur = b;
+	}
 	lazy_unlock();
 }
 
@@ -909,6 +1144,10 @@ static int all_committed(u64 lo, u64 hi)
  */
 static struct stk {
 	u64 lo, hi;
+	/* mem_stack_lazy が整えた形 (pkeep が 0 なら無い): 確保の範囲 [sab, stop)、[plo, pkeep - PAGE_SZ) が読み書きの遅延、
+	 * pkeep - PAGE_SZ がガードページ、[pkeep, stop) がコミット済み。使い回すスタックでこの形が残っていれば (stk_prepared_get)、
+	 * mem_stack_lazy は問い合わせをガードページの 1 回だけにする。形を変えるもの (伸ばす、mprotect、遅延をやめる) は消す */
+	u64 sab, stop, plo, pkeep;
 } *stk;
 static int nstk, capstk;
 static SRWLOCK stk_lock = SRWLOCK_INIT;
@@ -925,7 +1164,7 @@ static void stk_add(u64 lo, u64 hi)
 		}
 	}
 	if (nstk < capstk)
-		stk[nstk++] = (struct stk){lo, hi};
+		stk[nstk++] = (struct stk){lo, hi, 0, 0, 0, 0};
 	ReleaseSRWLockExclusive(&stk_lock);
 }
 
@@ -942,6 +1181,51 @@ static void stk_forget(u64 lo, u64 hi)
 	ReleaseSRWLockExclusive(&stk_lock);
 }
 
+/* sp を含む表の範囲の、mem_stack_lazy が整えた形。あれば 1 */
+static int stk_prepared_get(u64 sp, u64 *sab, u64 *stop, u64 *plo, u64 *pkeep)
+{
+	if (!__atomic_load_n(&nstk, __ATOMIC_RELAXED))
+		return 0;
+	int r = 0;
+	AcquireSRWLockShared(&stk_lock);
+	for (int i = 0; i < nstk; i++)
+		if (stk[i].lo < sp && sp <= stk[i].hi) {
+			if (stk[i].pkeep) {
+				*sab = stk[i].sab, *stop = stk[i].stop, *plo = stk[i].plo, *pkeep = stk[i].pkeep;
+				r = 1;
+			}
+			break;
+		}
+	ReleaseSRWLockShared(&stk_lock);
+	return r;
+}
+
+/* sp を含む表の範囲に整えた形を覚える (pkeep が 0 なら消す) */
+static void stk_prepared_set(u64 sp, u64 sab, u64 stop, u64 plo, u64 pkeep)
+{
+	if (!__atomic_load_n(&nstk, __ATOMIC_RELAXED))
+		return;
+	AcquireSRWLockExclusive(&stk_lock);
+	for (int i = 0; i < nstk; i++)
+		if (stk[i].lo < sp && sp <= stk[i].hi) {
+			stk[i].sab = sab, stk[i].stop = stop, stk[i].plo = plo, stk[i].pkeep = pkeep;
+			break;
+		}
+	ReleaseSRWLockExclusive(&stk_lock);
+}
+
+/* [lo, hi) と重なる範囲の整えた形を消す (hi が ~0 なら全部) */
+static void stk_prepared_clear(u64 lo, u64 hi)
+{
+	if (!__atomic_load_n(&nstk, __ATOMIC_RELAXED))
+		return;
+	AcquireSRWLockExclusive(&stk_lock);
+	for (int i = 0; i < nstk; i++)
+		if (stk[i].lo < hi && lo < stk[i].hi)
+			stk[i].pkeep = 0;
+	ReleaseSRWLockExclusive(&stk_lock);
+}
+
 static int stk_covers(u64 lo, u64 hi)
 {
 	if (!__atomic_load_n(&nstk, __ATOMIC_RELAXED))
@@ -954,41 +1238,321 @@ static int stk_covers(u64 lo, u64 hi)
 	return r;
 }
 
+static int stk_enabled(void);
+
 void mem_commit_stack(u64 sp)
 {
 	if (!__atomic_load_n(&nlazy, __ATOMIC_RELAXED) || !sp || trap_debugged())
 		return;
-	u64 p = PAGE_UP(sp), lo = p > (8ull << 20) ? p - (8ull << 20) : 0;
+	/* スタックを syscall のたびに伸ばすなら (下の mem_stack_lazy)、子が始める前に要る sp の下だけ */
+	u64 depth = stk_enabled() ? (256ull << 10) : (8ull << 20);
+	u64 top = PAGE_UP(sp), lo = top > depth ? top - depth : 0;
+	/*
+	 * [lo, top) を、Windows の領域と遅延の表の境目で切った区切りの並びにする。VirtualQuery は問い合わせたページから「上へ」
+	 * 同じ状態が続く所を返すので、下から上へたどる (前は sp から下へ 1 ページずつ問い合わせていて、256KB で 64 回、
+	 * pthread の create + join の 1 周で 16µs かかり、その間 lazy_cs を持っていた)。処理は前と同じく sp から下へ: 遅延の所は
+	 * コミットして表から外し、mem_stack_lazy が置いたガードページは外し、ほかのガードページ、触れない所、空き、遅延でない
+	 * 予約で止まる
+	 */
+	struct seg {
+		u64 a, b;
+		DWORD state, prot, lp;
+	} sg[128];
+	int n = 0;
 	lazy_lock();
-	while (p > lo) {
-		int i = lazy_index(p - 1);
-		if (i < nlazy && lazy[i].lo <= p - 1) {
-			u64 a = lazy[i].lo > lo ? lazy[i].lo : lo;
-			lazy_commit(a, p, lazy[i].prot);
-			if (!all_committed(a, p))
+	for (u64 q = lo; q < top;) {
+		MEMORY_BASIC_INFORMATION mi;
+		if (n == (int)(sizeof sg / sizeof *sg)) {
+			/* 細かく割れすぎ (128 を超える区切り): 下のほうは見ず、ここから上だけにする。下に残った遅延の所は、
+			 * コミットの上限のときと同じく触ったときに (mem_lazy_fault) */
+			n = 0;
+			lo = q;
+		}
+		if (!VirtualQuery((void *)q, &mi, sizeof mi)) {
+			n = 0;
+			lo = top;
+			break;
+		}
+		u64 e = (u64)mi.BaseAddress + mi.RegionSize, le;
+		DWORD lp = lazy_prot_at(q, &le);
+		if (le < e)
+			e = le;
+		if (e > top)
+			e = top;
+		sg[n++] = (struct seg){q, e, mi.State, mi.Protect, lp};
+		q = e;
+	}
+	for (int k = n - 1; k >= 0; k--) {
+		struct seg *g = &sg[k];
+		if (g->lp) {
+			lazy_commit(g->a, g->b, g->lp);
+			if (!all_committed(g->a, g->b))
 				break; /* コミットの上限: 残りは触ったときに (mem_lazy_fault) */
-			lazy_set(a, p, 0);
-			p = a;
+			lazy_set(g->a, g->b, 0);
 			continue;
 		}
-		MEMORY_BASIC_INFORMATION mi;
-		if (!VirtualQuery((void *)(p - 1), &mi, sizeof mi) || mi.State != MEM_COMMIT ||
-		    (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+		if (g->state != MEM_COMMIT || (g->prot & PAGE_NOACCESS))
 			break;
-		p = (u64)mi.BaseAddress > lo ? (u64)mi.BaseAddress : lo;
+		if (g->prot == (PAGE_READWRITE | PAGE_GUARD)) {
+			/* 前のスレッドのスタックの、syscall のたびに伸ばすためのガードページ (mem_stack_lazy) を外す */
+			DWORD old;
+			VirtualProtect((void *)g->a, g->b - g->a, PAGE_READWRITE, &old);
+		} else if (g->prot & PAGE_GUARD) {
+			break;
+		}
 	}
 	lazy_unlock();
+}
+/*
+ * スタックを syscall のたびに伸ばす。スレッドのスタック (Android の bionic は 1MB、glibc は 8MB) と最初のスレッドの
+ * スタック (RLIMIT_STACK、既定 8MB) は、例外の記録を積めるように全部コミットしていた。実際に使うのは数十 KB で、
+ * Waydroid ではスレッド 1200 本あまりと 120 プロセスの最初のスレッドで 2GB ほどの Windows のコミットになっていた。
+ * そこで、Linux のコードを始める前に、sp の下の余白 (stk_grow。スタックの大きさの 1/8 で 256KB〜1MB) だけを残してコミットを
+ * 解き、遅延の範囲にする。その下端の直下はガードページにし、TEB の DeallocationStack をこのスタックにする: push で 1 ページ
+ * ずつ伸びるときは、Windows のカーネルがユーザーモードの例外にせずに伸ばす (Windows のスタックと同じ。遅延の範囲の
+ * ページに例外で触ると、記録を積む所が予約だけでプロセスごと終わる)。カーネルが伸ばすと TEB の StackLimit が変わるので、
+ * syscall の入口と VEH で 0x10000 に戻す (trap.c の kstack_enter)。syscall の入口 (mem_stack_check) では、rsp の下の
+ * コミット済みの余白が stk_grow / 2 を切っていれば、rsp の下 stk_grow までコミットする。ページを順に触らないコード
+ * (gcc の -fstack-clash-protection の無いもの) が、syscall の後で余白より大きなフレームを取って一番下から書くと、
+ * ガードページを飛び越えてプロセスごと終わる (Linux なら伸びる。tests/linux/stack/stackgrow.c の bigframe)。
+ * native_gpu で Windows の DLL が Linux のスタックで動くプロセスでは、使い始めた時点でやめる (mem_stack_stop)。
+ * 使わないときは YDK_STACK_COMMIT=1 (今まで通り全部コミット)
+ */
+static int stk_lazy_on = -1;
+
+static int stk_enabled(void)
+{
+	if (stk_lazy_on < 0) {
+		char v[4];
+		stk_lazy_on = !(GetEnvironmentVariableA("YDK_STACK_COMMIT", v, sizeof v) && v[0] == '1');
+	}
+	return stk_lazy_on && lazy_on && !trap_debugged();
+}
+
+/*
+ * mem_stack_lazy が整えた形のスタックか: [lo, keep - PAGE_SZ) が読み書きの遅延の予約、keep - PAGE_SZ がガードページ、
+ * [keep, sp) がコミット済みで遅延の表に無い。glibc は終わったスレッドのスタックを次の pthread_create に使い回すので、前の
+ * スレッドが伸ばさずに終わればこの形のまま残っている。前は毎回 [keep, sp) のコミットの付け直し、[lo, keep) のコミットの
+ * 解き直し (ほかのコアの TLB を消す)、ガードページの付け直しをしていた。MAP_STACK の写像なら stk の表に覚えた形を
+ * 使うので (stk_prepared_get)、これは表に無いスタック (clone に渡した自前のスタックなど) のときだけ
+ */
+static int stack_prepared(u64 lo, u64 keep, u64 sp)
+{
+	MEMORY_BASIC_INFORMATION mi;
+	DWORD lp;
+	if (!vq(lo, &mi, &lp) || mi.State != MEM_RESERVE || lp != PAGE_READWRITE || lo + mi.RegionSize != keep - PAGE_SZ)
+		return 0;
+	if (!VirtualQuery((void *)(keep - PAGE_SZ), &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+	    mi.Protect != (PAGE_READWRITE | PAGE_GUARD) || mi.RegionSize != PAGE_SZ)
+		return 0;
+	if (!VirtualQuery((void *)keep, &mi, sizeof mi) || mi.State != MEM_COMMIT || mi.Protect != PAGE_READWRITE ||
+	    keep + mi.RegionSize < PAGE_UP(sp))
+		return 0;
+	return !lazy_overlaps(keep - PAGE_SZ, PAGE_UP(sp));
+}
+
+/* sp の下に残す余白 (スタックの大きさの 1/8 で 256KB〜1MB) */
+static u64 stk_grow_of(u64 size)
+{
+	u64 grow = size / 8;
+	return grow < (256ull << 10) ? (256ull << 10) : grow > (1ull << 20) ? (1ull << 20) : PAGE_DOWN(grow);
+}
+
+void mem_stack_lazy(struct lthread *t, u64 sp)
+{
+	t->stk_lo = t->stk_top = t->stk_commit = 0;
+	if (!sp || !stk_enabled())
+		return;
+	MEMORY_BASIC_INFORMATION mi;
+	u64 ab, top, lo, keep, grow;
+	/*
+	 * 使い回しの MAP_STACK のスタック: 前のスレッドが整えた形 (stk の表) のまま、ガードページも残っていれば (前のスレッドが
+	 * 伸ばしていない。カーネルが伸ばすとガードページは下へ動く) そのまま使う。VirtualQuery は返す領域の大きさの分だけ
+	 * ページ表を見るので、8MB のスタックの確保の範囲と下端を問い合わせると、それだけで 10µs ほどかかっていた
+	 */
+	if (stk_prepared_get(sp, &ab, &top, &lo, &keep)) {
+		grow = stk_grow_of(top - ab);
+		if (keep == PAGE_DOWN(sp) - grow && VirtualQuery((void *)(keep - PAGE_SZ), &mi, sizeof mi) &&
+		    mi.State == MEM_COMMIT && mi.Protect == (PAGE_READWRITE | PAGE_GUARD) && mi.RegionSize == PAGE_SZ)
+			goto done;
+		stk_prepared_set(sp, 0, 0, 0, 0);
+	}
+	if (!VirtualQuery((void *)(sp - 1), &mi, sizeof mi) || mi.State != MEM_COMMIT || mi.Type != MEM_PRIVATE)
+		return;
+	ab = (u64)mi.AllocationBase;
+	/* 上端: 同じ確保の終わり (64MB より大きい確保はスタックとみなさない。cur_stack_alloc と同じ) */
+	top = ab;
+	while (top - ab <= LAZY_MIN_NODBG && VirtualQuery((void *)top, &mi, sizeof mi) && (u64)mi.AllocationBase == ab &&
+	       mi.State != MEM_FREE)
+		top = (u64)mi.BaseAddress + mi.RegionSize;
+	if (top - ab > LAZY_MIN_NODBG)
+		return;
+	grow = stk_grow_of(top - ab);
+	keep = PAGE_DOWN(sp) - grow;
+	lazy_lock();
+	/* 下端: sp から下へ、読み書きできるコミット済みのページか、読み書きの遅延のページが続く所まで (ガードページ、
+	 * PROT_NONE、確保の外で止まる) */
+	/* 確保の先頭から sp まで上へたどり、sp の直下まで続く読み書きの所 (コミット済み、か読み書きの遅延) の先頭を lo に
+	 * (VirtualQuery の BaseAddress は問い合わせたページから始まる領域の先頭なので、下へはたどれない。下へ 1 ページずつ
+	 * たどると 8MB のスタックで 2000 回、2ms かかっていた) */
+	lo = ab;
+	for (u64 p = ab, spd = PAGE_DOWN(sp); p < spd;) {
+		DWORD lp;
+		if (!vq(p, &mi, &lp) || (u64)mi.AllocationBase != ab)
+			break;
+		u64 e = p + mi.RegionSize;
+		/* 前のスレッドが使ったスタック (glibc は使い回す) には、前に置いたガードページが残っていることがある */
+		int ok = mi.State == MEM_COMMIT ? (mi.Protect & ~PAGE_GUARD) == PAGE_READWRITE
+						: (mi.State == MEM_RESERVE && lp == PAGE_READWRITE);
+		if (!ok)
+			lo = e;
+		p = e;
+	}
+	if (keep <= lo + grow) { /* 小さなスタック: 今まで通り */
+		lazy_unlock();
+		return;
+	}
+	if (!stack_prepared(lo, keep, sp)) {
+		/* [keep, sp) は確かにコミット (使い回しのスタックなら遅延のことがある)。[lo, keep) はコミットを解いて遅延に */
+		lazy_commit(keep, PAGE_UP(sp), PAGE_READWRITE);
+		lazy_set(keep, PAGE_UP(sp), 0);
+		if (!VirtualFree((void *)lo, keep - lo, MEM_DECOMMIT) || lazy_set(lo, keep - PAGE_SZ, PAGE_READWRITE) < 0) {
+			lazy_commit(lo, keep, PAGE_READWRITE);
+			lazy_unlock();
+			return;
+		}
+		/* 下端の直下をガードページにする。TEB の DeallocationStack〜StackBase の中のガードページは、Windows のカーネルが
+		 * ユーザーモードの例外にせずに 1 ページずつ伸ばす (Windows のスタックと同じ。push で伸びるときに例外の記録を積めない
+		 * 問題が起きない)。最初のスレッドの DeallocationStack は Windows のスタック (このスタック) の先頭のまま */
+		VirtualAlloc((void *)(keep - PAGE_SZ), PAGE_SZ, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+	}
+	lazy_unlock();
+	stk_prepared_set(sp, ab, top, lo, keep);
+done:
+	/* TEB の DeallocationStack をこのスタックにするのは、最初の syscall の入口 (mem_stack_enter。処理用のスタックの上)。
+	 * clone の子はまだ Windows のスタックの上で動いていて、そこを伸ばすときにカーネルが範囲の外とみなす。最初の
+	 * スレッドのスタックは Windows のスタックそのもので、DeallocationStack はもう合っている */
+	{
+		u64 dealloc = *(u64 *)((u8 *)NtCurrentTeb() + 0x1478);
+		t->stk_dl = dealloc < ab || dealloc >= top ? lo : 0;
+	}
+	t->stk_lo = lo;
+	t->stk_top = top;
+	t->stk_grow = grow;
+	t->stk_commit = keep;
+}
+void mem_stack_grow(struct lthread *t, u64 rsp)
+{
+	u64 nlo = PAGE_DOWN(rsp) > t->stk_lo + t->stk_grow ? PAGE_DOWN(rsp) - t->stk_grow : t->stk_lo;
+	if (nlo >= t->stk_commit)
+		return;
+	if (mem_commit_low(t->stk_commit - nlo))
+		return; /* 残りは触ったときに (mem_lazy_fault が OOM を扱う) */
+	stk_prepared_clear(t->stk_lo, t->stk_top); /* 整えた形が変わる */
+	lazy_lock();
+	/* 遅延の範囲を覚えた保護でコミットし (PROT_NONE にした所はそのまま)、コミットした所を表から外す */
+	for (int i = lazy_index(nlo); i < nlazy && lazy[i].lo < t->stk_commit;) {
+		u64 a = lazy[i].lo > nlo ? lazy[i].lo : nlo, b = lazy[i].hi < t->stk_commit ? lazy[i].hi : t->stk_commit;
+		DWORD pr = lazy[i].prot;
+		if (pr == PAGE_NOACCESS) {
+			i++;
+			continue;
+		}
+		lazy_commit(a, b, pr);
+		if (!all_committed(a, b)) {
+			i++;
+			continue;
+		}
+		lazy_set(a, b, 0);
+		i = lazy_index(b);
+	}
+	/* 新しい下端の直下をガードページに (mem_stack_lazy と同じ) */
+	MEMORY_BASIC_INFORMATION mi;
+	if (nlo >= t->stk_lo + PAGE_SZ && VirtualQuery((void *)(nlo - PAGE_SZ), &mi, sizeof mi) && mi.State == MEM_RESERVE) {
+		lazy_set(nlo - PAGE_SZ, nlo, 0);
+		VirtualAlloc((void *)(nlo - PAGE_SZ), PAGE_SZ, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD);
+	}
+	lazy_unlock();
+	t->stk_commit = nlo;
+}
+
+int lkr_stk_stop;
+
+/* syscall の入口で (処理用のスタックの上): StackLimit を戻し、まだなら DeallocationStack をこのスタックにする。
+ * 元の値はスレッドの終わりに戻す (Windows はスレッドが終わるとき DeallocationStack のスタックを解放する。戻さないと
+ * Linux のスタックを解放される。Windows のスタックに戻って動くときも要る) */
+void mem_stack_enter(struct lthread *t)
+{
+	mem_stack_limit();
+	if (t->stk_dl) {
+		u64 *d = (u64 *)((u8 *)NtCurrentTeb() + 0x1478);
+		if (!t->stk_dealloc)
+			t->stk_dealloc = *d;
+		*d = t->stk_dl;
+		t->stk_dl = 0;
+	}
+}
+
+void mem_stack_teb_restore(struct lthread *t)
+{
+	if (t)
+		t->stk_dl = 0;
+	if (t && t->stk_dealloc) {
+		*(u64 *)((u8 *)NtCurrentTeb() + 0x1478) = t->stk_dealloc;
+		t->stk_dealloc = 0;
+	}
+}
+
+/* スレッド t のスタックの遅延の所を全部コミットして、扱うのをやめる */
+void mem_stack_unlazy(struct lthread *t)
+{
+	if (!t->stk_commit)
+		return;
+	stk_prepared_clear(t->stk_lo, t->stk_top);
+	lazy_lock();
+	/* PROT_NONE にした所 (ART のスタックの見張り) は遅延のまま残す */
+	for (int i = lazy_index(t->stk_lo); i < nlazy && lazy[i].lo < t->stk_commit;) {
+		u64 a = lazy[i].lo > t->stk_lo ? lazy[i].lo : t->stk_lo, b = lazy[i].hi < t->stk_commit ? lazy[i].hi : t->stk_commit;
+		if (lazy[i].prot == PAGE_NOACCESS) {
+			i++;
+			continue;
+		}
+		lazy_commit(a, b, lazy[i].prot);
+		if (!all_committed(a, b)) {
+			i++;
+			continue;
+		}
+		lazy_set(a, b, 0);
+		i = lazy_index(b);
+	}
+	lazy_unlock();
+	t->stk_commit = 0;
+}
+
+void mem_stack_stop(void)
+{
+	stk_lazy_on = 0;
+	lkr_stk_stop = 1;
+	if (lkr_cur)
+		mem_stack_unlazy(lkr_cur);
 }
 
 void mem_lazy_off(void)
 {
+	cow_privatize(0, ~0ull); /* カーネルモードで書く D3DKMT: fork の子と共有している所 (cow) も私有に戻す */
 	/* lazy_on は錠の中で見る: 同時に呼んだほかのスレッドは、先のスレッドがコミットし終わるまで待ってから戻る */
 	lazy_lock();
 	if (lazy_on) {
 		lazy_on = 0;
-		for (int i = 0; i < nlazy; i++)
-			lazy_commit(lazy[i].lo, lazy[i].hi, lazy[i].prot);
-		nlazy = 0;
+		int keep = 0;
+		for (int i = 0; i < nlazy; i++) {
+			if (lazy[i].gid) {
+				lazy[keep++] = lazy[i];
+			} else {
+				lazy_commit(lazy[i].lo, lazy[i].hi, lazy[i].prot);
+			}
+		}
+		nlazy = keep;
 	}
 	lazy_unlock();
 }
@@ -1125,13 +1689,18 @@ static i64 mmap_check_fd(i64 prot, i64 flags, i64 fd, int *anon, u64 *size, int 
 		return E(13); /* EACCES */
 	if ((flags & 3) == MAP_SHARED && (prot & PROT_WRITE) && (fl & 3) != 2 /* O_RDWR */)
 		return E(13);
-	/* 書き込みを封印した memfd は、書ける共有の写像にできない (LKL はファイルを写さないので、ここで見る) */
+	/* 書き込みを封印した memfd は、書ける共有の写像にできない (LKL はファイルを写さないので、ここで見る)。
+	 * O_RDONLY の fd はどのみち *nowrite = 1 で PROT_WRITE も上で弾いているので F_GET_SEALS は不要 */
 	if ((flags & 3) != MAP_PRIVATE) {
-		i64 seals = L2(__lkl__NR_fcntl, fd, 1034 /* F_GET_SEALS */);
-		int sealed = seals > 0 && (seals & (0x0008 /* F_SEAL_WRITE */ | 0x0010 /* F_SEAL_FUTURE_WRITE */));
-		if (sealed && (prot & PROT_WRITE))
-			return E(1); /* EPERM */
-		*nowrite = sealed || (fl & 3) != 2;
+		if ((fl & 3) == 2 /* O_RDWR */) {
+			i64 seals = L2(__lkl__NR_fcntl, fd, 1034 /* F_GET_SEALS */);
+			int sealed = seals > 0 && (seals & (0x0008 /* F_SEAL_WRITE */ | 0x0010 /* F_SEAL_FUTURE_WRITE */));
+			if (sealed && (prot & PROT_WRITE))
+				return E(1); /* EPERM */
+			*nowrite = sealed;
+		} else {
+			*nowrite = 1;
+		}
 	}
 	switch (mode & 0170000) {
 	case 0100000: /* 普通のファイル */
@@ -1414,14 +1983,21 @@ static i64 seg_view(u64 addr, u64 len, i64 prot, i64 fd, i64 off, u64 fsize)
 
 static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off);
 static i64 do_munmap(u64 addr, u64 len);
-/* スレッドのスタックの表 (stk) を合わせる */
+static void cow_privatize(u64 lo, u64 hi);
+static void cow_unmap(u64 lo, u64 hi);
+static void lin_set(u64 lo, u64 hi, int on);
+/* スレッドのスタックの表 (stk) と、Linux の私有の写像の表 (lin。cow の注釈) を合わせる */
 static i64 do_mmap(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 {
-	if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && len && addr + PAGE_UP(len) > addr)
+	if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && len && addr + PAGE_UP(len) > addr) {
 		stk_forget(addr, addr + PAGE_UP(len));
+		cow_privatize(addr, addr + PAGE_UP(len));
+	}
 	i64 r = do_mmap_(addr, len, prot, flags, fd, off);
 	if (r >= 0 && (flags & MAP_STACK) && (flags & MAP_ANONYMOUS) && (flags & 3) == MAP_PRIVATE)
 		stk_add((u64)r, (u64)r + PAGE_UP(len));
+	if (r >= 0)
+		lin_set((u64)r, (u64)r + PAGE_UP(len), (flags & 3) == MAP_PRIVATE);
 	return r;
 }
 
@@ -1488,6 +2064,17 @@ static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 			fd = vfd;
 			off = 0;
 		}
+	}
+	/* 読むだけの通常ファイルの MAP_SHARED (MAP_FIXED 無し): ydkd の file_section が fcntl/statx/seals を調べるので
+	 * 事前の mmap_check_fd (fcntl + newfstatat の 2 往復) を省く。デバイス等 (ENODEV) や末尾越え (ENOMEM) だけ通常経路へ */
+	if (!(flags & MAP_ANONYMOUS) &&
+	    ((flags & 3) == MAP_SHARED || (flags & 3) == 3 /* MAP_SHARED_VALIDATE */) &&
+	    !(prot & PROT_WRITE) && !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))) {
+		i64 r = shm_mmap(addr, len, win_prot(prot), flags, fd, off);
+		if (r >= 0)
+			return r;
+		if (r != E(19 /* ENODEV */) && r != E(ENOSYS) && r != E(ENOMEM))
+			return r;
 	}
 	if (!(flags & MAP_ANONYMOUS)) {
 		int anon = 0, binder = 0;
@@ -1642,7 +2229,7 @@ static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 		if (told < 2 && L2(__lkl__NR_fstatfs, fd, s2) == 0 && (u32)s2[0] == 0x00c0ffee &&
 		    !(L4(__lkl__NR_pread64, fd, m2, 4, 0) == 4 && !memcmp(m2, "\x7f" "ELF", 4))) {
 			told++;
-			lkr_log("hostfs のファイルの %llu MB を私有のコピーにして写します (全体を読みます。prot 0x%llx、flags 0x%llx)",
+			lkr_log("hostfs のファイルの %llu MB をプライベートなコピーにしてマップします (全体を読みます。prot 0x%llx、flags 0x%llx)",
 				(unsigned long long)(len >> 20), (unsigned long long)prot, (unsigned long long)flags);
 		}
 	}
@@ -1779,6 +2366,19 @@ static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 	if (!(flags & MAP_ANONYMOUS)) {
 		/* ファイルの写像は、いまは中身を読み込んだ私有コピーで代用する (MAP_SHARED の書き戻しは無い)。
 		 * ydkproc では1回の pread が受け渡し領域の大きさで切られるので、ファイルの終わりまで繰り返す */
+		static int ftrace = -1; /* YDK_FILEMAP_TRACE=1: 読み込みで代用するファイルの写像をログに出す (調べるとき) */
+		if (ftrace < 0) {
+			char v[4];
+			ftrace = GetEnvironmentVariableA("YDK_FILEMAP_TRACE", v, sizeof v) && v[0] == '1';
+		}
+		if (ftrace) {
+			char link[32], path[256];
+			snprintf(link, sizeof link, "/proc/self/fd/%d", (int)fd);
+			i64 n = L4(__lkl__NR_readlinkat, AT_FDCWD, link, path, sizeof path - 1);
+			path[n > 0 ? n : 0] = 0;
+			lkr_log("filemap: %d %s len %llu off %llu prot %d flags 0x%x", (int)L1(__lkl__NR_gettid, 0), path, (unsigned long long)len,
+				(unsigned long long)off, (int)prot, (unsigned)flags);
+		}
 		for (u64 done = 0; done < len;) {
 			i64 r = L4(__lkl__NR_pread64, fd, (u8 *)p + done, len - done, off + done);
 			if (r == E(EINVAL) || r == E(75) || r == E(27)) /* ファイルの大きさの上限を越える位置: 中身は無い (0) */
@@ -1814,9 +2414,15 @@ static i64 do_munmap(u64 addr, u64 len)
 		return E(EINVAL);
 	len = PAGE_UP(len);
 	stk_forget(addr, addr + len);
+	cow_unmap(addr, addr + len); /* fork の子と共有している所 (cow): 全体ならビューを外し、一部なら私有に戻す */
+	lin_set(addr, addr + len, 0);
 	binder_unmap(addr, len); /* binder の写像ならカーネルの側でも外す (binder.c) */
 	/* 読むだけのファイルの MAP_PRIVATE のビュー (shm.c) の一部だけを外すなら、先に私有のメモリに替える */
 	int priv = shm_priv_privatize(addr, addr + len, 0);
+	/* 共有の区画のビュー (予約だけの区画は遅延の範囲。shm.c の map_section) を外す前に遅延の表から外す (下の私有の道と同じ) */
+	lazy_lock();
+	lazy_set(addr, addr + len, 0);
+	lazy_unlock();
 	if (shm_munmap(addr, len) && !priv) {
 		/* placeholder の中のビューだったら、外した所を穴にする。共有の写像 (の一部) だけなら終わり。予約の途中に置いた
 		 * ビュー (seg_view) は私有の予約に戻ったので、ほかの私有の写像と同じく下で穴にするか解放する */
@@ -1905,10 +2511,22 @@ static u64 cur_stack_alloc(void)
  * すぐコミットし直す (いま使っているスタック。cur_stack_alloc) */
 static void madv_release(u64 p, u64 end, DWORD pr, int stack)
 {
+	/* syscall のたびに伸ばすスタック (mem_stack_lazy) のコミット済みの下端より下は、遅延に戻す (ART が sp より下を
+	 * MADV_DONTNEED にする。伸ばすのは mem_stack_check) */
+	struct lthread *t = lkr_cur;
+	if (stack == 1 && t && t->stk_commit && p < t->stk_commit && end > t->stk_lo) {
+		u64 m = end < t->stk_commit ? end : t->stk_commit;
+		if (p < t->stk_lo)
+			madv_release(p, t->stk_lo, pr, 1);
+		madv_release(p > t->stk_lo ? p : t->stk_lo, m, pr, 2);
+		if (m < end)
+			madv_release(m, end, pr, 1);
+		return;
+	}
 	/* デバッガの有無にかかわらず遅延に戻す (lazy_ok にしない): 返さないとコミットが溜まる (jemalloc や
 	 * glibc の malloc が使わなくなったメモリを返す道)。使い回すスレッドのスタックは clone のときに
 	 * コミットし直す (mem_commit_stack) */
-	if (lazy_on && !stack && !maps_in_main_stack(p) && !maps_in_main_stack(end - 1)) {
+	if (lazy_on && (stack == 2 || (!stack && !maps_in_main_stack(p) && !maps_in_main_stack(end - 1)))) {
 		/* コミットを解いて遅延の範囲に戻す (触れないページは予約だけ = PROT_NONE のまま) */
 		if (VirtualFree((void *)p, end - p, MEM_DECOMMIT) && pr != PAGE_NOACCESS && lazy_set(p, end, pr) < 0)
 			VirtualAlloc((void *)p, end - p, MEM_COMMIT, pr);
@@ -1938,6 +2556,12 @@ static i64 do_madvise(u64 addr, u64 len, i64 advice)
 	 * 写像の無いページの確かめ (8MB の範囲で 20µs ほど) も要らない */
 	if ((advice == 4 || advice == 8) && len && stk_covers(addr, addr + PAGE_UP(len)))
 		return 0;
+	/* 一部だけ重なるものは返すので、mem_stack_lazy が整えた形を忘れる */
+	if ((advice == 4 || advice == 8) && len)
+		stk_prepared_clear(addr, addr + PAGE_UP(len));
+	/* fork の子と共有している所 (cow) の中身を捨てる / 0 にするものは、先に私有に戻す (MADV_DONTNEED、FREE、REMOVE) */
+	if ((advice == 4 || advice == 8 || advice == 9) && len)
+		cow_privatize(addr, addr + PAGE_UP(len));
 	if (len && has_hole(addr, PAGE_UP(len)))
 		return E(ENOMEM);
 	/* MADV_FREE (8) は遅延コミットのときだけ DONTNEED と同じにする (中身を捨ててよい) */
@@ -2064,6 +2688,7 @@ static void vms_drop_pipe(u64 dev, u64 ino)
 static int vms_peek(u64 addr, void *dst, u64 len)
 {
 	SIZE_T got = 0;
+	lkp_slot_commit(dst, len); /* ReadProcessMemory は予約だけの書き先で失敗する (lkp.h) */
 	return !holes_overlap(addr, addr + len) &&
 	       ReadProcessMemory(GetCurrentProcess(), (void *)addr, dst, len, &got) && got == len;
 }
@@ -2441,6 +3066,8 @@ static i64 do_mprotect(u64 addr, u64 len, i64 prot)
 	if (PAGE_UP(len) < len || addr + PAGE_UP(len) < addr || has_hole(addr, PAGE_UP(len)))
 		return E(ENOMEM);
 	u64 end = addr + PAGE_UP(len);
+	cow_privatize(addr, end); /* fork の子と共有している所 (cow) の保護を変えるなら、先に私有に戻す */
+	stk_prepared_clear(addr, end); /* mem_stack_lazy が整えた形 (遅延とガードページ) が変わる */
 	/* 読むだけの fd か書き込みを封印した memfd の共有の写像は、書けるようにできない (Linux の VM_MAYWRITE。
 	 * LTP の mprotect01、memfd_create01) */
 	if ((prot & PROT_WRITE) && shm_nowrite(addr, end - addr))
@@ -2459,9 +3086,10 @@ static i64 do_mprotect(u64 addr, u64 len, i64 prot)
 	r = 0;
 	/* 例外の処理が古い保護でコミットしないよう、Windows の保護と表を一緒に変える */
 	lazy_lock();
+	int has_dem = lazy_has_demand(addr, end);
 	/* 予約だけのページを使えるようにするとき、大きな範囲か遅延の範囲にかかるなら遅延にする (コミットしない) */
-	int mk_lazy = any && lazy_on && !priv && (lazy_ok(end - addr) || lazy_overlaps(addr, end));
-	if (!any || !mk_lazy)
+	int mk_lazy = (any && lazy_on && !priv && (lazy_ok(end - addr) || lazy_overlaps(addr, end))) || has_dem;
+	if (!has_dem && (!any || !mk_lazy))
 		lazy_set(addr, end, 0); /* PROT_NONE か、全部コミットする */
 	if (!VirtualProtect((void *)addr, end - addr, wp, &old)) {
 		/* 予約だけのページ (PROT_NONE の写像。do_mmap、遅延コミット) があるか、範囲が割り当てをまたぐ:
@@ -2487,7 +3115,9 @@ static i64 do_mprotect(u64 addr, u64 len, i64 prot)
 			p = rend;
 		}
 	}
-	if (mk_lazy && lazy_set(addr, end, wp) < 0)
+	if (has_dem)
+		lazy_reprot(addr, end, wp);
+	else if (mk_lazy && lazy_set(addr, end, wp) < 0)
 		lazy_commit(addr, end, wp);
 	lazy_unlock();
 	if (r < 0)
@@ -2617,7 +3247,26 @@ static int grow_tail(u64 tail, u64 add)
  * 行き先を外してからコピーする。MREMAP_DONTUNMAP は元の範囲を残して中身を 0 にする。共有の写像は shm.c
  * (MREMAP_FIXED は ENOMEM)。引数の確かめは Linux と同じ順
  */
+static i64 do_mremap_(u64 addr, u64 old_len, u64 new_len, i64 flags, u64 new_addr);
+static int lin_covers(u64 lo, u64 hi);
+
+/* Linux の私有の写像の表 (lin) と、fork の子と共有している所 (cow) を合わせる */
 static i64 do_mremap(u64 addr, u64 old_len, u64 new_len, i64 flags, u64 new_addr)
+{
+	u64 ol = PAGE_UP(old_len);
+	int was = ol && addr + ol > addr && lin_covers(addr, addr + ol);
+	if (ol && addr + ol > addr)
+		cow_privatize(addr, addr + ol);
+	i64 r = do_mremap_(addr, old_len, new_len, flags, new_addr);
+	if (r >= 0 && ol && addr + ol > addr) {
+		if (!(flags & MREMAP_DONTUNMAP))
+			lin_set(addr, addr + ol, 0);
+		lin_set((u64)r, (u64)r + PAGE_UP(new_len), was);
+	}
+	return r;
+}
+
+static i64 do_mremap_(u64 addr, u64 old_len, u64 new_len, i64 flags, u64 new_addr)
 {
 	if (old_len && addr + PAGE_UP(old_len) > addr)
 		stk_forget(addr, addr + PAGE_UP(old_len));
@@ -2881,6 +3530,20 @@ static i64 do_process_vm(int write, i64 pid, u64 liov, u64 nl, u64 riov, u64 nr,
 	}
 	free(l);
 	return done ? done : (i < nl && j < nr ? E(EFAULT) : 0);
+}
+
+void sys_thread_exit_cputime(u64 *ut, u64 *st)
+{
+	*ut = *st = 0;
+	i64 me = sys_getpid();
+	if (me != cpu_pid) {
+		cpu_reported[0] = cpu_reported[1] = 0;
+		cpu_pid = me;
+	}
+	if (!thread_times(lkr_cur, GetCurrentThread(), st, ut))
+		return;
+	InterlockedAdd64(&cpu_reported[0], (LONG64)*ut);
+	InterlockedAdd64(&cpu_reported[1], (LONG64)*st);
 }
 
 void sys_report_cputime(int whole)
@@ -3684,6 +4347,415 @@ int sys_needs_ctx(u64 nr, const i64 *args)
  */
 #define XF_CLEAR_SIGHAND 1ull /* CLONE_CLEAR_SIGHAND >> 32 */
 #define XF_INTO_CGROUP 2ull   /* CLONE_INTO_CGROUP >> 32 */
+/*
+ * fork の子と書き込み時コピーで共有する私有のメモリ (cow)。
+ *
+ * fork (RtlCloneUserProcess) は、私有のページを子ごとに Windows のコミットに数える (書き込み時コピーで、子が触らなくても)。
+ * Waydroid の zygote の子 (アプリ) は zygote の私有のメモリ (約 120MB) をほとんど触らないのに、子 1 つごとに丸ごと数え、
+ * 45 個ほどで 5GB 近くになっていた。そこで、fork する前 (2 回目から) に、Linux の私有の写像の割り当てを、ページファイルの
+ * 区画の書き込み時コピーのビュー (FILE_MAP_COPY) に置き換える。区画は 1 度だけ数えられ、子は区画を共有する。
+ * 書き込み時コピーのビューは、書けるうちは全体を数え、読むだけにすると書いた (コピーした) ページの分だけになるので、
+ * 読み書きの所も Windows の保護は読むだけにしておき、書いたときの例外 (cow_fault。VEH) でそのページだけを
+ * 書き込み時コピーにする。
+ *
+ * - 置き換えるのは、Linux が mmap で作った私有の写像 (表 lin) の中に割り当て全体があり、全部がコミット済みで、保護が
+ *   読み書きか読むだけにそろっていて、16KB 以上のもの。遅延の範囲、穴、分けた予約、placeholder、スタック、binder、
+ *   実行できるものは除く (どれも ydkproc が後で割り当ての一部をコミットし直したり保護を変えたりする)
+ * - munmap は全体ならビューを外し、一部なら私有に戻す。mprotect、MAP_FIXED、mremap、madvise (DONTNEED、FREE、
+ *   REMOVE) は先に私有に戻す (cow_privatize)。カーネルモードで書く Windows の API に渡す前 (mem_commit_range) は
+ *   その範囲を書き込み時コピーにする。D3DKMT を使うプロセス (mem_lazy_off) は全部私有に戻す
+ * - 0 のページは区画に写さない (触らないページを常駐させない)
+ * - YDK_NOCOW=1 で使わない
+ */
+struct iv {
+	u64 lo, hi;
+};
+static struct iv *lin;
+static int nlin, caplin;
+static SRWLOCK lin_lock = SRWLOCK_INIT;
+
+static int lin_index(u64 a)
+{
+	int l = 0, h = nlin;
+	while (l < h) {
+		int m = (l + h) / 2;
+		if (lin[m].hi <= a)
+			l = m + 1;
+		else
+			h = m;
+	}
+	return l;
+}
+
+static void lin_set(u64 lo, u64 hi, int on)
+{
+	if (lo >= hi)
+		return;
+	AcquireSRWLockExclusive(&lin_lock);
+	int i = lin_index(lo), j = i;
+	while (j < nlin && lin[j].lo < hi)
+		j++;
+	if (i == j && !on) {
+		ReleaseSRWLockExclusive(&lin_lock);
+		return;
+	}
+	if (nlin + 2 > caplin) {
+		int nc = caplin ? caplin * 2 : 256;
+		void *n = realloc(lin, nc * sizeof *lin);
+		if (!n) {
+			ReleaseSRWLockExclusive(&lin_lock);
+			return;
+		}
+		lin = n;
+		caplin = nc;
+	}
+	struct iv ins[3];
+	int n = 0;
+	if (i < j && lin[i].lo < lo)
+		ins[n++] = (struct iv){lin[i].lo, lo};
+	if (on)
+		ins[n++] = (struct iv){lo, hi};
+	if (i < j && lin[j - 1].hi > hi)
+		ins[n++] = (struct iv){hi, lin[j - 1].hi};
+	memmove(&lin[i + n], &lin[j], (nlin - j) * sizeof *lin);
+	memcpy(&lin[i], ins, n * sizeof *ins);
+	nlin += n - (j - i);
+	for (int k = i > 0 ? i - 1 : 0; k + 1 < nlin && k <= i + n;) {
+		if (lin[k].hi == lin[k + 1].lo) {
+			lin[k].hi = lin[k + 1].hi;
+			memmove(&lin[k + 1], &lin[k + 2], (nlin - k - 2) * sizeof *lin);
+			nlin--;
+		} else {
+			k++;
+		}
+	}
+	ReleaseSRWLockExclusive(&lin_lock);
+}
+
+static int lin_covers(u64 lo, u64 hi)
+{
+	AcquireSRWLockShared(&lin_lock);
+	int i = lin_index(lo);
+	int r = i < nlin && lin[i].lo <= lo && lin[i].hi >= hi;
+	ReleaseSRWLockShared(&lin_lock);
+	return r;
+}
+
+/* 置き換えた割り当て。lprot は Linux の保護 (PAGE_READWRITE か PAGE_READONLY) */
+struct cowr {
+	u64 lo, hi;
+	DWORD lprot;
+};
+static struct cowr *cows;
+static int ncow, capcow;
+static SRWLOCK cow_lock = SRWLOCK_INIT;
+static int cow_forks;
+
+static int cow_index(u64 a)
+{
+	int l = 0, h = ncow;
+	while (l < h) {
+		int m = (l + h) / 2;
+		if (cows[m].hi <= a)
+			l = m + 1;
+		else
+			h = m;
+	}
+	return l;
+}
+
+/* a を含む置き換えた割り当ての Linux の保護 (無ければ 0)。/proc/self/maps (procmaps.c) が見る */
+DWORD mem_cow_prot(u64 a)
+{
+	if (!__atomic_load_n(&ncow, __ATOMIC_RELAXED))
+		return 0;
+	AcquireSRWLockShared(&cow_lock);
+	int i = cow_index(a);
+	DWORD r = i < ncow && cows[i].lo <= a ? cows[i].lprot : 0;
+	ReleaseSRWLockShared(&cow_lock);
+	return r;
+}
+
+/* VEH から: 置き換えた読み書きの割り当てへの書き込みなら、そのページを書き込み時コピーにして 1 */
+int mem_cow_fault(u64 addr, u64 kind)
+{
+	if (!__atomic_load_n(&ncow, __ATOMIC_RELAXED))
+		return 0;
+	AcquireSRWLockShared(&cow_lock); /* 私有に戻している途中なら、終わるまで待つ */
+	int i = cow_index(addr), ok = 0;
+	if (i < ncow && cows[i].lo <= addr && kind == 1 && cows[i].lprot == PAGE_READWRITE) {
+		DWORD old;
+		ok = VirtualProtect((void *)PAGE_DOWN(addr), PAGE_SZ, PAGE_WRITECOPY, &old) != 0;
+	}
+	ReleaseSRWLockShared(&cow_lock);
+	if (!ok) {
+		/* 私有に戻した後 (ほかのスレッドが): 触れるならやり直させる */
+		MEMORY_BASIC_INFORMATION mi;
+		if (VirtualQuery((void *)addr, &mi, sizeof mi) && mi.State == MEM_COMMIT && mi.Type == MEM_PRIVATE &&
+		    prot_allows(mi.Protect, kind) && lin_covers(PAGE_DOWN(addr), PAGE_DOWN(addr) + PAGE_SZ))
+			ok = 1;
+	}
+	return ok;
+}
+
+/* [b, b + n) の次のコミット済みの所 [*a, *e) を p から探す (無ければ 0) */
+static int cow_next_run(u64 b, u64 n, u64 p, u64 *a, u64 *e)
+{
+	while (p < b + n) {
+		MEMORY_BASIC_INFORMATION mi;
+		if (!VirtualQuery((void *)p, &mi, sizeof mi))
+			return 0;
+		u64 re = (u64)mi.BaseAddress + mi.RegionSize;
+		if (re > b + n)
+			re = b + n;
+		if (mi.State == MEM_COMMIT) {
+			*a = p;
+			*e = re;
+			return 1;
+		}
+		p = re;
+	}
+	return 0;
+}
+/* 0 でないページだけを写す (触らないページを常駐させない) */
+static void copy_nonzero(u8 *dst, const u8 *src, u64 n)
+{
+	for (u64 o = 0; o < n; o += PAGE_SZ) {
+		const u64 *s = (const u64 *)(src + o);
+		u64 z = 0;
+		for (int k = 0; k < (int)(PAGE_SZ / 8) && !z; k++)
+			z |= s[k];
+		if (z)
+			memcpy(dst + o, s, PAGE_SZ);
+	}
+}
+
+/* 置き換えた割り当て cows[i] を私有のメモリに戻す (予約だけの所は予約のまま。cow_lock を排他で持って) */
+static int cow_back(int i)
+{
+	struct cowr c = cows[i];
+	u64 n = c.hi - c.lo;
+	u8 *tmp = VirtualAlloc(NULL, n, MEM_RESERVE, PAGE_READWRITE);
+	if (!tmp) {
+		lkr_log("cow: 0x%llx+0x%llx をプライベートに戻せません (一時の確保。err %lu)", (unsigned long long)c.lo,
+			(unsigned long long)n, GetLastError());
+		return -1;
+	}
+	/* コミット済みの所を一時の所へ (同じ位置に) */
+	for (u64 a, e, q = c.lo; cow_next_run(c.lo, n, q, &a, &e); q = e) {
+		if (!VirtualAlloc(tmp + (a - c.lo), e - a, MEM_COMMIT, PAGE_READWRITE)) {
+			VirtualFree(tmp, 0, MEM_RELEASE);
+			lkr_log("cow: 0x%llx+0x%llx をプライベートに戻せません (コミット。err %lu)", (unsigned long long)c.lo,
+				(unsigned long long)n, GetLastError());
+			return -1;
+		}
+		copy_nonzero(tmp + (a - c.lo), (const u8 *)a, e - a);
+	}
+	UnmapViewOfFile((void *)c.lo);
+	void *p = VirtualAlloc((void *)c.lo, n, MEM_RESERVE, PAGE_NOACCESS);
+	if (p != (void *)c.lo) {
+		lkr_log("cow: 0x%llx+0x%llx をプライベートに戻せません (err %lu)", (unsigned long long)c.lo, (unsigned long long)n,
+			GetLastError());
+		VirtualFree(tmp, 0, MEM_RELEASE);
+		return -1;
+	}
+	for (u64 a, e, q = (u64)tmp; cow_next_run((u64)tmp, n, q, &a, &e); q = e) {
+		u8 *d = (u8 *)c.lo + (a - (u64)tmp);
+		VirtualAlloc(d, e - a, MEM_COMMIT, PAGE_READWRITE);
+		copy_nonzero(d, (const u8 *)a, e - a);
+		DWORD old;
+		if (c.lprot != PAGE_READWRITE)
+			VirtualProtect(d, e - a, c.lprot, &old);
+	}
+	VirtualFree(tmp, 0, MEM_RELEASE);
+	memmove(&cows[i], &cows[i + 1], (ncow - i - 1) * sizeof *cows);
+	ncow--;
+	return 0;
+}
+static void cow_privatize(u64 lo, u64 hi)
+{
+	if (!__atomic_load_n(&ncow, __ATOMIC_RELAXED) || lo >= hi)
+		return;
+	AcquireSRWLockExclusive(&cow_lock);
+	for (int i = cow_index(lo); i < ncow && cows[i].lo < hi;)
+		if (cow_back(i) < 0)
+			i++;
+	ReleaseSRWLockExclusive(&cow_lock);
+}
+
+static void cow_unmap(u64 lo, u64 hi)
+{
+	if (!__atomic_load_n(&ncow, __ATOMIC_RELAXED) || lo >= hi)
+		return;
+	AcquireSRWLockExclusive(&cow_lock);
+	for (int i = cow_index(lo); i < ncow && cows[i].lo < hi;) {
+		if (cows[i].lo >= lo && cows[i].hi <= hi) {
+			/* 全体を外す: ビューを外すだけ (後の道は空きとして扱う) */
+			UnmapViewOfFile((void *)cows[i].lo);
+			memmove(&cows[i], &cows[i + 1], (ncow - i - 1) * sizeof *cows);
+			ncow--;
+		} else if (cow_back(i) < 0) {
+			i++;
+		}
+	}
+	ReleaseSRWLockExclusive(&cow_lock);
+}
+
+/* カーネルモードで書く Windows の API に渡す前: 範囲の置き換えた読み書きのページを書き込み時コピーにする */
+static void cow_writable(u64 lo, u64 hi)
+{
+	if (!__atomic_load_n(&ncow, __ATOMIC_RELAXED) || lo >= hi)
+		return;
+	AcquireSRWLockShared(&cow_lock);
+	for (int i = cow_index(lo); i < ncow && cows[i].lo < hi; i++)
+		if (cows[i].lprot == PAGE_READWRITE) {
+			u64 a0 = cows[i].lo > lo ? cows[i].lo : PAGE_DOWN(lo), b0 = cows[i].hi < hi ? cows[i].hi : PAGE_UP(hi);
+			for (u64 a, e, q = a0; cow_next_run(a0, b0 - a0, q, &a, &e); q = e) {
+				DWORD old;
+				VirtualProtect((void *)a, e - a, PAGE_WRITECOPY, &old);
+			}
+		}
+	ReleaseSRWLockShared(&cow_lock);
+}
+
+/* 割り当て [b, b + n) (コミット済みの所の保護は prot、ほかは予約だけ) を区画の書き込み時コピーのビューに置き換える。
+ * 区画は予約だけ (SEC_RESERVE) で作り、コミット済みの所だけをコミットして写す。cow_lock を排他で持って */
+static int cow_convert(u64 b, u64 n, DWORD prot)
+{
+	HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, (DWORD)(n >> 32), (DWORD)n, NULL);
+	if (!h)
+		return -1;
+	u8 *tmp = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, n);
+	if (!tmp) {
+		CloseHandle(h);
+		return -1;
+	}
+	for (u64 a, e, q = b; cow_next_run(b, n, q, &a, &e); q = e) {
+		if (!VirtualAlloc(tmp + (a - b), e - a, MEM_COMMIT, PAGE_READWRITE)) {
+			UnmapViewOfFile(tmp);
+			CloseHandle(h);
+			return -1;
+		}
+		copy_nonzero(tmp + (a - b), (const u8 *)a, e - a);
+	}
+	if (!VirtualFree((void *)b, 0, MEM_RELEASE)) {
+		UnmapViewOfFile(tmp);
+		CloseHandle(h);
+		return -1;
+	}
+	void *v = MapViewOfFileEx(h, FILE_MAP_COPY, 0, 0, n, (void *)b);
+	if (v != (void *)b) {
+		/* ほかのスレッドがその番地を取った: 私有に戻す (区画から写す) */
+		if (v)
+			UnmapViewOfFile(v);
+		void *p = VirtualAlloc((void *)b, n, MEM_RESERVE, PAGE_NOACCESS);
+		if (p == (void *)b)
+			for (u64 a, e, q = (u64)tmp; cow_next_run((u64)tmp, n, q, &a, &e); q = e) {
+				u8 *d = (u8 *)b + (a - (u64)tmp);
+				VirtualAlloc(d, e - a, MEM_COMMIT, PAGE_READWRITE);
+				memcpy(d, (void *)a, e - a);
+				DWORD old;
+				if (prot != PAGE_READWRITE)
+					VirtualProtect(d, e - a, prot, &old);
+			}
+		UnmapViewOfFile(tmp);
+		CloseHandle(h);
+		lkr_log("cow: 0x%llx+0x%llx をビューにできません%s", (unsigned long long)b, (unsigned long long)n,
+			p == (void *)b ? "" : " (プライベートにも戻せません)");
+		return -1;
+	}
+	UnmapViewOfFile(tmp);
+	CloseHandle(h); /* ビューが区画を持つ */
+	/* 書いたページだけを数えるように、コミット済みの所は読むだけに (読み書きは書いたときに cow_fault) */
+	for (u64 a, e, q = b; cow_next_run(b, n, q, &a, &e); q = e) {
+		DWORD old;
+		VirtualProtect((void *)a, e - a, PAGE_READONLY, &old);
+	}
+	if (ncow == capcow) {
+		int nc = capcow ? capcow * 2 : 256;
+		void *nn = realloc(cows, nc * sizeof *cows);
+		if (!nn)
+			return 0; /* 表に載らない: 書くと SIGSEGV になるが、ここに来ることはまず無い */
+		cows = nn;
+		capcow = nc;
+	}
+	int i = cow_index(b);
+	memmove(&cows[i + 1], &cows[i], (ncow - i) * sizeof *cows);
+	cows[i] = (struct cowr){b, b + n, prot};
+	ncow++;
+	return 0;
+}
+/* fork する前 (do_clone): 置き換えられる割り当てを置き換える */
+static void cow_prepare_fork(void)
+{
+	static int off = -1;
+	if (off < 0)
+		off = getenv("YDK_NOCOW") != NULL;
+	if (off || !lazy_on || ++cow_forks < 2 || trap_debugged())
+		return;
+	u64 sab = cur_stack_alloc();
+	u64 done = 0, nb = 0;
+	AcquireSRWLockShared(&lin_lock);
+	int nl = nlin;
+	struct iv *ls = malloc((nl ? nl : 1) * sizeof *ls);
+	if (ls)
+		memcpy(ls, lin, nl * sizeof *ls);
+	ReleaseSRWLockShared(&lin_lock);
+	if (!ls)
+		return;
+	AcquireSRWLockExclusive(&cow_lock);
+	for (int k = 0; k < nl; k++) {
+		for (u64 p = ls[k].lo; p < ls[k].hi;) {
+			MEMORY_BASIC_INFORMATION mi;
+			if (!VirtualQuery((void *)p, &mi, sizeof mi))
+				break;
+			u64 rend = (u64)mi.BaseAddress + mi.RegionSize, ab = (u64)mi.AllocationBase;
+			if (mi.State == MEM_FREE || mi.Type != MEM_PRIVATE || ab < ls[k].lo) {
+				p = rend;
+				continue;
+			}
+			/* 割り当ての全体: 全部コミット済みで、保護がそろっているか */
+			u64 aend = ab;
+			DWORD pr = 0;
+			int ok = 1;
+			MEMORY_BASIC_INFORMATION m2;
+			while (VirtualQuery((void *)aend, &m2, sizeof m2) && (u64)m2.AllocationBase == ab && m2.State != MEM_FREE) {
+				/* 全部コミット済みのものだけ: 書き込み時コピーのビューは写した全体をコミットに数え、読むだけにした所の
+				 * 分だけが減る。予約だけの所は読むだけにできないので、その分をプロセスごとに数えてしまう (一部だけ
+				 * コミットした 9〜64MB の割り当てで試すと、Waydroid の fork がコミットの上限で失敗した) */
+				if (m2.State != MEM_COMMIT || (m2.Protect != PAGE_READWRITE && m2.Protect != PAGE_READONLY) ||
+				    (pr && m2.Protect != pr))
+					ok = 0;
+				pr = m2.Protect;
+				aend = (u64)m2.BaseAddress + m2.RegionSize;
+			}
+			u64 n = aend - ab;
+			if (ok && (!pr || aend > ls[k].hi || n < (16ull << 10) || ab == sab || ab == exe_alloc))
+				ok = 0;
+			if (ok) {
+				u64 bl, bh, gl, gh;
+				lazy_lock();
+				ok = !lazy_overlaps(ab, aend);
+				lazy_unlock();
+				ok = ok && !holes_overlap(ab, aend) && !split_find(ab, &gl, &gh) && !ph_overlaps(ab, n) &&
+				     !binder_span(ab, &bl, &bh) && !stk_covers(ab, aend) && !thread_stack_hit(ab, aend);
+			}
+			if (ok && mem_commit_low(n))
+				ok = 0;
+			if (ok && cow_convert(ab, n, pr) == 0) {
+				done += n;
+				nb++;
+			}
+			p = aend > rend ? aend : rend;
+		}
+	}
+	ReleaseSRWLockExclusive(&cow_lock);
+	free(ls);
+	if (nb && lkr_verbose)
+		lkr_log("cow: fork の前に %llu 個 %llu KB を子と共有にしました (合わせて %d 個)", (unsigned long long)nb,
+			(unsigned long long)(done >> 10), ncow);
+}
+
 static i64 do_clone(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, u64 xflags)
 {
 	/* Linux の copy_process と同じ組み合わせの確かめ (CLONE_FS と CLONE_NEWNS / CLONE_NEWUSER、
@@ -3710,6 +4782,7 @@ static i64 do_clone(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, u64 xflag
 	if ((flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK) && !(xflags & XF_INTO_CGROUP) &&
 	    thread_vfork_ok(flags, newsp))
 		return thread_vfork(flags, newsp, ptid, ctid, tls, (xflags & XF_CLEAR_SIGHAND) != 0);
+	cow_prepare_fork(); /* 子と書き込み時コピーで共有する (上の cow) */
 	i64 r = lk_fork(flags);
 	if (r == 0) {
 		if (newsp) {
@@ -4031,7 +5104,9 @@ static i64 sys_call_plain(u64 nr, const i64 *args);
 static inline i64 sys_call_sc(u64 nr, const i64 *args)
 {
 	i64 r;
-	if (__builtin_expect(__atomic_load_n(&lkr_cur->sc_mode, __ATOMIC_RELAXED) != 0, 0) && sc_check(nr, args, &r))
+	/* i386 のプログラムは ia32.c が i386 の番号と arch で 1 回確かめる (中で直した x86-64 の syscall は通さない) */
+	if (__builtin_expect(__atomic_load_n(&lkr_cur->sc_mode, __ATOMIC_RELAXED) != 0, 0) && !lkr_ia32 &&
+	    sc_check(nr, args, &r))
 		return r;
 	return sys_call_plain(nr, args);
 }
@@ -4096,6 +5171,7 @@ static i64 traced_call(u64 nr, const i64 *args0)
 i64 sys_call(u64 nr, const i64 *args)
 {
 	/* 処理中の印 (監視スレッドが見る)。下ろしてから呼び出し元が local_sig を受け取る */
+	TT(10);
 	struct lthread *t = lkr_cur;
 	__atomic_store_n(&t->in_sys, 1, __ATOMIC_SEQ_CST);
 	i64 r;
@@ -4106,6 +5182,7 @@ i64 sys_call(u64 nr, const i64 *args)
 	/* 粗い時計の控えを捨てる印 (vdso.c)。syscall の結果が見えた後の time() は LKL に聞き直す */
 	__atomic_fetch_add(&vdso_gen.v, 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&t->in_sys, 0, __ATOMIC_SEQ_CST);
+	TT(13);
 	return r;
 }
 
@@ -4135,21 +5212,25 @@ static i64 sys_call_plain(u64 nr, const i64 *args)
 			nr = X_restart_syscall;
 			/* Linux はこれを restart_syscall の syscall として入り直すので、seccomp のフィルタも通す */
 			i64 sr;
-			if (__atomic_load_n(&lkr_cur->sc_mode, __ATOMIC_RELAXED) && sc_check(nr, args, &sr))
+			if (__atomic_load_n(&lkr_cur->sc_mode, __ATOMIC_RELAXED) && !lkr_ia32 && sc_check(nr, args, &sr))
 				return sr;
 		}
 	}
 }
 
+#define CPU_REPORT_MS 1000
+
 static i64 sys_call1(u64 nr, const i64 *args)
 {
+	TT(14);
 	i64 a = args[0], b = args[1], d3 = args[2], d4 = args[3], d5 = args[4], d6 = args[5];
 	i64 r;
-	/* 動いている間の CPU 時間も 100ms ごとに LKL に知らせる (ps、top、cgroup の cpu.stat に出る) */
+	/* 動いている間の CPU 時間も 1 秒ごとに LKL に知らせる (ps、top、cgroup の cpu.stat に出る)。前は 100ms ごとで、syscall を
+	 * 多く出すスレッドがたくさんあると、知らせの往復が ydkd の負荷になっていた。top の既定の更新は 3 秒ごと */
 	struct lthread *ct = lkr_cur;
 	if (ct) {
 		u64 now = GetTickCount64();
-		if (now - ct->cpu_report_at >= 100) {
+		if (now - ct->cpu_report_at >= CPU_REPORT_MS) {
 			ct->cpu_report_at = now;
 			sys_report_cputime(2);
 		}
@@ -4183,6 +5264,7 @@ static i64 sys_call1(u64 nr, const i64 *args)
 	if (nr == 16 && ((u32)b == LOOP_SET_STATUS || (u32)b == LOOP_GET_STATUS))
 		return loop_old_status(a, (u32)b, d3);
 
+	TT(15);
 	switch (nr) {
 	/* メモリ */
 	case X_brk:

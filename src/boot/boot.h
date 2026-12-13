@@ -98,7 +98,8 @@ int console_is_tty(void);
  * コンソールの設定を元に戻す */
 void console_finish(void);
 
-/* /etc/resolv.conf (Windows の DNS サーバーから) とホスト名を用意する (boot_kernel が呼ぶ) */
+/* /etc/resolv.conf (Windows の DNS サーバーから)、ホスト名、/etc/localtime (Windows のタイムゾーンから) を用意する
+ * (boot_kernel が呼ぶ) */
 void boot_net_files(void);
 
 /* hosttime.c: LKL の時計とタイマーを高分解能のものにする (lkl_init の前に呼ぶ) */

@@ -18,5 +18,16 @@ void *rpc_init(struct lkp_slot *slot, HANDLE section, HANDLE req, HANDLE resp, H
 /* 詰め替え済みの引数で ydkd に1往復する */
 i64 rpc_call(long nr, const i64 *args);
 
+/* tpfork.c: fork の子で Windows の既定のスレッドプールを使えるようにする (native_gpu のとき。親は複製の前、子は複製の直後に
+ * 呼ぶ。親で調べた値は lk_fork の手元の変数で子に渡す) */
+struct tp_fork {
+	HANDLE wf, iocp;
+	void *start, *param;
+	unsigned long min, max;
+	size_t reserve, commit;
+};
+void tp_fork_before(struct tp_fork *t);
+void tp_fork_child(const struct tp_fork *t);
+
 /* marshal.c: 引数をスロットのデータ部に詰め替えて rpc_call し、結果を書き戻す */
 i64 marshal_call(long nr, i64 *args);

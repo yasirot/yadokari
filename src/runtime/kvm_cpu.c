@@ -129,7 +129,7 @@ static void build_supported(void)
 			hr = whv.CreateVirtualProcessor(c.p, 0, 0);
 		c.ok = SUCCEEDED(hr);
 		if (!c.ok)
-			lkr_log("/dev/kvm: CPUID を読む区画を作れません (0x%lx)。ホストの CPUID から作ります", (unsigned long)hr);
+			lkr_log("/dev/kvm: CPUID を読むパーティションを作れません (0x%lx)。ホストの CPUID から作ります", (unsigned long)hr);
 	}
 	u32 r[4];
 	q_cpuid(&c, 0, 0, r);

@@ -671,7 +671,7 @@ static void views_restore(void)
 		if (!VirtualQuery((void *)v->base, &m, sizeof m) || m.State != MEM_FREE)
 			continue;
 		if (!VirtualAlloc((void *)v->base, v->span, MEM_RESERVE, PAGE_NOACCESS)) {
-			lkr_log("/dev/dxg: native_gpu: fork の子に Windows の区画を 0x%llx に戻せません (err %lu)",
+			lkr_log("/dev/dxg: native_gpu: fork の子に Windows のセクションを 0x%llx に戻せません (err %lu)",
 				(unsigned long long)v->base, GetLastError());
 			continue;
 		}
@@ -844,7 +844,7 @@ void dxg_fork_before(void)
 		for (int k = 0; k < nviews; k++)
 			for (int i = 0; i < views[k].n; i++)
 				total += views[k].len[i];
-		lkr_log("/dev/dxg: native_gpu: fork の子に写らない Windows の区画 %d 個 (%llu KB) を写しました", nviews,
+		lkr_log("/dev/dxg: native_gpu: fork の子に引き継がれない Windows のセクション %d 個 (%llu KB) をコピーしました", nviews,
 			(unsigned long long)(total >> 10));
 	}
 }
@@ -898,8 +898,12 @@ static i64 native_proc(i64 arg)
 		lkr_log("/dev/dxg: %s を読み込めません (err %lu)", a.name, GetLastError());
 		return -2; /* ENOENT */
 	}
-	if (!native_used)
+	if (!native_used) {
 		lkr_log("/dev/dxg: native_gpu: Windows の %s を Linux のプログラムに渡します", dll);
+		/* Windows の DLL (MSVC の __chkstk は TEB の StackLimit を見る) が Linux のスタックで動くので、syscall のたびに
+		 * 伸ばすスタックをやめて全部コミットする (sys.c の mem_stack_lazy) */
+		mem_stack_stop();
+	}
 	native_used = 1;
 	a.fn = (u64)(uintptr_t)p;
 	return uc_copy((void *)arg, &a, sizeof a) < 0 ? -14 : 0;

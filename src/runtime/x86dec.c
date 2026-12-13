@@ -41,6 +41,17 @@ int x86_insn_len(const u8 *p, size_t n, int *is_syscall)
 
 int x86_insn_decode(const u8 *p, size_t n, int *flags)
 {
+	return x86_insn_decode_mode(p, n, flags, 0);
+}
+
+/*
+ * m32 が 1 なら 32 ビットのモード (i386 のプログラムを動かす互換モード)。64 ビットとの違い: 40〜4F は inc / dec
+ * (REX でない)、06 07 0E 16 17 1E 1F 27 2F 37 3F 60 61 82 9A CE D4 D5 D6 EA は使える、C4 / C5 / 62 は次のバイトの
+ * mod が 11 のときだけ VEX / EVEX (ほかは les / lds / bound)、modrm の mod=00 rm=101 は絶対番地 (RIP 相対でない)、
+ * 67 は 16 ビットの番地 (SIB なし、変位は 16 ビット)、A0〜A3 の番地は 4 バイト (67 なら 2)
+ */
+int x86_insn_decode_mode(const u8 *p, size_t n, int *flags, int m32)
+{
 	size_t i = 0;
 	int opsize16 = 0, adsize32 = 0, rexw = 0, modrm = 0, imm = 0;
 	int f6f7 = 0; /* F6/F7: ModRM.reg が 0/1 (test) のときだけ即値がある */
@@ -62,13 +73,38 @@ int x86_insn_decode(const u8 *p, size_t n, int *flags)
 		else
 			break;
 	}
-	if ((p[i] & 0xf0) == 0x40) {
+	if (!m32 && (p[i] & 0xf0) == 0x40) {
 		rexw = (p[i] >> 3) & 1;
 		if (++i >= n)
 			return -1;
 	}
 	u8 op = p[i++];
 	int z = rexw ? 4 : (opsize16 ? 2 : 4); /* 16/32 ビットの即値 */
+	/* 32 ビット: 67 は 16 ビットの番地 */
+	int ad16 = m32 && adsize32;
+
+	if (m32) {
+		/* C4 / C5 / 62 は次のバイトの mod が 11 のときだけ VEX / EVEX */
+		if ((op == 0xc4 || op == 0xc5 || op == 0x62) && (i >= n || (p[i] & 0xc0) != 0xc0)) {
+			modrm = 1;
+			if (op == 0x62)
+				fl = 0; /* bound */
+			goto do_modrm;
+		}
+		if (op >= 0x40 && op <= 0x4f)
+			goto done; /* inc / dec */
+		switch (op) {
+		case 0x06: case 0x07: case 0x0e: case 0x16: case 0x17: case 0x1e: case 0x1f:
+		case 0x27: case 0x2f: case 0x37: case 0x3f: case 0x60: case 0x61:
+			goto done;
+		case 0x82: modrm = 1; imm = 1; goto do_modrm;
+		case 0x9a: case 0xea: imm = opsize16 ? 4 : 6; fl = 0; goto do_modrm; /* 遠い call / jmp */
+		case 0xce: fl = 0; goto done; /* into */
+		case 0xd4: case 0xd5: imm = 1; goto do_modrm; /* aam / aad */
+		case 0xd6: goto done; /* salc */
+		case 0xa0: case 0xa1: case 0xa2: case 0xa3: imm = ad16 ? 2 : 4; goto do_modrm;
+		}
+	}
 
 	if (op == 0xc4 || op == 0xc5 || op == 0x62 || (op == 0x8f && i < n && ((p[i] >> 3) & 7) != 0))
 		fl = 0; /* VEX / EVEX / XOP: RIP 相対かどうかを見ないのでコピーしない */
@@ -244,8 +280,18 @@ do_modrm:
 			return -1;
 		if (ffgrp == 1 && reg >= 2 && reg <= 5)
 			fl = 0; /* 間接の call / jmp */
-		if (mod == 0 && rm == 5)
-			fl &= ~X86_F_MOVABLE; /* RIP 相対 */
+		if (ad16) {
+			/* 16 ビットの番地: SIB なし。mod=00 rm=110 は disp16 */
+			if (mod == 0 && rm == 6)
+				i += 2;
+			else if (mod == 1)
+				i += 1;
+			else if (mod == 2)
+				i += 2;
+			goto modrm_done;
+		}
+		if (mod == 0 && rm == 5 && !m32)
+			fl &= ~X86_F_MOVABLE; /* RIP 相対 (32 ビットのモードでは絶対番地) */
 		if (mod != 3) {
 			if (rm == 4) {
 				if (i >= n)
@@ -262,6 +308,7 @@ do_modrm:
 				i += 4;
 		}
 	}
+modrm_done:
 	i += imm;
 done:
 	if (i > n || i > 15)
@@ -271,6 +318,11 @@ done:
 }
 
 void x86_sweep(const u8 *p, size_t n, uint64_t base, x86_sweep_cb cb, void *ctx)
+{
+	x86_sweep_mode(p, n, base, cb, ctx, 0);
+}
+
+void x86_sweep_mode(const u8 *p, size_t n, uint64_t base, x86_sweep_cb cb, void *ctx, int m32)
 {
 	size_t i = 0;
 	while (i < n) {
@@ -282,7 +334,7 @@ void x86_sweep(const u8 *p, size_t n, uint64_t base, x86_sweep_cb cb, void *ctx)
 			continue;
 		}
 		int fl;
-		int len = x86_insn_decode(p + i, n - i, &fl);
+		int len = x86_insn_decode_mode(p + i, n - i, &fl, m32);
 		if (len < 0) {
 			cb(base + i, -1, 0, ctx);
 			i++;

@@ -405,7 +405,7 @@ void *ph_map_view(HANDLE h, u64 voff, u64 at, u64 need, int *ro)
 		if (p)
 			seg_at(at)->kind = SEG_VIEW;
 		else
-			lkr_log("placeholder に区画を写せません (0x%llx、%llu バイト、err %lu)", (unsigned long long)at,
+			lkr_log("placeholder にセクションをマップできません (0x%llx、%llu バイト、err %lu)", (unsigned long long)at,
 				(unsigned long long)env, GetLastError());
 	}
 	ReleaseSRWLockExclusive(&ph_lock);
@@ -540,6 +540,43 @@ int ph_munmap(u64 addr, u64 len)
 	}
 	ReleaseSRWLockExclusive(&ph_lock);
 	return 1;
+}
+
+/* オンデマンド読み込みのファイル区画 (lazy == 2): 全体を placeholder として予約し、ydkd が中身を
+ * コピーし終えた 4 KiB ページだけを MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) で原子的に公開する */
+int ph_demand_ok(void)
+{
+	return ph_api();
+}
+
+void *ph_demand_reserve(u64 len)
+{
+	if (!ph_api())
+		return NULL;
+	return p_VirtualAlloc2(GetCurrentProcess(), NULL, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+			       NULL, 0);
+}
+
+int ph_demand_map(HANDLE h, u64 addr, u64 off, u64 len, DWORD prot)
+{
+	VirtualFree((void *)addr, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+	return p_MapViewOfFile3(h, GetCurrentProcess(), (void *)addr, off, len, MEM_REPLACE_PLACEHOLDER, prot, NULL,
+				0) != NULL;
+}
+
+void ph_demand_unmap(u64 base, u64 len)
+{
+	for (u64 p = base, end = base + len; p < end;) {
+		MEMORY_BASIC_INFORMATION mi;
+		if (!VirtualQuery((void *)p, &mi, sizeof mi))
+			break;
+		u64 rs = mi.RegionSize;
+		if (mi.State == MEM_COMMIT)
+			UnmapViewOfFile((void *)p);
+		else if (mi.State == MEM_RESERVE)
+			VirtualFree((void *)p, 0, MEM_RELEASE);
+		p += rs;
+	}
 }
 
 /* a を含む placeholder か穴の区切りの範囲 (/proc/self/maps の ---p)。無ければ 0 */

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- yadokari のランチャー (Windows の窓)。WPF の Fluent のテーマ (.NET 9 から) で、ライトとダークは Windows に従う。
+       dotnet build -c Release で bin に出る。使う側には .NET 10 の Desktop Runtime が要る (framework-dependent) -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ydk-launcher</AssemblyName>
+    <RootNamespace>YdkLauncher</RootNamespace>
+    <!-- ThemeMode は試しの API の印 (WPF0001) が付いている -->
+    <NoWarn>$(NoWarn);WPF0001</NoWarn>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Product>yadokari</Product>
+    <Copyright>Copyright © 2026 yasirot and the yadokari contributors</Copyright>
+  </PropertyGroup>
+</Project>

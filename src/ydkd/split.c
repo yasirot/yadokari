@@ -294,7 +294,7 @@ int64_t bk_call_host(uint32_t op, const int64_t *a, int na, const void *in, uint
 	if (++cnt == 5000) {
 		LARGE_INTEGER f;
 		QueryPerformanceFrequency(&f);
-		lkr_log("カーネル側: ホスト操作の往復 平均 %.1f µs (5000 回)", (double)sum * 1e6 / f.QuadPart / cnt);
+		lkr_log("カーネル側: ホスト操作のラウンドトリップ 平均 %.1f µs (5000 回)", (double)sum * 1e6 / f.QuadPart / cnt);
 		sum = 0, cnt = 0;
 	}
 	return r;
@@ -644,6 +644,8 @@ int split_broker(const char *const *args, int nargs, HANDLE *inherit, int ninher
 	split_register(BK_SESSION_ACCEPT, on_broker_accept);
 	split_register(BK_AUDIO, audio_on_broker);
 	split_register(BK_SCANFILE, scan_on_broker);
+	split_register(BK_INTEROP, interop_on_broker);
+	split_register(BK_OPEN, open_on_broker);
 	/* カーネル側を閉じ込める (既定)。環境変数 YDK_SPLIT_LOCK=0 なら閉じ込めない (調べるとき。分けたことによる違いと
 	 * 閉じ込めによる違いを分ける) */
 	const char *lk = getenv("YDK_SPLIT_LOCK");
@@ -676,10 +678,10 @@ int split_broker(const char *const *args, int nargs, HANDLE *inherit, int ninher
 		}
 		/* ydkproc (fork の子も) をカーネル側が開けるように (ydkproc のトークンを作る前に) */
 		sandbox_split_sids(inst, kpkgs);
-		lkr_log("broker: カーネル側を閉じ込めて動かします (制限トークン、Low、AppContainer %s、インスタンスの SID %s)", kpkgs,
+		lkr_log("broker: カーネル側をサンドボックスに入れて動かします (制限トークン、Low、AppContainer %s、インスタンスの SID %s)", kpkgs,
 			inst);
 	} else {
-		lkr_log("broker: YDK_SPLIT_LOCK=0。カーネル側を閉じ込めません");
+		lkr_log("broker: YDK_SPLIT_LOCK=0。カーネル側をサンドボックスに入れません");
 	}
 	/* ydkproc は broker が起動する (閉じ込めのトークンとジョブを持つのは broker) */
 	if (server_broker_init() < 0)
@@ -835,14 +837,14 @@ static HANDLE broker_handle;
 
 static void selftest_one(const char *what, int opened, DWORD err)
 {
-	lkr_log("自己試験: %s: %s (err %lu)", what, opened ? "できた (閉じ込めが効いていない)" : "断られた", err);
+	lkr_log("自己試験: %s: %s (err %lu)", what, opened ? "できた (サンドボックスが効いていない)" : "断られた", err);
 }
 
 /* broker に悪い頼みを直接送る (乗っ取られたカーネル側がしうること)。どれも断られ、broker が動き続けるはず */
 static void selftest_req(const char *what, long long r, const long long *h)
 {
 	int bad = r >= 0 || h[0];
-	lkr_log("自己試験: broker に %s: %s (%lld)", what, bad ? "通った (守りが効いていない)" : "断られた", r);
+	lkr_log("自己試験: broker に %s: %s (%lld)", what, bad ? "通った (セキュリティが効いていない)" : "断られた", r);
 	if (h[0])
 		CloseHandle((HANDLE)(uintptr_t)h[0]);
 	if (h[1])
@@ -967,7 +969,7 @@ static void kernel_selftest(void)
 	if (s != INVALID_SOCKET)
 		closesocket(s);
 	h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "Local\\ydk-split-selftest");
-	selftest_one("名前付きの区画を作る", h != NULL, GetLastError());
+	selftest_one("名前付きのセクションを作る", h != NULL, GetLastError());
 	if (h)
 		CloseHandle(h);
 	selftest_broker();
@@ -1029,7 +1031,7 @@ int split_kernel_start(const char *arg)
 	broker_handle = b;
 	area = MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0);
 	if (!area) {
-		lkr_log("受け渡しの場所を写せません (err %lu)", GetLastError());
+		lkr_log("受け渡しの場所をマップできません (err %lu)", GetLastError());
 		return -1;
 	}
 	for (int i = 0; i < BK_SLOTS; i++) {
@@ -1058,7 +1060,7 @@ int split_kernel_start(const char *arg)
 		for (int k = 0; k < 2000; k++)
 			bk_call_host(BK_PING, &a, 1, NULL, 0, NULL, 0, NULL, NULL);
 		QueryPerformanceCounter(&t1);
-		lkr_log("broker との往復: %.2f µs", (double)(t1.QuadPart - t0.QuadPart) * 1e6 / f.QuadPart / 2000);
+		lkr_log("broker とのラウンドトリップ: %.2f µs", (double)(t1.QuadPart - t0.QuadPart) * 1e6 / f.QuadPart / 2000);
 	}
 	HANDLE t = CreateThread(NULL, 0, watch_broker, b, 0, NULL);
 	if (!t)

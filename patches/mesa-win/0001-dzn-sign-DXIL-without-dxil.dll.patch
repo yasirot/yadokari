@@ -1,0 +1,255 @@
+dzn: sign DXIL without dxil.dll (YDK_DXIL_SIGN)
+
+yadokari's 32-bit Vulkan bridge (internal/vk32.md) loads Mesa's dzn as a
+Windows DLL (vulkan_dzn.dll) into ydkproc. Windows' D3D12 refuses a DXIL
+container whose hash does not match unless experimental shader models
+are enabled (developer mode), and Microsoft's validator (dxil.dll) is
+not shipped with Windows.
+
+With -DYDK_DXIL_SIGN, when there is no validator:
+
+- Device creation does not fail for the missing validator, and D3D12's
+  experimental shader models are enabled only with
+  DZN_DEBUG=experimental.
+- Pipelines and meta shaders put the hash in themselves
+  (dxil_ydk_sign.h: DXC's ComputeHashRetail, MD5's compression with its
+  own final padding, over the container from the Version field) instead
+  of running the validator.
+- The validator version written into the container is 1.7.
+diff --git b/src/microsoft/compiler/dxil_ydk_sign.h b/src/microsoft/compiler/dxil_ydk_sign.h
+new file mode 100644
+index 0000000..15d8e9d
+--- /dev/null
++++ b/src/microsoft/compiler/dxil_ydk_sign.h
+@@ -0,0 +1,108 @@
++/*
++ * Copyright © yadokari
++ * SPDX-License-Identifier: MIT
++ *
++ * Signs a DXIL container without dxil.dll.
++ *
++ * Windows' D3D12 refuses a DXIL container whose hash does not match, unless
++ * experimental shader models are enabled (developer mode). Mesa normally has
++ * the DXIL validator (dxil.dll) put the hash in. The hash is not keyed: it is
++ * DXC's ComputeHashRetail, which is MD5's compression function with its own
++ * final padding (the last block starts with the length in bits and ends with
++ * 1 | length * 2), over the container from the Version field (offset 20) to
++ * the end. The result goes into the Digest field (offset 4).
++ */
++#ifndef DXIL_YDK_SIGN_H
++#define DXIL_YDK_SIGN_H
++
++#include <stdint.h>
++#include <string.h>
++
++static inline uint32_t
++dxil_ydk_rol32(uint32_t x, unsigned c)
++{
++   return (x << c) | (x >> (32 - c));
++}
++
++static inline void
++dxil_ydk_md5_block(uint32_t st[4], const uint32_t x[16])
++{
++   static const uint32_t k[64] = {
++      0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
++      0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
++      0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
++      0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
++      0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
++      0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
++      0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
++      0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
++   };
++   static const uint8_t s[16] = {7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21};
++   uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
++   for (unsigned i = 0; i < 64; i++) {
++      uint32_t f;
++      unsigned g;
++      if (i < 16) {
++         f = (b & c) | (~b & d);
++         g = i;
++      } else if (i < 32) {
++         f = (d & b) | (~d & c);
++         g = (5 * i + 1) & 15;
++      } else if (i < 48) {
++         f = b ^ c ^ d;
++         g = (3 * i + 5) & 15;
++      } else {
++         f = c ^ (b | ~d);
++         g = (7 * i) & 15;
++      }
++      uint32_t t = d;
++      d = c;
++      c = b;
++      b = b + dxil_ydk_rol32(a + f + k[i] + x[g], s[(i >> 4) * 4 + (i & 3)]);
++      a = t;
++   }
++   st[0] += a;
++   st[1] += b;
++   st[2] += c;
++   st[3] += d;
++}
++
++static inline void
++dxil_ydk_sign(uint8_t *container, size_t size)
++{
++   if (size < 32 || memcmp(container, "DXBC", 4))
++      return;
++   const uint8_t *p = container + 20;
++   uint32_t n = (uint32_t)(size - 20);
++   uint32_t st[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
++   uint32_t x[16];
++   uint32_t full = n / 64, rem = n % 64;
++   for (uint32_t i = 0; i < full; i++) {
++      memcpy(x, p + i * 64, 64);
++      dxil_ydk_md5_block(st, x);
++   }
++   uint8_t tail[128];
++   memset(tail, 0, sizeof tail);
++   uint32_t bits = n << 3, last = 1 | (n << 1);
++   if (rem < 56) {
++      memcpy(tail, &bits, 4);
++      memcpy(tail + 4, p + full * 64, rem);
++      tail[4 + rem] = 0x80;
++      memcpy(tail + 60, &last, 4);
++      memcpy(x, tail, 64);
++      dxil_ydk_md5_block(st, x);
++   } else {
++      memcpy(tail, p + full * 64, rem);
++      tail[rem] = 0x80;
++      memcpy(x, tail, 64);
++      dxil_ydk_md5_block(st, x);
++      memset(tail, 0, 64);
++      memcpy(tail, &bits, 4);
++      memcpy(tail + 60, &last, 4);
++      memcpy(x, tail, 64);
++      dxil_ydk_md5_block(st, x);
++   }
++   memcpy(container + 4, st, 16);
++}
++
++#endif /* DXIL_YDK_SIGN_H */
+diff --git a/src/microsoft/vulkan/dzn_device.c b/src/microsoft/vulkan/dzn_device.c
+index 874850b..9e0964a 100644
+--- a/src/microsoft/vulkan/dzn_device.c
++++ b/src/microsoft/vulkan/dzn_device.c
+@@ -44,6 +44,7 @@
+ #include "glsl_types.h"
+ 
+ #include "dxil_validator.h"
++#include "dxil_ydk_sign.h"
+ 
+ #include "git_sha1.h"
+ 
+@@ -1130,7 +1131,12 @@ dzn_physical_device_create(struct vk_instance *instance,
+    pdev->dev = d3d12_create_device(dzn_instance->d3d12_mod,
+                                    pdev->adapter,
+                                    dzn_instance->factory,
++#ifdef YDK_DXIL_SIGN
++                                   /* yadokari: 検証器が無くても署名する (dxil_ydk_sign.h) ので、実験的な機能は頼んだときだけ */
++                                   (dzn_instance->debug_flags & DZN_DEBUG_EXPERIMENTAL) != 0);
++#else
+                                    !dzn_instance->dxil_validator);
++#endif
+    if (!pdev->dev) {
+       list_del(&pdev->vk.link);
+       dzn_physical_device_destroy(&pdev->vk);
+@@ -1824,7 +1830,9 @@ dzn_instance_create(const VkInstanceCreateInfo *pCreateInfo,
+ #ifdef _WIN32
+    if ((instance->debug_flags & DZN_DEBUG_EXPERIMENTAL) == 0) {
+       instance->dxil_validator = dxil_create_validator(NULL);
++#ifndef YDK_DXIL_SIGN
+       missing_validator = !instance->dxil_validator;
++#endif
+    }
+ #endif
+ 
+diff --git a/src/microsoft/vulkan/dzn_meta.c b/src/microsoft/vulkan/dzn_meta.c
+index a9f1761..c477f32 100644
+--- a/src/microsoft/vulkan/dzn_meta.c
++++ b/src/microsoft/vulkan/dzn_meta.c
+@@ -29,6 +29,7 @@
+ #include "dxil_nir.h"
+ #include "dxil_nir_lower_int_samplers.h"
+ #include "dxil_validator.h"
++#include "dxil_ydk_sign.h"
+ 
+ static void
+ dzn_meta_compile_shader(struct dzn_device *device, nir_shader *nir,
+@@ -49,14 +50,27 @@ dzn_meta_compile_shader(struct dzn_device *device, nir_shader *nir,
+       .environment = DXIL_ENVIRONMENT_VULKAN,
+       .shader_model_max = dzn_get_shader_model(pdev),
+ #ifdef _WIN32
++#ifdef YDK_DXIL_SIGN
++      /* yadokari: 検証器が無くても、自分で署名する DXIL には検証器の版 (1.7) を書く */
++      .validator_version_max = instance->dxil_validator ? dxil_get_validator_version(instance->dxil_validator)
++                                                        : DXIL_VALIDATOR_1_7, /* YDK_DXIL_SIGN_VALVER */
++#else
+       .validator_version_max = dxil_get_validator_version(instance->dxil_validator),
++#endif
+ #endif
+    };
+    struct blob dxil_blob;
+    ASSERTED bool ret = nir_to_dxil(nir, &opts, NULL, &dxil_blob);
+    assert(ret);
+ 
++#ifdef YDK_DXIL_SIGN
++   /* yadokari: dxil.dll が無い。検証の代わりに署名だけを入れる (dxil_ydk_sign.h) */
++   if (!instance->dxil_validator)
++      dxil_ydk_sign((uint8_t *)dxil_blob.data, dxil_blob.size);
++   else
++#endif
+ #ifdef _WIN32
++   {
+    char *err = NULL;
+    bool res = dxil_validate_module(instance->dxil_validator,
+                                    dxil_blob.data,
+@@ -88,6 +102,7 @@ dzn_meta_compile_shader(struct dzn_device *device, nir_shader *nir,
+       ralloc_free(err);
+    }
+    assert(res || (instance->debug_flags & DZN_DEBUG_EXPERIMENTAL));
++   }
+ #endif
+ 
+    void *data;
+diff --git a/src/microsoft/vulkan/dzn_pipeline.c b/src/microsoft/vulkan/dzn_pipeline.c
+index cf2b1ee..ae2f2f0 100644
+--- a/src/microsoft/vulkan/dzn_pipeline.c
++++ b/src/microsoft/vulkan/dzn_pipeline.c
+@@ -31,6 +31,7 @@
+ #include "spirv_to_dxil.h"
+ 
+ #include "dxil_validator.h"
++#include "dxil_ydk_sign.h"
+ 
+ #include "vk_alloc.h"
+ #include "vk_util.h"
+@@ -429,7 +430,13 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
+       .input_clip_size = input_clip_size,
+       .advanced_texture_ops = pdev->options14.AdvancedTextureOpsSupported,
+ #ifdef _WIN32
++#ifdef YDK_DXIL_SIGN
++      /* yadokari: 検証器が無くても、自分で署名する DXIL には検証器の版 (1.7) を書く */
++      .validator_version_max = instance->dxil_validator ? dxil_get_validator_version(instance->dxil_validator)
++                                                        : DXIL_VALIDATOR_1_7, /* YDK_DXIL_SIGN_VALVER */
++#else
+       .validator_version_max = dxil_get_validator_version(instance->dxil_validator),
++#endif
+ #endif
+    };
+    struct blob dxil_blob;
+@@ -452,6 +459,13 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
+    if (result != VK_SUCCESS)
+       return result;
+ 
++#ifdef YDK_DXIL_SIGN
++   /* yadokari: dxil.dll が無い。検証の代わりに署名だけを入れる (dxil_ydk_sign.h) */
++   if (!instance->dxil_validator) {
++      dxil_ydk_sign((uint8_t *)slot->pShaderBytecode, slot->BytecodeLength);
++      return VK_SUCCESS;
++   }
++#endif
+ #ifdef _WIN32
+    char *err;
+    bool res = dxil_validate_module(instance->dxil_validator,

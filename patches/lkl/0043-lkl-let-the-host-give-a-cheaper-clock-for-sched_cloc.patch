@@ -1,0 +1,77 @@
+From be1d6d6dbe1c5bd67a32d5bef68a4428ee8fc0d7 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 06:56:56 +0900
+Subject: [PATCH] lkl: let the host give a cheaper clock for sched_clock()
+
+sched_clock() is read a few times per system call: when the scheduler
+switches the host task in and out, and when the CPU is taken and given
+back (the steal clock). It used time(), the time of day, which the host
+must keep in step with its own wall clock, and that is the most costly
+clock of most hosts (GetSystemTimePreciseAsFileTime on Windows, about 50
+cycles, against about 20 for the TSC). The time of day can also be set
+back by the host, while sched_clock() should not go back.
+
+Add an optional sched_clock operation: a monotonic clock in nanoseconds,
+counted from a point before the kernel starts. Without it, the kernel
+uses time() as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/uapi/asm/host_ops.h | 8 ++++++++
+ arch/lkl/kernel/time.c               | 8 ++++++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 52c8d49e4..7d4dcafd6 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -295,6 +295,12 @@ struct lkl_hostfs_ops;
+  * CONFIG_PAGE_REPORTING). The range must stay usable: when the kernel uses
+  * it again, it may find any contents there. Called from a worker of the
+  * kernel: it must not block on LKL
++ *
++ * @sched_clock - optional; a monotonic clock in nanoseconds, counted from a
++ * point before the kernel starts, for sched_clock(). The kernel reads it a few
++ * times per system call (the scheduler and the steal clock), so it should be
++ * cheap, but it does not need to follow the time of day. Without it, the
++ * kernel uses time()
+  */
+ /* the memory of a process, in bytes (see task_mem below) */
+ struct lkl_task_mem {
+@@ -391,6 +397,8 @@ struct lkl_host_operations {
+ 	int (*task_mem)(int pid, struct lkl_task_mem *mem);
+ 
+ 	void (*mem_discard)(void *addr, unsigned long size);
++
++	unsigned long long (*sched_clock)(void);
+ };
+ 
+ /*
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+index 0db868cff..7b3c7494a 100644
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -43,12 +43,20 @@ void read_persistent_clock64(struct timespec64 *ts)
+ /*
+  * Scheduler clock - returns current time in nanosec units.
+  *
++ * The scheduler reads it whenever a task is switched in or out, and the CPU
++ * reads it whenever it is taken or given back (the steal clock, see
++ * arch/lkl/kernel/cpu.c), so a few times per system call. The host may give a
++ * cheaper monotonic clock for it than the time of day (sched_clock of
++ * struct lkl_host_operations).
+  */
+ unsigned long long sched_clock(void)
+ {
+ 	if (!boot_time)
+ 		return 0;
+ 
++	if (lkl_ops->sched_clock)
++		return lkl_ops->sched_clock();
++
+ 	return lkl_ops->time() - boot_time;
+ }
+ 
+-- 
+2.53.0
+

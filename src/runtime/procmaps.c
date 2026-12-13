@@ -263,8 +263,10 @@ static void build(struct buf *b)
 		if (s >= LKP_SLOT_BASE_ && s < LKP_SLOT_BASE_ + LKP_SLOT_SPAN_)
 			continue;
 		char pr[5];
-		/* 読むだけのファイルの MAP_PRIVATE を共有の区画で写したもの (shm.c) は Linux では私有 */
-		perms(mi.Protect, mi.Type == MEM_MAPPED && !shm_is_priv(s), pr);
+		/* 読むだけのファイルの MAP_PRIVATE を共有の区画で写したもの (shm.c) と、fork の子と書き込み時コピーで共有している
+		 * 私有のメモリ (sys.c の cow。保護は Linux のもの) は Linux では私有 */
+		DWORD cp = mi.Type == MEM_MAPPED ? mem_cow_prot(s) : 0;
+		perms(cp ? cp : mi.Protect, mi.Type == MEM_MAPPED && !cp && !shm_is_priv(s), pr);
 		const struct fmap *f = find(s);
 		const char *name = NULL;
 		if (!f) {

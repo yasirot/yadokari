@@ -1,0 +1,26 @@
+dzn: create placed buffers with the memory's resource flags
+
+dzn_BindBufferMemory2 adds the memory's res_flags to a copy of the buffer
+description, then passes the original description to
+CreatePlacedResource. For memory imported with
+VK_EXT_external_memory_host, the heap comes from
+OpenExistingHeapFromAddress1 and needs
+D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, so binding any buffer to it
+failed with VK_ERROR_OUT_OF_HOST_MEMORY. Pass the copy, as
+dzn_BindImageMemory2 does.
+
+yadokari's 32-bit Vulkan bridge imports host-visible memory below 4GB
+this way (internal/vk32.md, exp/vk32/hostptr.c).
+diff --git a/src/microsoft/vulkan/dzn_device.c b/src/microsoft/vulkan/dzn_device.c
+index 9e0964a..153cec9 100644
+--- a/src/microsoft/vulkan/dzn_device.c
++++ b/src/microsoft/vulkan/dzn_device.c
+@@ -3319,7 +3319,7 @@ dzn_BindBufferMemory2(VkDevice _device,
+          desc.Flags |= mem->res_flags;
+          if (FAILED(ID3D12Device1_CreatePlacedResource(device->dev, mem->heap,
+                                                        pBindInfos[i].memoryOffset,
+-                                                       &buffer->desc,
++                                                       &desc,
+                                                        D3D12_RESOURCE_STATE_COMMON,
+                                                        NULL,
+                                                        &IID_ID3D12Resource,

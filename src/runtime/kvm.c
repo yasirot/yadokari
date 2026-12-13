@@ -625,7 +625,7 @@ static i64 vm_setup(struct kvm_vm *vm)
 		if (SUCCEEDED(h2))
 			vm->hv = 1;
 		else
-			lkr_log("/dev/kvm: 区画に合成のプロセッサー機能 (hv-*) を付けられません (0x%lx)", (unsigned long)h2);
+			lkr_log("/dev/kvm: パーティションに合成のプロセッサー機能 (hv-*) を付けられません (0x%lx)", (unsigned long)h2);
 	}
 	if (SUCCEEDED(hr)) {
 		/* CPUID は KVM_SET_CPUID2 の表で答える。どの葉で出口にするかは用意の前に決めるので、出しうる葉を全部並べる */
@@ -653,7 +653,7 @@ static i64 vm_setup(struct kvm_vm *vm)
 	if (SUCCEEDED(hr))
 		hr = whv.SetupPartition(vm->part);
 	if (FAILED(hr)) {
-		lkr_log("/dev/kvm: 区画を用意できません (vCPU %u 個、0x%lx)", vm->nvp, (unsigned long)hr);
+		lkr_log("/dev/kvm: パーティションを用意できません (vCPU %u 個、0x%lx)", vm->nvp, (unsigned long)hr);
 		return hr_errno(hr);
 	}
 	vm->setup = 1;

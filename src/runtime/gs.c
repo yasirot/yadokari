@@ -761,7 +761,7 @@ static int gs_from_cache(const struct crange *c, struct gscan *s)
 		free(ents);
 	if (!ok) {
 		s->n = 0;
-		lkr_log("%%gs の走査のキャッシュが中身と合いません。走査し直します");
+		lkr_log("%%gs のスキャンのキャッシュが中身と合いません。スキャンし直します");
 	}
 	return ok;
 }
@@ -1203,7 +1203,7 @@ static int activate(void)
 		active = 1;
 		elf_fork_lock(0);
 		lkr_log("%%gs のベースを使います: %%gs の命令 %zu 個を書き換えました (5 バイト以上 %zu、後ろを隠したもの %zu、int3 %zu、"
-			"できなかった %zu、関数の外 %zu。%lld ms、うち走査 %lld ms (範囲 %zu のうちキャッシュ %zu)。置き場の試行 %llu、VirtualQuery %llu)",
+			"できなかった %zu、関数の外 %zu。%lld ms、うちスキャン %lld ms (範囲 %zu のうちキャッシュ %zu)。置き場の試行 %llu、VirtualQuery %llu)",
 			st.sites, st.lng, st.shrt, st.trapped, st.failed, st.outside, (long long)qpc_ms(qpc() - t0),
 			(long long)qpc_ms(pf.t_sweep), ncr, ncached, (unsigned long long)(pf.tries_b3 + pf.tries_nob3),
 			(unsigned long long)pf.vq);

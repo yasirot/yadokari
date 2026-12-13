@@ -15,6 +15,8 @@ typedef uint8_t u8;
  * 無効な命令や範囲外にはみ出す場合は -1。*flags に X86_F_* を入れる。
  */
 int x86_insn_decode(const u8 *p, size_t n, int *flags);
+/* m32 が 1 なら 32 ビットのモード (互換モードの i386 のコード) の命令として読む */
+int x86_insn_decode_mode(const u8 *p, size_t n, int *flags, int m32);
 
 /* 長さだけ。syscall 命令 (0F 05) なら *is_syscall を 1 にする */
 int x86_insn_len(const u8 *p, size_t n, int *is_syscall);
@@ -26,3 +28,4 @@ int x86_insn_len(const u8 *p, size_t n, int *is_syscall);
  */
 typedef void (*x86_sweep_cb)(uint64_t addr, int len, int flags, void *ctx);
 void x86_sweep(const u8 *p, size_t n, uint64_t base, x86_sweep_cb cb, void *ctx);
+void x86_sweep_mode(const u8 *p, size_t n, uint64_t base, x86_sweep_cb cb, void *ctx, int m32);

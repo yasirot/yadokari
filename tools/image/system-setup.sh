@@ -71,6 +71,13 @@ else
 fi
 apt-get clean
 rm -rf /var/lib/apt/lists/*
+# ydkd は書ける / で起動すると /etc/localtime を Windows のタイムゾーンにする (src/boot/boot.c の boot_timezone)。
+# system.img は読み取り専用で使い、DIST で配るので、作った PC のタイムゾーンを残さず UTC に戻す
+rm -rf /var/lib/ydk
+if [ -f /usr/share/zoneinfo/Etc/UTC ]; then ln -sf /usr/share/zoneinfo/Etc/UTC /etc/localtime; else rm -f /etc/localtime; fi
+if [ -f /etc/timezone ]; then echo Etc/UTC > /etc/timezone; fi
+# 同じく、ydkd が置く Linux 側の道具へのリンク (/usr/bin/ydkpath → /usr/lib/ydk/ydkpath。boot_lxtools) も残さない
+find /usr/bin -maxdepth 1 -type l -lname '/usr/lib/ydk/*' -delete
 echo "yadokari system $(date -u +%Y-%m-%d) ($(cat /etc/debian_version))" > /etc/ydkg-release
 # 入れたパッケージとそのソースの版 (配布するときにソースを集める)
 dpkg-query -W -f '${Package} ${Version} ${source:Package} ${source:Version}\n' | grep -v ' 99:0+ydk ' \

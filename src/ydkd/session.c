@@ -280,9 +280,26 @@ char *session_linux_conf(void)
 	if (!systemd)
 		return boot[0] ? strdup(boot) : NULL;
 	lkr_log("/etc/ydk.conf: systemd を PID 1 として起動します");
-	size_t n = sizeof systemd_start + strlen(boot) + 1;
+	/*
+	 * 既定のユーザーのユーザーの systemd (user@<uid>.service) も起動する。WSL は systemd のとき、シェルを開くとログインの
+	 * セッションを作り、ユーザーの systemd とセッションの D-Bus (/run/user/<uid>/bus) ができる。Waydroid のセッションは
+	 * そのバスを使う。ydk のセッションは logind のセッションを作らないので、ここで起動しておき、セッションには
+	 * DBUS_SESSION_BUS_ADDRESS を渡す (session_start)。名前はシェルに渡すので、英数字と ._- のものだけ
+	 */
+	char user_start[400] = "";
+	int name_ok = conf_default_user[0] != 0;
+	for (const char *p = conf_default_user; *p; p++)
+		if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.')
+			name_ok = 0;
+	if (name_ok)
+		snprintf(user_start, sizeof user_start,
+			 "u=$(id -u '%s' 2>/dev/null) && [ \"$u\" != 0 ] && [ -s " SYSTEMD_PID_FILE " ] && "
+			 "nsenter -t \"$(cat " SYSTEMD_PID_FILE ")\" -m -u -i -p systemctl start \"user@$u.service\" "
+			 "</dev/null >/dev/null 2>&1 &\n",
+			 conf_default_user);
+	size_t n = sizeof systemd_start + strlen(user_start) + strlen(boot) + 1;
 	char *cmd = malloc(n);
-	snprintf(cmd, n, "%s%s", systemd_start, boot);
+	snprintf(cmd, n, "%s%s%s", systemd_start, user_start, boot);
 	return cmd;
 }
 
@@ -413,6 +430,25 @@ static void find_groups(const struct pwent *pw, struct server_cred *c)
 /* /usr/lib/wsl/lib は GPU の部品 (nvidia-smi。boot.c の boot_gpu)。WSL2 も最後に足す */
 #define SESSION_PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib"
 
+/* "PATH=" SESSION_PATH と、interop を入れたときは Windows の PATH (interop.c の interop_winpath。WSL の
+ * appendWindowsPath)。interop_start の後で 1 度だけ作る */
+static char *session_path;
+static BOOL CALLBACK make_session_path(INIT_ONCE *o, void *p, void **c)
+{
+	(void)o, (void)p, (void)c;
+	const char *wp = interop_winpath();
+	if (wp && (session_path = malloc(strlen(wp) + sizeof "PATH=" SESSION_PATH ":")))
+		sprintf(session_path, "PATH=" SESSION_PATH ":%s", wp);
+	return TRUE;
+}
+
+static const char *session_path_env(void)
+{
+	static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+	InitOnceExecuteOnce(&once, make_session_path, NULL, NULL);
+	return session_path ? session_path : "PATH=" SESSION_PATH;
+}
+
 /* ホストの ydk.conf の env = 名前=値 (session_add_env) */
 #define MAX_CONF_ENV 16
 static char *conf_env[MAX_CONF_ENV];
@@ -424,6 +460,17 @@ int session_add_env(const char *kv)
 		return -1;
 	conf_env[nconf_env++] = strdup(kv);
 	return 0;
+}
+
+/* ydk.conf の env で付けた値 (無ければ NULL。後のものが勝つ) */
+const char *session_conf_env(const char *name)
+{
+	size_t n = strlen(name);
+	const char *v = NULL;
+	for (int i = 0; i < nconf_env; i++)
+		if (!strncmp(conf_env[i], name, n) && conf_env[i][n] == '=')
+			v = conf_env[i] + n + 1;
+	return v;
 }
 
 /* 環境変数を足す。同じ名前があれば置き換える */
@@ -490,6 +537,13 @@ static void std_fds_fill(void)
 	}
 	for (int fd = 0; fd < 3; fd++)
 		L(__lkl__NR_dup3, fd_null, fd, LKL_O_CLOEXEC, 0);
+}
+
+/* 起動の早いうちに fd 0/1/2 をふさぐ (serve.c が interop_start の前に。interop_start は Windows の PATH を確かめるのに
+ * 時間がかかり、その間にほかのスレッドが LKL を使い始める。ydkd.h) */
+void session_std_fds(void)
+{
+	std_fds_fill();
 }
 
 /* 子の fd 0/1/2 (host0 の fd 0/1/2 に置く) と中継の fd を作る。fd_lock を持って呼ぶ */
@@ -800,7 +854,7 @@ static int start_process(struct session *s, const struct lkc_start *st, uint32_t
 	av[ac] = NULL;
 
 	/* 環境変数 */
-	char e_home[600], e_user[100], e_logname[100], e_shell[300], e_term[64], e_w32scale[32], e_w32frame[180];
+	char e_home[600], e_user[100], e_logname[100], e_shell[300], e_term[64], e_w32scale[32], e_w32frame[180], e_dbus[100];
 	snprintf(e_home, sizeof e_home, "HOME=%s", pw.home);
 	snprintf(e_user, sizeof e_user, "USER=%s", pw.name);
 	snprintf(e_logname, sizeof e_logname, "LOGNAME=%s", pw.name);
@@ -808,8 +862,9 @@ static int start_process(struct session *s, const struct lkc_start *st, uint32_t
 	snprintf(e_term, sizeof e_term, "TERM=%s", s->tty ? "xterm-256color" : "dumb");
 	/* 後から足したものが同じ名前のものを置き換える: 決まったもの → システムディストリのソケット →
 	 * ydk.conf の env → ydk -e */
-	/* 決まったものは 14 まで (PATH から DISPLAY と GPU の 2 つまで。win32rail は 14) と終わりの NULL */
-	char **env = calloc(16 + MAX_CONF_ENV + st->envc, sizeof(char *));
+	/* 決まったものは 16 まで (PATH から BROWSER、DISPLAY と GPU の 3 つ、セッションの D-Bus まで。win32rail は 14) と
+	 * 終わりの NULL */
+	char **env = calloc(18 + MAX_CONF_ENV + st->envc, sizeof(char *));
 	int ec = 0;
 	if (s->win32rail) {
 		/* 決まったものだけ (ydk.conf の env もクライアントの -e も足さない)。rdprail-shell のアプリの一覧は、
@@ -842,8 +897,7 @@ static int start_process(struct session *s, const struct lkc_start *st, uint32_t
 		}
 		goto env_done;
 	}
-	env_put(env, &ec, s->system ? "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-				    : "PATH=" SESSION_PATH);
+	env_put(env, &ec, s->system ? "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" : session_path_env());
 	env_put(env, &ec, e_home);
 	env_put(env, &ec, e_user);
 	env_put(env, &ec, e_logname);
@@ -851,6 +905,10 @@ static int start_process(struct session *s, const struct lkc_start *st, uint32_t
 	env_put(env, &ec, e_term);
 	env_put(env, &ec, "LANG=C.UTF-8");
 	if (!s->system) {
+		/* ydkopen (open.c) を受け付けていれば、ブラウザは Windows の既定のもの (xdg-utils の xdg-open と Python の
+		 * webbrowser などが見る。WSL の wslview と同じ使い方)。ydk.conf の env と ydk -e で替えられる */
+		if (open_enabled())
+			env_put(env, &ec, "BROWSER=/usr/lib/ydk/ydkopen");
 		if (boot_system_mounted())
 			env_put(env, &ec, "PULSE_SERVER=unix:" YDKG_DIR "/PulseServer");
 		/* d3d12 の OpenGL が使える GPU があれば既定にする (boot.c の gpu_gl_probe。付けないと Mesa は llvmpipe)。
@@ -879,6 +937,18 @@ static int start_process(struct session *s, const struct lkc_start *st, uint32_t
 			 * なる。Xlib は抽象名前空間から先につなぐ) */
 			if (L(__lkl__NR_faccessat, LKL_AT_FDCWD, "/tmp/.X11-unix/X0", 0, 0) == 0 || x0_abstract_listening())
 				env_put(env, &ec, "DISPLAY=:0");
+		}
+		/* systemd が動いていて、ユーザーの systemd のセッションの D-Bus があれば渡す (session_linux_conf の注釈) */
+		long sdpid = pw.uid ? systemd_pid() : 0;
+		if (sdpid) {
+			/* /run/user/<uid> は systemd の名前空間の中のマウントなので、その / (/proc/<pid>/root) から見る */
+			char bus[48], seen[96];
+			snprintf(bus, sizeof bus, "/run/user/%u/bus", (unsigned)pw.uid);
+			snprintf(seen, sizeof seen, "/proc/%ld/root%s", sdpid, bus);
+			if (L(__lkl__NR_faccessat, LKL_AT_FDCWD, seen, 0, 0) == 0) {
+				snprintf(e_dbus, sizeof e_dbus, "DBUS_SESSION_BUS_ADDRESS=unix:path=%s", bus);
+				env_put(env, &ec, e_dbus);
+			}
 		}
 		for (int i = 0; i < nconf_env; i++)
 			env_put(env, &ec, conf_env[i]);

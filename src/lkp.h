@@ -23,7 +23,8 @@
 /* Linux のスレッドの数の上限 (全プロセスの合計)。LKL の threads-max (8048) とユーザーごとの RLIMIT_NPROC (4024) より
  * 大きくして、Linux と同じくカーネルの上限が先に EAGAIN を返すようにする。1024 では、サイトごとにプロセスを分ける
  * Firefox がタブ 30 個ほどで届き、新しいプロセスもスレッドも作れなくなった (SandboxBroker の thread creation failed)。
- * スロットはコミットした 2MB なので、スレッド 1 本ごとにコミットが 2MB 増える。src/runtime/runtime.h の LKP_SLOT_SPAN_ も
+ * スロットは SEC_RESERVE の区画で、触った 64KB の区切りだけをコミットする (lkp_slot_commit)。前は 2MB を全部コミット
+ * していて、Waydroid のスレッド 1,062 本で 2.1GB だった。src/runtime/runtime.h の LKP_SLOT_SPAN_ も
  * 同じ値で (ydkd/server.c で確かめる) */
 #define LKP_MAX_SLOTS 8192
 #define LKP_HDR_SIZE 4096ull
@@ -34,6 +35,12 @@
 /* 時間がかかると分かっている要求 (スレッドの作成。ydkd で 80µs ほど) と、作ったばかりのスレッドの最初の要求を待つときの
  * スピンの長さ (約 150µs)。眠ると起こされるまでに 20〜40µs かかる */
 #define LKP_SPIN_LONG 500000ull
+/*
+ * 回って待つとき、初めのこの長さ (TSC のサイクル。3GHz で約 1µs) は _mm_pause を挟まずに読み続ける (lkp_wait、server.c の
+ * srv_wait、boot/hostsync.c、runtime/futex.c)。Core Ultra 7 155H の P コアでは pause が 1 回 380 サイクルほどかかり、相手が書いて
+ * から気づくまでが平均でその半分遅れていた。相手はふつう 1µs かからずに答えるので、その間だけ詰めて読み、後は pause を挟む
+ */
+#define LKP_SPIN_TIGHT 3000ull
 
 #define LKP_F_VERBOSE1 1u
 #define LKP_F_VERBOSE2 2u
@@ -55,6 +62,8 @@ struct lkp_slot {
 	uint32_t start_len;     /* データ部の先頭にある開始情報 (struct lkp_start) の長さ */
 	uint32_t dead;          /* LKL のタスクが終わった */
 	uint32_t exec_ack;      /* execve の成功の応答を古い ydkproc が読んだ (もうスロットを触らない) */
+	uint32_t exit_ack;      /* 使い回しに取っておくスロットで、exit の応答をスレッドが読んだ (ydkd はこれが立ってから次のスレッドに渡す。
+	                           ydkd/server.c の kept_take) */
 	uint32_t ptrace;        /* LKL_PTRACE_* (ydkd が LKL のタスクからコピーする)。SYSCALL なら ydkproc は syscall ごとに報告する */
 	uint32_t secure;        /* execve で資格情報が変わった (setuid など): AT_SECURE */
 	uint32_t exec_fd;       /* 新しい ydkproc が実行ファイルを読み込んでから閉じる LKL の fd + 1 (0 なら無く、名前で開く)。
@@ -80,6 +89,10 @@ struct lkp_slot {
 		uint32_t pad;
 		uint8_t info[128];      /* siginfo (x86-64 と LKL で同じ形) */
 	} sigq[16];
+
+	/* コミットした 64KB の区切り (ビット i が [i * 64KB, (i + 1) * 64KB))。ydkd と ydkproc のどちらも、コミットしてから
+	 * ビットを立てる (lkp_slot_commit)。区切り 0 (この頭を含む) は ydkd が作るときにコミットする */
+	_Alignas(64) uint32_t committed;
 };
 _Static_assert(sizeof(struct lkp_slot) <= LKP_HDR_SIZE, "スロットの先頭に収まる");
 #define LKP_SIGQ 16
@@ -199,6 +212,8 @@ struct lkp_shm {
 	uint64_t gid;      /* 区画の番号 */
 	uint64_t size;     /* 区画の大きさ */
 	uint64_t fsize;    /* ファイルの区画: 区画を作ったときのファイルの大きさ (その先の区画の中身は 0) */
+	uint64_t lazy;     /* 予約だけで作った区画 (SEC_RESERVE)。触ったページだけをコミットする (ydkd/shm.c の new_section) */
+	uint64_t nowrite;  /* 共有の写像で後から書けるようにできない (O_RDONLY または書き込み封印済み memfd) */
 };
 
 struct lkp_fork {
@@ -217,6 +232,69 @@ static inline void *lkp_data(struct lkp_slot *s)
 	return (char *)s + LKP_HDR_SIZE;
 }
 
+/*
+ * スロットのコミット。区画は SEC_RESERVE で、コミットはビューをまたいで共有される (どちらのプロセスでコミットしても、
+ * もう一方のビューにも見える。exp/secres.c)。ふつうのメモリの読み書きで予約だけのページに触れば例外になり、ydkd と
+ * ydkproc の例外の受け皿が lkp_slot_fault でコミットして続ける。Windows のカーネルにバッファを渡すもの (ReadFile、
+ * send、recv など) は予約だけのページで例外にならずに失敗するので、渡す前に lkp_slot_commit を呼ぶ
+ */
+#define LKP_COMMIT_CHUNK 0x10000ull
+#define LKP_SLOT_END (LKP_SLOT_BASE + (uint64_t)LKP_MAX_SLOTS * LKP_SLOT_SIZE)
+
+/* [p, p + n) のうちスロットの中の分をコミットする。スロットの外なら何もしない。コミットできなければ 0 (メモリが足りない) */
+static inline int lkp_slot_commit(const void *p, size_t n)
+{
+	uint64_t a = (uint64_t)(uintptr_t)p, e = a + (n ? n : 1);
+	if (e <= LKP_SLOT_BASE || a >= LKP_SLOT_END)
+		return 1;
+	if (a < LKP_SLOT_BASE)
+		a = LKP_SLOT_BASE;
+	if (e > LKP_SLOT_END)
+		e = LKP_SLOT_END;
+	while (a < e) {
+		uint64_t base = a & ~(LKP_SLOT_SIZE - 1), se = base + LKP_SLOT_SIZE;
+		uint64_t ce = e < se ? e : se;
+		unsigned lo = (unsigned)((a - base) / LKP_COMMIT_CHUNK), hi = (unsigned)((ce - 1 - base) / LKP_COMMIT_CHUNK);
+		uint32_t want = (hi >= 31 ? ~0u : ((2u << hi) - 1)) & ~((1u << lo) - 1);
+		struct lkp_slot *s = (struct lkp_slot *)(uintptr_t)base;
+		uint32_t have = __atomic_load_n(&s->committed, __ATOMIC_ACQUIRE);
+		if ((have & want) != want) {
+			/* 足りない区切りをまとめてコミットする (コミット済みの所にもう一度コミットしても中身は残る) */
+			unsigned i = lo;
+			while (i <= hi && (have >> i & 1))
+				i++;
+			unsigned j = hi;
+			while (j > i && (have >> j & 1))
+				j--;
+			if (!VirtualAlloc((void *)(uintptr_t)(base + i * LKP_COMMIT_CHUNK), (j - i + 1) * LKP_COMMIT_CHUNK, MEM_COMMIT,
+					  PAGE_READWRITE))
+				return 0;
+			__atomic_fetch_or(&s->committed, want, __ATOMIC_RELEASE);
+		}
+		a = ce;
+	}
+	return 1;
+}
+
+/*
+ * 例外の受け皿から: addr が予約だけのスロットのページなら、その区切りをコミットして 1 (続けてよい)。頭のビットは
+ * ydkproc も書けるので信じない (立っていても予約だけなら、飛ばすと同じ例外をくり返す)。VirtualQuery が予約だけと
+ * 言った区切りを必ずコミットしてからビットを立てる
+ */
+static inline int lkp_slot_fault(uint64_t addr)
+{
+	if (addr < LKP_SLOT_BASE || addr >= LKP_SLOT_END)
+		return 0;
+	MEMORY_BASIC_INFORMATION mi;
+	if (!VirtualQuery((void *)(uintptr_t)addr, &mi, sizeof mi) || mi.State != MEM_RESERVE || mi.Type != MEM_MAPPED)
+		return 0;
+	uint64_t base = addr & ~(LKP_SLOT_SIZE - 1), c = (addr - base) / LKP_COMMIT_CHUNK;
+	if (!VirtualAlloc((void *)(uintptr_t)(base + c * LKP_COMMIT_CHUNK), LKP_COMMIT_CHUNK, MEM_COMMIT, PAGE_READWRITE))
+		return 0;
+	__atomic_fetch_or(&((struct lkp_slot *)(uintptr_t)base)->committed, 1u << c, __ATOMIC_RELEASE);
+	return 1;
+}
+
 /* seq を v にして、相手が眠っていれば起こす */
 static inline void lkp_post(uint32_t *seq, uint32_t v, uint32_t *peer_waiting, HANDLE evt)
 {
@@ -230,13 +308,18 @@ static inline void lkp_post(uint32_t *seq, uint32_t v, uint32_t *peer_waiting, H
 static inline int lkp_wait(uint32_t *seq, uint32_t want, uint32_t *waiting, HANDLE evt, HANDLE peer, uint64_t spin,
 			   const uint32_t *gone)
 {
-	uint64_t t0 = __rdtsc();
-	while (__atomic_load_n(seq, __ATOMIC_ACQUIRE) != want) {
-		if (__rdtsc() - t0 > spin)
+	/* 初めの LKP_SPIN_TIGHT は _mm_pause を挟まない (上の注釈) */
+	uint64_t t0 = __rdtsc(), dt;
+	for (;;) {
+		for (int i = 0; i < 16; i++)
+			if (__atomic_load_n(seq, __ATOMIC_ACQUIRE) == want)
+				return 0;
+		dt = __rdtsc() - t0;
+		if (dt > spin)
 			goto sleep;
-		_mm_pause();
+		if (dt > LKP_SPIN_TIGHT)
+			_mm_pause();
 	}
-	return 0;
 sleep:
 	for (;;) {
 		__atomic_store_n(waiting, 1, __ATOMIC_SEQ_CST);

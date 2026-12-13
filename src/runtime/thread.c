@@ -18,9 +18,11 @@
  */
 #include <windows.h>
 #include <malloc.h>
+#include <x86intrin.h>
 #include <string.h>
 #include <lkl.h>
 #include "runtime.h"
+#include "../tt.h"
 
 #define EINVAL_ 22
 #define EAGAIN_ 11
@@ -206,6 +208,7 @@ struct clone_start {
 	u64 gs; /* %gs のベース (Linux の copy_thread と同じく親のものを受け継ぐ。gs.c) */
 	int settls;
 	int clear_sighand; /* vfork の子: 始める前にハンドラを既定に戻す (clone3 の CLONE_CLEAR_SIGHAND) */
+	u32 gs32;          /* i386: 子の %gs のベース (gs32.c の TLS の枠に入れる) */
 };
 
 /*
@@ -234,13 +237,17 @@ static void set_stack_bounds(u64 sp)
  * (thread_times が引く)。処理用のスタックは次の Linux のスレッドに渡す。fork の子には眠っているものは無い
  */
 #define WORKER_MAX 16
+/* 眠る前に次の clone を回って待つ長さ (TSC のサイクル。3GHz で約 100µs。ydkd の SPOOL_SPIN と同じ考え。眠っていると、起こして動き出すまで 4µs ほど) */
+#define WORKER_SPIN 300000ull
 struct worker {
 	struct worker *next;
 	DWORD tid;               /* Windows のスレッドの id (vfork の子を動かすとき ydkd に知らせる) */
-	HANDLE go;               /* cs が決まった */
-	struct clone_start *cs;
+	HANDLE go;               /* cs が決まった (眠っているときだけ鳴らす) */
+	struct clone_start *volatile cs;
+	volatile LONG sleeping;  /* go で眠っている (thread_clone が見る) */
 	u64 stack_top;           /* Windows のスタックの、眠るときに戻る所 */
 	void *teb_base, *teb_limit; /* Windows のスタックの範囲 (TEB の StackBase / StackLimit) */
+	u64 teb_dealloc;            /* TEB の DeallocationStack (mem_stack_lazy が Linux のスタックに書き換える) */
 	struct lthread *done;    /* 終わった Linux のスレッド (Windows のスタックに戻ってから released にする) */
 	u8 *kstack;              /* 次の Linux のスレッドに渡す処理用のスタック */
 };
@@ -252,6 +259,17 @@ static SRWLOCK wk_lock = SRWLOCK_INIT;
 static void __attribute__((noreturn)) clone_body(struct clone_start *cs);
 LONG lkr_call_on_stack(void *arg, LONG (*fn)(void *), u64 sp); /* trap.c */
 
+/* Windows のスタックに戻る前に、TEB のスタックの範囲 (StackBase、StackLimit、DeallocationStack) を Windows のスタックの
+ * ものに戻す。Windows のスタックは予約だけで、カーネルがガードページで伸ばすには範囲が合っている必要がある */
+static void teb_to_worker(struct worker *w)
+{
+	NT_TIB *tib;
+	__asm__("mov %%gs:0x30, %0" : "=r"(tib));
+	tib->StackBase = w->teb_base;
+	tib->StackLimit = w->teb_limit;
+	*(u64 *)((u8 *)tib + 0x1478) = w->teb_dealloc;
+}
+
 static DWORD WINAPI clone_thread(void *arg)
 {
 	struct worker *w = calloc(1, sizeof *w);
@@ -260,6 +278,7 @@ static DWORD WINAPI clone_thread(void *arg)
 		__asm__("mov %%gs:0x30, %0" : "=r"(tib));
 		w->teb_base = tib->StackBase;
 		w->teb_limit = tib->StackLimit;
+		w->teb_dealloc = *(u64 *)((u8 *)tib + 0x1478);
 		w->stack_top = ((u64)__builtin_frame_address(0) - 4096) & ~15ull;
 		w->tid = GetCurrentThreadId();
 		cur_worker = w;
@@ -273,10 +292,12 @@ static DWORD WINAPI clone_thread(void *arg)
 static LONG worker_park(void *arg)
 {
 	struct worker *w = arg;
+	TT(47);
 	NT_TIB *tib;
 	__asm__("mov %%gs:0x30, %0" : "=r"(tib));
 	tib->StackBase = w->teb_base;
 	tib->StackLimit = w->teb_limit;
+	*(u64 *)((u8 *)tib + 0x1478) = w->teb_dealloc;
 	struct lthread *t = w->done;
 	w->done = NULL;
 	w->kstack = t->kstack; /* もう使わない (処理用のスタックの上ではない) */
@@ -291,6 +312,7 @@ static LONG worker_park(void *arg)
 		SetThreadAffinityMask(GetCurrentThread(), pmask);
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
 	__atomic_store_n(&t->released, 1, __ATOMIC_RELEASE); /* ここから reap が t を解放してよい */
+	w->cs = NULL;
 	AcquireSRWLockExclusive(&wk_lock);
 	int keep = wk_n < WORKER_MAX;
 	if (keep) {
@@ -299,6 +321,7 @@ static LONG worker_park(void *arg)
 		wk_n++;
 	}
 	ReleaseSRWLockExclusive(&wk_lock);
+	TT(48);
 	if (!keep) {
 		if (w->kstack)
 			VirtualFree(w->kstack, 0, MEM_RELEASE);
@@ -307,13 +330,24 @@ static LONG worker_park(void *arg)
 		cur_worker = NULL;
 		ExitThread(0);
 	}
-	WaitForSingleObject(w->go, INFINITE);
-	clone_body(w->cs);
+	/* 次の clone を少し回って待ち、来なければ眠る。thread_clone は cs を書いてから sleeping を見る (lkp_post と同じ形) */
+	struct clone_start *cs = NULL;
+	for (u64 t0 = __rdtsc(); !(cs = __atomic_load_n(&w->cs, __ATOMIC_ACQUIRE)) && __rdtsc() - t0 < WORKER_SPIN;)
+		_mm_pause();
+	while (!cs) {
+		__atomic_store_n(&w->sleeping, 1, __ATOMIC_SEQ_CST);
+		if (!(cs = __atomic_load_n(&w->cs, __ATOMIC_SEQ_CST)))
+			WaitForSingleObject(w->go, INFINITE);
+		__atomic_store_n(&w->sleeping, 0, __ATOMIC_SEQ_CST);
+		cs = __atomic_load_n(&w->cs, __ATOMIC_SEQ_CST); /* 前の知らせの残りで起きたなら NULL のまま (眠り直す) */
+	}
+	clone_body(cs);
 }
 
 static void __attribute__((noreturn)) clone_body(struct clone_start *cs)
 {
 	struct lthread *t = cs->t;
+	TT(30);
 	lkr_cur = t;
 	{
 		/* 使い回した Windows のスレッドの前の分を CPU 時間から引く (thread_times) */
@@ -325,24 +359,40 @@ static void __attribute__((noreturn)) clone_body(struct clone_start *cs)
 		QueryThreadCycleTime(GetCurrentThread(), &cyc);
 		t->cpu_seen[0] = t->cpu_seen[1] = cyc;
 	}
+	TT(31);
 	lk_thread_attach(t->rpc);
 	lk_thread_owner();
 	lk_sig_mask_changed(t->blocked);
+	TT(32);
 	if (cs->clear_sighand)
 		sig_clear_handlers(); /* vfork の子のコピー (t->sigacts) と、子の LKL のタスクに */
 	if (cs->settls)
 		trap_set_fsbase(cs->tls);
 	gs_set_thread(cs->gs); /* 0 でも入れる (使い回したスレッドに前の値が残っている) */
+	if (lkr_ia32) {
+		/* i386: %gs のベースは TEB の枠。TEB が 4GB より上だと互換モードの %gs: が TEB を読めない */
+		if (!ia32_capable())
+			lkr_log("i386: スレッド %ld の TEB %p が 4GB より上です (%%gs の命令がおかしくなります)", t->tid,
+				(void *)NtCurrentTeb());
+		gs32_set(cs->gs32);
+	}
 	if (cs->ctid)
 		*(u32 *)cs->ctid = (u32)t->tid;
 	set_stack_bounds(cs->ctx.Rsp);
 	kstack_enter(t); /* StackLimit を下げるので set_stack_bounds の後 */
+	TT(33);
+	/* スタックの下を遅延にし、syscall のたびに伸ばす (sys.c)。vfork の子は親のスタックの下で動くことがあるので除く */
+	if (!t->vfork)
+		mem_stack_lazy(t, cs->ctx.Rsp);
+	TT(34);
 	sig_monitor_start(t);
+	TT(35);
 	if (lkr_verbose)
 		lkr_log("%s %ld を開始します (rip 0x%llx, rsp 0x%llx)", t->vfork ? "vfork の子" : "スレッド", t->tid,
 			(unsigned long long)cs->ctx.Rip, (unsigned long long)cs->ctx.Rsp);
 	CONTEXT ctx = cs->ctx;
 	_aligned_free(cs);
+	ia32_fix_resume(&ctx); /* i386 なら 64 ビットのスタブを通して互換モードへ */
 	RtlRestoreContext(&ctx, NULL);
 	__builtin_unreachable();
 }
@@ -352,11 +402,15 @@ i64 thread_clone(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls)
 	CONTEXT *c = lkr_cur->ctx;
 	if (!c || !newsp)
 		return -EINVAL_;
+	TT(20);
 	reap();
+	TT(25);
 	/* 新しいスレッドのスタックが遅延コミットの範囲なら今コミットする (例外の記録を積めるように。sys.c) */
 	mem_commit_stack(newsp);
+	TT(21);
 	long tid;
 	void *rpc = lk_thread_new(&tid);
+	TT(22);
 	if (!rpc)
 		return tid;
 	/* 眠っている Windows のスレッドがあれば使い回す (処理用のスタックも) */
@@ -389,7 +443,7 @@ i64 thread_clone(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls)
 	}
 	t->rpc = rpc;
 	t->tid = tid;
-	/* 動いている間の CPU 時間の知らせ (sys.c の sys_call1) は 100ms 後から。0 のままだと最初の syscall で往復が 1 回増える */
+	/* 動いている間の CPU 時間の知らせ (sys.c の sys_call1) は 1 秒後から。0 のままだと最初の syscall で往復が 1 回増える */
 	t->cpu_report_at = GetTickCount64();
 	t->sig_evt = lk_thread_sigevent(rpc);
 	sig_init_thread(t, lkr_cur);
@@ -410,8 +464,23 @@ i64 thread_clone(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls)
 	cs->ctx.Rax = 0;
 	cs->ctx.Rsp = newsp;
 	cs->ctx.Rip = c->Rip + 2;
-	cs->ctx.Rcx = cs->ctx.Rip;
-	cs->ctx.R11 = c->EFlags;
+	if (lkr_ia32) {
+		/* i386 (int $0x80 も 2 バイト): ecx などはそのまま。tls はベース (ia32.c が user_desc から作る)、%fs は受け継ぐ。
+		 * set_thread_area の枠も受け継ぐ (Linux の copy_thread) */
+		cs->tls = trap_get_fsbase();
+		cs->gs32 = (flags & CLONE_SETTLS) ? (u32)tls : gs32_get();
+		memcpy(t->ia32_tls, lkr_cur->ia32_tls, sizeof t->ia32_tls);
+		memcpy(t->ia32_tls_set, lkr_cur->ia32_tls_set, sizeof t->ia32_tls_set);
+		t->ia32_gs_idx = lkr_cur->ia32_gs_idx;
+		int k = lkr_cur->ia32_settls_idx;
+		if ((flags & CLONE_SETTLS) && k >= 0 && k < 3) {
+			t->ia32_tls[k] = (u32)tls;
+			t->ia32_tls_set[k] = 1;
+		}
+	} else {
+		cs->ctx.Rcx = cs->ctx.Rip;
+		cs->ctx.R11 = c->EFlags;
+	}
 
 	/* CLONE_VFORK: 子のスレッドが終わるまで (exit_on_own_stack が鳴らす) このスレッドを止める (Linux の
 	 * wait_for_vfork_done。gVisor の seccomp_test は TSYNC と KILL_PROCESS をこれで確かめる)。execve の成功ではプロセスごと終わる */
@@ -422,12 +491,23 @@ i64 thread_clone(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls)
 	thread_link(t);
 	if (flags & CLONE_PARENT_SETTID)
 		*(u32 *)ptid = (u32)tid;
+	TT(23);
 	if (w) {
-		w->cs = cs;
-		SetEvent(w->go);
+		__atomic_store_n(&w->cs, cs, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&w->sleeping, __ATOMIC_SEQ_CST)) {
+			TT(60);
+			SetEvent(w->go);
+		} else {
+			TT(61);
+		}
+		TT(24);
 	} else {
-		/* Windows のスタックは Linux のスタックに移るまでしか使わない */
-		HANDLE h = CreateThread(NULL, 256 << 10, clone_thread, cs, 0, NULL);
+		/* Windows のスタックは Linux のスタックに移るまでと、眠るとき (worker_park) しか使わない (使うのは 8KB ほど)。コミットは
+		 * 64KB (以前は 256KB で、Waydroid のスレッド 1200 本あまりで 0.3GB ほどになっていた)。予約だけにしてガードページで
+		 * 伸ばすことはしない: clone_body は TEB のスタックの範囲を Linux のスタックにした後もこのスタックの上で動き、
+		 * 番地の並びによってはカーネルがガードページで伸ばせずに落ちた */
+		TT(62);
+		HANDLE h = CreateThread(NULL, 64 << 10, clone_thread, cs, 0, NULL);
 		if (!h) {
 			lkr_log("スレッドを作れません (err %lu)", GetLastError());
 			thread_unlink(t);
@@ -541,7 +621,7 @@ i64 thread_vfork(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, int clear_si
 	HANDLE h = NULL;
 	DWORD wtid = w ? w->tid : 0;
 	if (t && cs && done && act && !w)
-		h = CreateThread(NULL, 256 << 10, clone_thread, cs, CREATE_SUSPENDED, &wtid);
+		h = CreateThread(NULL, 64 << 10, clone_thread, cs, CREATE_SUSPENDED, &wtid);
 	i64 r = (t && cs && done && act && (w || h)) ? 0 : -EAGAIN_;
 	if (r == 0) {
 		t->rpc = rpc;
@@ -570,8 +650,22 @@ i64 thread_vfork(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, int clear_si
 		cs->ctx.Rax = 0;
 		cs->ctx.Rsp = newsp ? newsp : c->Rsp;
 		cs->ctx.Rip = c->Rip + 2;
-		cs->ctx.Rcx = cs->ctx.Rip;
-		cs->ctx.R11 = c->EFlags;
+		if (lkr_ia32) {
+			/* i386: ecx などはそのまま、%fs は受け継ぎ、%gs の枠のベースは CLONE_SETTLS か親のもの (thread_clone と同じ) */
+			cs->tls = trap_get_fsbase();
+			cs->gs32 = (flags & CLONE_SETTLS) ? (u32)tls : gs32_get();
+			memcpy(t->ia32_tls, me->ia32_tls, sizeof t->ia32_tls);
+			memcpy(t->ia32_tls_set, me->ia32_tls_set, sizeof t->ia32_tls_set);
+			t->ia32_gs_idx = me->ia32_gs_idx;
+			int k = me->ia32_settls_idx;
+			if ((flags & CLONE_SETTLS) && k >= 0 && k < 3) {
+				t->ia32_tls[k] = (u32)tls;
+				t->ia32_tls_set[k] = 1;
+			}
+		} else {
+			cs->ctx.Rcx = cs->ctx.Rip;
+			cs->ctx.R11 = c->EFlags;
+		}
 		r = lk_vfork_done(rpc, wtid); /* 失敗なら子のタスクは終わり、通信路は閉じてある */
 	} else {
 		lk_vfork_done(rpc, 0);
@@ -611,8 +705,9 @@ i64 thread_vfork(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, int clear_si
 	if (lkr_verbose)
 		lkr_log("vfork: 子 %lld (tid %ld) を同じプロセスのスレッドで動かします", (long long)r, tid);
 	if (w) {
-		w->cs = cs;
-		SetEvent(w->go);
+		__atomic_store_n(&w->cs, cs, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&w->sleeping, __ATOMIC_SEQ_CST))
+			SetEvent(w->go);
 	} else {
 		ResumeThread(h);
 		CloseHandle(h);
@@ -656,11 +751,13 @@ static void __attribute__((noreturn)) vfork_end_on_own_stack(struct lthread *t, 
 	ReleaseSRWLockShared(&exit_fork_lock);
 	sig_actions_free(t);
 	lkr_cur = NULL;
+	mem_stack_teb_restore(t);
 	SetEvent(done); /* 親が続く (done は親が閉じる。もう触らない) */
 	struct worker *w = cur_worker;
 	if (w) {
 		trap_reset_thread();
 		w->done = t;
+		teb_to_worker(w);
 		lkr_call_on_stack(w, worker_park, w->stack_top);
 	}
 	trap_exit_thread(0);
@@ -719,10 +816,23 @@ static void __attribute__((noreturn)) exit_on_own_stack(struct lthread *t, int c
 		SetEvent(t->vfork_done);
 		t->vfork_done = NULL;
 	}
-	sig_monitor_stop(t);
+	TT(44);
+	sig_monitor_stop_begin(t); /* 待つのは exit の往復の後 */
 	futex_thread_cleanup(t);
 	AcquireSRWLockShared(&exit_fork_lock);
-	lk_thread_exit(t->rpc, code);
+	int kept = lk_thread_exit_call(t->rpc, code, t->exit_cpu[0] * 100, t->exit_cpu[1] * 100);
+	TT(46);
+	sig_monitor_stop(t); /* 監視スレッドはスロットと sig_evt を見るので、閉じる前に手放したのを待つ */
+	TT(53);
+	if (kept) {
+		/* 次のスレッドに使い回す (閉じない)。この監視スレッドは手放す前に、もう次のスレッドあてになったかもしれないシグナルの
+		 * 知らせ (sig_evt は自動で戻るイベントで、同じものを使い回す) を取ったかもしれないので、鳴らし直して見直させる */
+		SetEvent(lk_thread_sigevent(t->rpc));
+		lk_thread_detach(t->rpc);
+	} else {
+		lk_thread_close(t->rpc);
+	}
+	TT(54);
 	t->rpc = NULL;
 	AcquireSRWLockExclusive(&list_lock);
 	for (struct lthread **p = &threads; *p; p = &(*p)->next)
@@ -746,14 +856,27 @@ static void __attribute__((noreturn)) exit_on_own_stack(struct lthread *t, int c
 		for (;;)
 			SleepEx(INFINITE, FALSE);
 	}
+	mem_stack_teb_restore(t); /* Windows のスタックに戻る前、Windows のスレッドが終わる前に */
 	struct worker *w = cur_worker;
 	if (w) {
 		/* Windows のスレッドを使い回す: Windows のスタックに戻って眠る (worker_park) */
 		trap_reset_thread();
 		w->done = t;
+		teb_to_worker(w);
 		lkr_call_on_stack(w, worker_park, w->stack_top);
 	}
 	trap_exit_thread(0);
+}
+
+/* [lo, hi) がどれかの Linux のスレッドのスタックか (直近の syscall の rsp か、伸ばすスタックの範囲が入る)。sys.c の cow が除く */
+int thread_stack_hit(u64 lo, u64 hi)
+{
+	int r = 0;
+	AcquireSRWLockShared(&list_lock);
+	for (struct lthread *t = threads; t && !r; t = t->next)
+		r = (t->sys_rsp >= lo && t->sys_rsp < hi) || (t->stk_top && t->stk_lo < hi && lo < t->stk_top);
+	ReleaseSRWLockShared(&list_lock);
+	return r;
 }
 
 struct lthread *thread_find(long tid)
@@ -873,6 +996,7 @@ void thread_robust_exit_all(void)
 
 void thread_exit(int code)
 {
+	TT(40);
 	struct lthread *t = lkr_cur;
 	if (t->vfork)
 		thread_vfork_end(code, 0); /* 親のプロセスのスレッドの数には入っていない */
@@ -881,7 +1005,8 @@ void thread_exit(int code)
 		sys_report_cputime(1);
 		lk_exit(code); /* 最後のスレッド: プロセスの終了 */
 	}
-	sys_report_cputime(0);
+	/* CPU 時間は exit の要求に載せる (lk_thread_exit_call) */
+	sys_thread_exit_cputime(&t->exit_cpu[0], &t->exit_cpu[1]);
 	if (lkr_verbose)
 		lkr_log("スレッド %ld が終わります (%d)", t->tid, code);
 	/* exit_stack に移って続ける (rcx, edx が引数。call の前に 16 バイト境界と影の領域) */

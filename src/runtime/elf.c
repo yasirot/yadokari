@@ -183,6 +183,9 @@ static void regions_update(u64 lo, u64 hi, const struct region *add)
 
 void elf_forget(u64 addr, u64 len)
 {
+	/* i386: int3 にした %gs の命令の表から、外した範囲の行を消す (gs32.c) */
+	if (lkr_ia32)
+		gs32_forget((u32)addr, addr + len > 0x100000000ull ? 0x100000000ull - addr : len);
 	/* ほとんどの mmap / munmap はコード領域に重ならないので、先に共有ロックで確かめる */
 	int hit = 0;
 	AcquireSRWLockShared(&reg_lock);
@@ -200,10 +203,15 @@ void elf_forget(u64 addr, u64 len)
 
 void elf_fork_lock(int lock)
 {
-	if (lock)
+	if (lock) {
 		AcquireSRWLockExclusive(&patch_lock);
-	else
+		if (lkr_ia32)
+			gs32_fork_lock(1); /* i386 の %gs の書き換え (gs32.c)。順番は patch_lock → gs32 */
+	} else {
+		if (lkr_ia32)
+			gs32_fork_lock(0);
 		ReleaseSRWLockExclusive(&patch_lock);
+	}
 }
 
 /* --- syscall 命令の検出と書き換え -------------------------------------------- */
@@ -557,7 +565,7 @@ static int scan_from_cache(int fd, u64 key, const struct range *rg, int n, struc
 	free(ents);
 	if (!ok) {
 		sc->nsites = sc->nfast = 0;
-		lkr_log("走査のキャッシュが中身と合いません。走査し直します");
+		lkr_log("スキャンのキャッシュが中身と合いません。スキャンし直します");
 	}
 	return ok;
 }
@@ -634,7 +642,7 @@ static void patch_ranges(const struct range *rg, int n, u64 lo, u64 hi, const ch
 	}
 	free(sc.targets);
 	if (lkr_verbose)
-		lkr_log("%s: %s", what, cached ? "走査のキャッシュを使いました" : "走査しました");
+		lkr_log("%s: %s", what, cached ? "スキャンのキャッシュを使いました" : "スキャンしました");
 	AcquireSRWLockExclusive(&patch_lock);
 	for (size_t i = 0; i < sc.nsites; i++) {
 		u8 *p = (u8 *)sc.sites[i];
@@ -657,7 +665,7 @@ static void patch_ranges(const struct range *rg, int n, u64 lo, u64 hi, const ch
 	if (sc.nfs && go != 0)
 		trap_debug_request();
 	if (lkr_verbose)
-		lkr_log("%s: syscall 命令 %zu 個 (速い経路 %zu、int3 %zu)、g の読み出し %zu 個、デコードできないバイト %zu",
+		lkr_log("%s: syscall 命令 %zu 個 (ファストパス %zu、int3 %zu)、g の読み出し %zu 個、デコードできないバイト %zu",
 			what, sc.nsites, nfast, sc.nsites - nfast, nfs, sc.bad);
 	free(sc.fast);
 	free(sc.fsites);
@@ -1032,8 +1040,15 @@ size_t elf_fde_by_path(const char *path, u64 dev, u64 ino, u64 **out, int *oat)
 	return n;
 }
 
+static void scan_mapping32(int fd, u64 addr, u64 len, u64 off);
+
 void elf_scan_mapping(int fd, u64 addr, u64 len, u64 off)
 {
+	/* i386 のプロセス: syscall 命令の書き換えは無く、%gs の命令を書き換える (gs32.c) */
+	if (lkr_ia32) {
+		scan_mapping32(fd, addr, len, off);
+		return;
+	}
 	struct elf64_ehdr eh;
 	struct range *rg = NULL;
 	int n = -1, go = -1;
@@ -1100,6 +1115,11 @@ static int load_one(const char *path, int xfd, struct loaded *L, int with_brk)
 	memset(L, 0, sizeof *L);
 	struct elf64_ehdr eh;
 	if (!read_ehdr(fd, &eh) || (eh.type != 2 && eh.type != 3)) {
+		/* i386 の ELF なら呼んだ側が 32 ビットの読み込みに回す (-2) */
+		if (!memcmp(eh.ident, "\177ELF", 4) && eh.ident[4] == 1 && eh.machine == 3) {
+			lsys(__lkl__NR_close, fd, 0, 0, 0);
+			return -2;
+		}
 		lkr_log("%s は x86-64 の ELF 実行ファイルではありません", path);
 		goto fail;
 	}
@@ -1406,7 +1426,7 @@ static int load_mmap(const char *path, int xfd, struct loaded *L, int with_brk)
 	memcpy(L->interp, interp, sizeof interp);
 	ok = 1;
 	if (lkr_verbose)
-		lkr_log("%s: mmap で写しました (0x%llx-0x%llx、entry=0x%llx)", path, (unsigned long long)L->lo,
+		lkr_log("%s: mmap でマップしました (0x%llx-0x%llx、entry=0x%llx)", path, (unsigned long long)L->lo,
 			(unsigned long long)L->hi, (unsigned long long)L->entry);
 out:
 	if (!ok && base)
@@ -1418,6 +1438,276 @@ out:
 	return ok;
 }
 
+/* --- i386 (internal/ia32.md) ------------------------------------------------------ */
+struct elf32_ehdr {
+	u8 ident[16];
+	uint16_t type, machine;
+	u32 version, entry, phoff, shoff, flags;
+	uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+
+struct elf32_phdr {
+	u32 type, offset, vaddr, paddr, filesz, memsz, flags, align;
+};
+
+/*
+ * i386 の ELF を 1 つ読み込む (load_one の 32 ビットの版)。番地はみな 4GB より下: ET_EXEC は指定どおり、ET_DYN の
+ * 実行ファイルは Linux の i386 と同じ 0x56555000 のあたり (空いていなければ上から探す)、インタプリタは上から探す。
+ * syscall 命令の書き換えは無い (int $0x80 は VEH が受ける)
+ */
+static int load_one32(const char *path, int xfd, struct loaded *L, int with_brk)
+{
+	struct elf32_phdr *ph = NULL;
+	int fd = open_elf(path, xfd);
+	if (fd < 0) {
+		lkr_log("%s を開けません (%lld)", path, (long long)fd);
+		return -1;
+	}
+	memset(L, 0, sizeof *L);
+	struct elf32_ehdr eh;
+	if (pread_all(fd, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.ident, "\177ELF", 4) || eh.ident[4] != 1 ||
+	    eh.machine != 3 || (eh.type != 2 && eh.type != 3) || eh.phentsize != sizeof *ph || !eh.phnum) {
+		lkr_log("%s は i386 の ELF 実行ファイルではありません", path);
+		goto fail;
+	}
+	ph = calloc(eh.phnum, sizeof *ph);
+	if (pread_all(fd, ph, (u64)eh.phnum * sizeof *ph, eh.phoff) != (i64)(eh.phnum * sizeof *ph))
+		goto fail;
+	u64 lo = ~0ull, hi = 0;
+	for (int i = 0; i < eh.phnum; i++) {
+		if (ph[i].type == PT_INTERP) {
+			u64 n = ph[i].filesz < sizeof L->interp ? ph[i].filesz : sizeof L->interp - 1;
+			if (pread_all(fd, L->interp, n, ph[i].offset) != (i64)n)
+				goto fail;
+			L->interp[n] = 0;
+		}
+		if (ph[i].type != PT_LOAD)
+			continue;
+		if (ph[i].vaddr < lo)
+			lo = ph[i].vaddr;
+		if ((u64)ph[i].vaddr + ph[i].memsz > hi)
+			hi = (u64)ph[i].vaddr + ph[i].memsz;
+	}
+	if (hi == 0) {
+		lkr_log("%s に PT_LOAD がありません", path);
+		goto fail;
+	}
+	u64 res_lo = lo & ~0xffffull;
+	u64 brk_size = with_brk ? (64ull << 20) : 0;
+	u64 res_size = PAGE_UP(hi) - res_lo + brk_size;
+	u64 bias = 0;
+	void *base = NULL;
+	if (eh.type == 2) {
+		if (res_lo + res_size > IA32_TOP)
+			goto fail;
+		base = VirtualAlloc((void *)res_lo, res_size, MEM_RESERVE, PAGE_NOACCESS);
+	} else {
+		/* 実行ファイル (with_brk) は 0x56555000 から、インタプリタは上から */
+		if (with_brk && res_lo == 0)
+			base = VirtualAlloc((void *)0x56550000ull, res_size, MEM_RESERVE, PAGE_NOACCESS);
+		for (int tries = 0; !base && tries < 4; tries++) {
+			u64 at = ia32_find_free(res_size, IA32_MMAP_TOP);
+			if (!at)
+				break;
+			base = VirtualAlloc((void *)at, res_size, MEM_RESERVE, PAGE_NOACCESS);
+		}
+		if (base)
+			bias = (u64)base - res_lo;
+	}
+	if (!base) {
+		lkr_log("i386: 0x%llx バイトを 4GB より下に予約できません (err %lu)", (unsigned long long)res_size,
+			GetLastError());
+		goto fail;
+	}
+	for (int i = 0; i < eh.phnum; i++) {
+		if (ph[i].type != PT_LOAD)
+			continue;
+		u64 s = PAGE_DOWN(ph[i].vaddr + bias), e = PAGE_UP((u64)ph[i].vaddr + ph[i].memsz + bias);
+		if (!VirtualAlloc((void *)s, e - s, MEM_COMMIT, PAGE_READWRITE)) {
+			lkr_log("セグメントを確保できません (err %lu)", GetLastError());
+			goto fail;
+		}
+		if (ph[i].filesz &&
+		    pread_all(fd, (void *)(ph[i].vaddr + bias), ph[i].filesz, ph[i].offset) != (i64)ph[i].filesz) {
+			lkr_log("セグメントを読めません");
+			goto fail;
+		}
+	}
+	{
+		struct lkl_stat st;
+		memset(&st, 0, sizeof st);
+		lsys(__lkl__NR_newfstatat, fd, (i64) "", (i64)&st, LKL_AT_EMPTY_PATH);
+		char abs[512];
+		if (path[0] != '/' && lsys(__lkl__NR_getcwd, (i64)abs, sizeof abs - 256, 0, 0) > 0)
+			snprintf(abs + strlen(abs), 256, "/%s", path);
+		else
+			snprintf(abs, sizeof abs, "%s", path);
+		for (int i = 0; i < eh.phnum; i++) {
+			if (ph[i].type != PT_LOAD)
+				continue;
+			u64 s = PAGE_DOWN(ph[i].vaddr + bias), e = PAGE_UP((u64)ph[i].vaddr + ph[i].filesz + bias);
+			if (e > s)
+				maps_note(s, e - s, abs, PAGE_DOWN(ph[i].offset), st.st_dev, st.st_ino);
+		}
+	}
+	/* %gs の命令を書き換える (gs32.c)。実行できるセクションごと (無ければ PF_X のセグメント)。いまは RW */
+	{
+		int done = 0;
+		struct elf32_shdr {
+			u32 name, type, flags, addr, offset, size, link, info, addralign, entsize;
+		};
+		if (eh.shoff && eh.shnum && eh.shentsize == sizeof(struct elf32_shdr)) {
+			struct elf32_shdr *sh = calloc(eh.shnum, sizeof *sh);
+			if (sh && pread_all(fd, sh, (u64)eh.shnum * sizeof *sh, eh.shoff) == (i64)(eh.shnum * sizeof *sh)) {
+				for (int i = 0; i < eh.shnum; i++) {
+					if (sh[i].type != SHT_PROGBITS || !(sh[i].flags & SHF_EXECINSTR) || !sh[i].size)
+						continue;
+					u64 a = sh[i].addr + bias;
+					if (a < lo + bias || a + sh[i].size > hi + bias)
+						continue;
+					gs32_patch((u8 *)a, (u32)a, sh[i].size);
+					done = 1;
+				}
+			}
+			free(sh);
+		}
+		if (!done)
+			for (int i = 0; i < eh.phnum; i++)
+				if (ph[i].type == PT_LOAD && (ph[i].flags & PF_X) && ph[i].filesz)
+					gs32_patch((u8 *)(ph[i].vaddr + bias), (u32)(ph[i].vaddr + bias), ph[i].filesz);
+	}
+	L->bias = bias;
+	L->entry = eh.entry + bias;
+	L->phnum = eh.phnum;
+	for (int i = 0; i < eh.phnum; i++)
+		if (ph[i].type == PT_PHDR)
+			L->phdr = ph[i].vaddr + bias;
+	if (!L->phdr)
+		for (int i = 0; i < eh.phnum; i++)
+			if (ph[i].type == PT_LOAD && ph[i].offset <= eh.phoff && eh.phoff < ph[i].offset + ph[i].filesz)
+				L->phdr = ph[i].vaddr - ph[i].offset + eh.phoff + bias;
+	L->lo = lo + bias;
+	L->hi = hi + bias;
+	L->brk_start = PAGE_UP(hi + bias);
+	L->brk_max = res_lo + bias + res_size;
+	for (int i = 0; i < eh.phnum; i++) {
+		if (ph[i].type != PT_LOAD)
+			continue;
+		u64 s = PAGE_DOWN(ph[i].vaddr + bias), e = PAGE_UP((u64)ph[i].vaddr + ph[i].memsz + bias);
+		DWORD old;
+		VirtualProtect((void *)s, e - s, win_prot(ph[i].flags), &old);
+	}
+	FlushInstructionCache(GetCurrentProcess(), (void *)L->lo, L->hi - L->lo);
+	lsys(__lkl__NR_close, fd, 0, 0, 0);
+	free(ph);
+	if (lkr_verbose)
+		lkr_log("%s: i386 0x%llx-0x%llx entry=0x%llx%s%s", path, (unsigned long long)L->lo,
+			(unsigned long long)L->hi, (unsigned long long)L->entry, *L->interp ? " interp=" : "", L->interp);
+	return 0;
+fail:
+	lsys(__lkl__NR_close, fd, 0, 0, 0);
+	free(ph);
+	return -1;
+}
+
+/* i386 のプロセスの mmap(PROT_EXEC): 写した範囲に入る実行できるセクションの %gs の命令を書き換える。ELF32 でないか
+ * セクションヘッダが無ければ範囲全部 */
+static void scan_mapping32(int fd, u64 addr, u64 len, u64 off)
+{
+	struct elf32_shdr {
+		u32 name, type, flags, addr, offset, size, link, info, addralign, entsize;
+	};
+	struct elf32_ehdr eh;
+	int done = 0;
+	u64 at = 0;
+	if (!(pread_all(fd, &eh, sizeof eh, 0) == sizeof eh && !memcmp(eh.ident, "\177ELF", 4) && eh.ident[4] == 1)) {
+		/* APK の中に圧縮せずに置いたライブラリ: 写した位置に ELF の頭がある */
+		at = off;
+		if (!(off && pread_all(fd, &eh, sizeof eh, off) == sizeof eh && !memcmp(eh.ident, "\177ELF", 4) &&
+		      eh.ident[4] == 1))
+			at = ~0ull;
+	}
+	if (at != ~0ull && eh.shoff && eh.shnum && eh.shentsize == sizeof(struct elf32_shdr)) {
+		struct elf32_shdr *sh = calloc(eh.shnum, sizeof *sh);
+		if (sh && pread_all(fd, sh, (u64)eh.shnum * sizeof *sh, at + eh.shoff) == (i64)(eh.shnum * sizeof *sh)) {
+			/*
+			 * ART の oat (.rodata が "oat\n" で始まる) の .text は書き換えない。x86 の ART は Thread を %fs で指し、
+			 * コンパイルしたコードに %gs の命令は無い。一方で .text にはデータが混ざる: メソッドの前のヘッダ
+			 * (CodeInfo への距離、4 バイト) と、メソッドの終わりの定数の領域 (switch の飛び先の表など)。線形スイープは
+			 * それを %gs の命令と読んで書き換え、メソッドの先頭や飛び先の表を壊した (Waydroid の 32 ビットの zygote が
+			 * boot.oat の中で 0 番地を呼び、boot-framework.oat の switch で 基準 + 0xcc0003e9 に飛んだ)
+			 */
+			int itx = -1;
+			if (eh.shstrndx < eh.shnum && sh[eh.shstrndx].size && sh[eh.shstrndx].size <= (16u << 20)) {
+				const struct elf32_shdr *ss = &sh[eh.shstrndx];
+				char *names = malloc(ss->size + 1);
+				int iro = -1;
+				if (names && pread_all(fd, names, ss->size, at + ss->offset) == (i64)ss->size) {
+					names[ss->size] = 0;
+					for (int i = 0; i < eh.shnum; i++) {
+						if (sh[i].type != SHT_PROGBITS || sh[i].name >= ss->size)
+							continue;
+						if (!strcmp(names + sh[i].name, ".text") && (sh[i].flags & SHF_EXECINSTR))
+							itx = i;
+						else if (!strcmp(names + sh[i].name, ".rodata"))
+							iro = i;
+					}
+				}
+				free(names);
+				char magic[4];
+				if (!(itx >= 0 && iro >= 0 && sh[iro].size >= 4 && pread_all(fd, magic, 4, at + sh[iro].offset) == 4 &&
+				      !memcmp(magic, "oat\n", 4)))
+					itx = -1;
+			}
+			for (int i = 0; i < eh.shnum; i++) {
+				if (sh[i].type != SHT_PROGBITS || !(sh[i].flags & SHF_EXECINSTR) || !sh[i].size)
+					continue;
+				u64 s = at + sh[i].offset, e = s + sh[i].size;
+				if (e <= off || s >= off + len)
+					continue;
+				done = 1;
+				if (i == itx)
+					continue;
+				if (s < off)
+					s = off;
+				if (e > off + len)
+					e = off + len;
+				u64 a = addr + (s - off);
+				gs32_patch((u8 *)a, (u32)a, e - s);
+			}
+		}
+		free(sh);
+		if (done || eh.shnum)
+			return;
+	}
+	gs32_patch((u8 *)addr, (u32)addr, len);
+}
+
+static int elf_load32(const char *path, int xfd, int ifd, struct linux_image *img)
+{
+	struct loaded exe, ld;
+	if (gs32_init() < 0)
+		return -1;
+	if (load_one32(path, xfd, &exe, 1) < 0)
+		return -1;
+	img->entry = img->at_entry = exe.entry;
+	img->base = 0;
+	img->phdr = exe.phdr;
+	img->phnum = exe.phnum;
+	img->lo = exe.lo;
+	img->hi = exe.hi;
+	img->brk_start = exe.brk_start;
+	img->brk_max = exe.brk_max;
+	if (*exe.interp) {
+		if (load_one32(exe.interp, ifd, &ld, 0) < 0)
+			return -1;
+		img->entry = ld.entry;
+		img->base = ld.bias;
+	}
+	lkr_ia32 = 1;
+	return 0;
+}
+
 int elf_load(const char *path, struct linux_image *img)
 {
 	return elf_load_fd(path, -1, -1, img);
@@ -1426,8 +1716,17 @@ int elf_load(const char *path, struct linux_image *img)
 int elf_load_fd(const char *path, int xfd, int ifd, struct linux_image *img)
 {
 	struct loaded exe, ld;
-	if (!load_mmap(path, xfd, &exe, 1) && load_one(path, xfd, &exe, 1) < 0)
-		return -1;
+	if (!load_mmap(path, xfd, &exe, 1)) {
+		int r = load_one(path, xfd, &exe, 1);
+		if (r == -2) {
+			/* i386: TEB が 4GB より下の ydkproc32.exe でだけ動かせる。ほかなら呼んだ側が execve し直す (ydkd が選ぶ) */
+			if (!ia32_capable())
+				return -2;
+			return elf_load32(path, xfd, ifd, img);
+		}
+		if (r < 0)
+			return -1;
+	}
 	img->entry = img->at_entry = exe.entry;
 	img->base = 0;
 	img->phdr = exe.phdr;

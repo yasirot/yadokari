@@ -1,6 +1,6 @@
 /*
- * LKL の時計とタイマー (lkl_host_ops.time / timer_*) を、LKL のホスト側 (tools/lkl/lib/nt-host.c) のものから
- * 差し替える。
+ * LKL の時計とタイマー (lkl_host_ops.time / sched_clock / timer_*) を、LKL のホスト側 (tools/lkl/lib/nt-host.c) の
+ * ものから差し替える。sched_clock はパッチ 0043 (下の sched_clock_init)。
  *
  * - nt-host.c の時計は GetSystemTime (ミリ秒単位) なので、clock_gettime / gettimeofday が 1ms 刻みになる。
  *   GetSystemTimePreciseAsFileTime (100ns 単位) にする
@@ -10,6 +10,8 @@
  */
 #include <windows.h>
 #include <stdlib.h>
+#include <x86intrin.h>
+#include <cpuid.h>
 #include <lkl_host.h>
 #include "boot.h"
 
@@ -27,6 +29,67 @@ static unsigned long long ht_time(void)
 	u.LowPart = ft.dwLowDateTime;
 	u.HighPart = ft.dwHighDateTime;
 	return (u.QuadPart - DIFF_1601_TO_1970_100NS) * 100;
+}
+
+/*
+ * LKL の sched_clock (スケジューラと steal time の時計)。syscall 1 回で何回か読むので安くする。時刻と合っている必要は
+ * なく、差しか使わない。CPU の TSC が周波数によらず一定の速さで進む (invariant TSC) なら TSC から作る (rdtsc は
+ * 約 20 サイクル。GetSystemTimePreciseAsFileTime は約 50)。そうでなければ QueryPerformanceCounter。どちらも
+ * 起動したときを 0 にする
+ */
+static unsigned long long sc_tsc0, sc_qpc0, sc_qpc_freq;
+static unsigned long long sc_mult; /* ns = TSC の差 * sc_mult >> 32 */
+
+static unsigned long long ht_sched_clock_tsc(void)
+{
+	return (unsigned long long)((unsigned __int128)(__rdtsc() - sc_tsc0) * sc_mult >> 32);
+}
+
+static unsigned long long ht_sched_clock_qpc(void)
+{
+	LARGE_INTEGER q;
+	QueryPerformanceCounter(&q);
+	return (unsigned long long)((unsigned __int128)(q.QuadPart - sc_qpc0) * 1000000000ull / sc_qpc_freq);
+}
+
+/* QPC と TSC を同時に読む (間に割り込まれたら読み直す) */
+static void sc_pair(unsigned long long *qpc, unsigned long long *tsc)
+{
+	for (int i = 0; i < 100; i++) {
+		LARGE_INTEGER a, b;
+		QueryPerformanceCounter(&a);
+		unsigned long long t = __rdtsc();
+		QueryPerformanceCounter(&b);
+		*qpc = a.QuadPart;
+		*tsc = t;
+		if ((unsigned long long)(b.QuadPart - a.QuadPart) <= 1)
+			return;
+	}
+}
+
+static void sched_clock_init(void)
+{
+	LARGE_INTEGER f;
+	QueryPerformanceFrequency(&f);
+	sc_qpc_freq = f.QuadPart;
+	unsigned int a, b, c, d;
+	if (!__get_cpuid(0x80000007, &a, &b, &c, &d) || !(d & (1u << 8))) {
+		LARGE_INTEGER q;
+		QueryPerformanceCounter(&q);
+		sc_qpc0 = q.QuadPart;
+		lkl_host_ops.sched_clock = ht_sched_clock_qpc;
+		return;
+	}
+	/* TSC の周波数を QPC と比べて測る (2ms。QPC の刻み 100ns で 1/20000 ほどの誤差。スケジューラには十分) */
+	unsigned long long q0, t0, q1, t1;
+	sc_pair(&q0, &t0);
+	do
+		sc_pair(&q1, &t1);
+	while ((q1 - q0) * 1000 < sc_qpc_freq * 2);
+	unsigned long long ns = (unsigned long long)((unsigned __int128)(q1 - q0) * 1000000000ull / sc_qpc_freq);
+	sc_mult = (unsigned long long)(((unsigned __int128)ns << 32) / (t1 - t0));
+	sc_tsc0 = t0;
+	lkl_host_ops.sched_clock = ht_sched_clock_tsc;
 }
 
 struct htimer {
@@ -96,6 +159,7 @@ static void ht_timer_free(void *timer)
 void hosttime_install(void)
 {
 	lkl_host_ops.time = ht_time;
+	sched_clock_init();
 	lkl_host_ops.timer_alloc = ht_timer_alloc;
 	lkl_host_ops.timer_set_oneshot = ht_timer_set_oneshot;
 	lkl_host_ops.timer_free = ht_timer_free;
