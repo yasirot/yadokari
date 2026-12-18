@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <lkl.h>
+#include <lkl_host.h>
 #include "runtime.h"
 
 struct start_args {
@@ -187,12 +188,45 @@ static LONG linux_main(void *arg)
 	u32 mxcsr = 0x1f80;
 	__asm__ volatile("fninit\n\tfldcw %0\n\tldmxcsr %1" : : "m"(fcw), "m"(mxcsr));
 	mem_stack_lazy(lkr_cur, (u64)sp); /* スタックの下を遅延にし、syscall のたびに伸ばす (sys.c) */
+	u64 entry = img->entry;
+	if (lk_ptrace_exec_pending() || (lk_ptrace_flags() & LKL_PTRACE_SYSCALL)) {
+		/*
+		 * トレースされている: execve の停止 (PTRACE_EVENT_EXEC か古いトレーサーへの SIGTRAP) と、PTRACE_SYSCALL なら
+		 * execve の出口 (戻り値 0) を、新しいプログラムで報告する (Linux と同じ順)。プログラムは読み込み終え、最初の
+		 * スタックも積んであるので、トレーサーはレジスタとメモリ (/proc/<pid>/auxv も) を読める。書き換えたら効かせる
+		 */
+		static CONTEXT c;
+		memset(&c, 0, sizeof c);
+		RtlCaptureContext(&c);
+		c.Rip = entry;
+		c.Rsp = (u64)sp;
+		c.Rax = c.Rbx = c.Rcx = c.Rdx = c.Rsi = c.Rdi = c.Rbp = 0;
+		c.R8 = c.R9 = c.R10 = c.R11 = c.R12 = c.R13 = c.R14 = c.R15 = 0;
+		c.EFlags = 0x202;
+		if (lk_ptrace_exec_pending())
+			lk_ptrace_exec(&c);
+		if (lk_ptrace_flags() & LKL_PTRACE_SYSCALL) {
+			u64 regs[27];
+			i64 none[6] = {0};
+			sys_ptrace_regs(regs, 59 /* execve */, none);
+			regs[10] = 0; /* rax */
+			regs[16] = c.Rip;
+			regs[19] = c.Rsp;
+			lk_ptrace_publish(&c, 0);
+			lk_ptrace_report(LKL_PTRACE_REPORT_EXIT, regs);
+			lk_ptrace_publish(NULL, 0);
+			c.Rip = regs[16];
+			c.Rsp = regs[19];
+		}
+		entry = c.Rip;
+		sp = (char *)c.Rsp;
+	}
 	__asm__ volatile("mov %0, %%rsp\n\t"
 			 "xor %%ebp, %%ebp\n\t"
 			 "xor %%edx, %%edx\n\t"
 			 "xor %%eax, %%eax\n\t"
 			 "jmp *%%rcx\n\t"
-			 : : "S"(sp), "c"(img->entry) : "memory");
+			 : : "S"(sp), "c"(entry) : "memory");
 	__builtin_unreachable();
 }
 

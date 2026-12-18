@@ -3,6 +3,7 @@
 *.py text eol=lf
 *.gdb text eol=lf
 tools/build/lkl-cc text eol=lf
+tools/build/lkl-mcc text eol=lf
 tools/build/mingw-as text eol=lf
 # システムディストリに入れる台本 (拡張子なし)
 tools/image/system/* text eol=lf

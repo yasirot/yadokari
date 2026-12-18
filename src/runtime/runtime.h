@@ -234,6 +234,21 @@ u32 lk_ptrace_flags(void);
 /* execve で資格情報が変わったか (AT_SECURE。ydkproc はスロット、ydkrun は 0) */
 int lk_exec_secure(void);
 i64 lk_ptrace_report(int op, u64 *regs);
+/*
+ * トレーサーに止まっている間のレジスタのありか (lkp.h の regs_at)。at は CONTEXT (tag 0 か LK_REGS_SYSCALL) か、速い経路の
+ * args (LK_REGS_FAST)。NULL で下ろす。lk_ptrace_fsbase は FS base が変わったとき
+ */
+#define LK_REGS_FAST 1
+#define LK_REGS_SYSCALL 2
+void lk_ptrace_publish(const void *at, int tag);
+void lk_ptrace_fsbase(u64 v);
+/* execve の後の最初の停止 (start.c)。pending ならプログラムを読み込んで最初のスタックを積んだ後に lk_ptrace_exec で報告する */
+int lk_ptrace_exec_pending(void);
+i64 lk_ptrace_exec(struct _CONTEXT *c);
+/* /proc/<pid>/mem の fd の読み書き (LKL だけでは EIO。sys.c が EIO のときに頼む)。-EINVAL なら mem のファイルでない */
+i64 lk_ptrace_mem(int fd, u64 addr, void *buf, u64 len, int write);
+/* トレースされたタスクの、ハンドラのある例外のシグナル (trap.c) */
+void lk_sigfault_traced(struct _CONTEXT *c, int sig, int code, u64 addr);
 /* sys.c: syscall の報告のためのレジスタ (user_regs_struct) を組む */
 void sys_ptrace_regs(u64 *regs, u64 nr, const i64 *args);
 

@@ -270,6 +270,33 @@ i64 lk_ptrace_report(int op, u64 *regs)
 	return -38;
 }
 
+void lk_ptrace_publish(const void *at, int tag)
+{
+}
+
+void lk_ptrace_fsbase(u64 v)
+{
+}
+
+int lk_ptrace_exec_pending(void)
+{
+	return 0;
+}
+
+i64 lk_ptrace_exec(struct _CONTEXT *c)
+{
+	return -38;
+}
+
+void lk_sigfault_traced(struct _CONTEXT *c, int sig, int code, u64 addr)
+{
+}
+
+i64 lk_ptrace_mem(int fd, u64 addr, void *buf, u64 len, int write)
+{
+	return -22;
+}
+
 void lk_scan_put(int fd, u64 key, const u64 *ents, u64 n, u64 *id)
 {
 	if (id)

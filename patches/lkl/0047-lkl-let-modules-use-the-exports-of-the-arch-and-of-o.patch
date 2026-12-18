@@ -1,0 +1,126 @@
+From bbcec2a62e857f49d64d751a6eb50afc0688ec40 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:49:43 +0900
+Subject: [PATCH] lkl: let modules use the exports of the arch and of other
+ modules
+
+Modules use the inline functions and the macros of the headers of
+arch/lkl, which refer to symbols of the kernel that were not exported:
+lkl_ops (the host operations), memory_start (__pa(), virt_to_page()),
+empty_zero_page (ZERO_PAGE()), arch_local_save_flags() and
+arch_local_irq_restore() (local_irq_save() and the others).
+
+On Windows hosts, the compiler also calls ___chkstk_ms of libgcc to
+probe the stack in functions whose frame is larger than a page, as the
+stacks of the host threads grow page by page. Export it too, for
+modules built with the same convention (zstd in OpenZFS has such
+functions).
+
+With CONFIG_MODULES, __KSYMTAB_IN_C was defined for modules too, so the
+exports of a module were C ksymtab entries that modpost does not see,
+and a module could not use the exports of another one (zfs.ko those of
+spl.ko). Define it for the objects of vmlinux only
+(KBUILD_CFLAGS_KERNEL); modules are ELF and keep the usual entries
+(.export_symbol) that modpost reads.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Makefile        |  4 +++-
+ arch/lkl/kernel/irq.c    |  3 +++
+ arch/lkl/kernel/module.c | 10 ++++++++++
+ arch/lkl/kernel/setup.c  |  2 ++
+ arch/lkl/mm/bootmem.c    |  4 ++++
+ 5 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index 3c0bc3961..c3dc3a7dc 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -14,7 +14,9 @@ endif
+ # workaround for #include_next<stdarg.h> errors
+ LINUXINCLUDE := -isystem arch/lkl/include/system $(LINUXINCLUDE)
+ # workaround for https://gcc.gnu.org/bugzilla/show_bug.cgi?id=52991
+-KBUILD_CFLAGS += -mno-ms-bitfields $(if $(CONFIG_MODULES),-D__KSYMTAB_IN_C,-D__DISABLE_EXPORTS)
++KBUILD_CFLAGS += -mno-ms-bitfields $(if $(CONFIG_MODULES),,-D__DISABLE_EXPORTS)
++# the objects of vmlinux only: modules are ELF and emit their exports as usual
++KBUILD_CFLAGS_KERNEL += $(if $(CONFIG_MODULES),-D__KSYMTAB_IN_C)
+ # The CPU of a host thread is thread-local (lkl_cpu_slot, see asm/smp.h) and is
+ # read for every current and smp_processor_id(): use the native TLS of Windows
+ # (a few instructions through gs:0x58), not the emulated TLS of clang, which
+diff --git a/arch/lkl/kernel/irq.c b/arch/lkl/kernel/irq.c
+index b2257136b..e75e15dc7 100644
+--- a/arch/lkl/kernel/irq.c
++++ b/arch/lkl/kernel/irq.c
+@@ -246,6 +246,8 @@ unsigned long arch_local_save_flags(void)
+ {
+ 	return irqs_enabled;
+ }
++/* local_irq_save() and the others in modules */
++EXPORT_SYMBOL(arch_local_save_flags);
+ 
+ void arch_local_irq_restore(unsigned long flags)
+ {
+@@ -254,6 +256,7 @@ void arch_local_irq_restore(unsigned long flags)
+ 		run_irqs();
+ 	irqs_enabled = flags;
+ }
++EXPORT_SYMBOL(arch_local_irq_restore);
+ 
+ void init_IRQ(void)
+ {
+diff --git a/arch/lkl/kernel/module.c b/arch/lkl/kernel/module.c
+index e4e8fe0f4..658e8cc02 100644
+--- a/arch/lkl/kernel/module.c
++++ b/arch/lkl/kernel/module.c
+@@ -15,6 +15,16 @@
+ #include <linux/string.h>
+ #include <asm/host_ops.h>
+ 
++#ifdef _WIN64
++/*
++ * Windows hosts: the compiler probes the stack with ___chkstk_ms (libgcc)
++ * in functions whose frame is larger than a page, as the stacks of the host
++ * threads grow page by page. Modules are built with the same convention.
++ */
++extern void ___chkstk_ms(void);
++EXPORT_SYMBOL(___chkstk_ms);
++#endif
++
+ #define R_X86_64_NONE	0
+ #define R_X86_64_64	1
+ #define R_X86_64_PC32	2
+diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
+index 02edde775..dd861965b 100644
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -16,6 +16,8 @@
+ #include <linux/screen_info.h>
+ 
+ struct lkl_host_operations *lkl_ops;
++/* the host operations, used by inline functions of the headers */
++EXPORT_SYMBOL(lkl_ops);
+ static char cmd_line[COMMAND_LINE_SIZE];
+ static void *init_sem;
+ static int is_running;
+diff --git a/arch/lkl/mm/bootmem.c b/arch/lkl/mm/bootmem.c
+index 34ea69341..f089904af 100644
+--- a/arch/lkl/mm/bootmem.c
++++ b/arch/lkl/mm/bootmem.c
+@@ -12,10 +12,14 @@
+ #include <asm/host_ops.h>
+ 
+ unsigned long memory_start, memory_end;
++/* used by __pa() and virt_to_page() in modules */
++EXPORT_SYMBOL(memory_start);
+ static void *_memory_start;
+ static unsigned long mem_size;
+ 
+ void *empty_zero_page;
++/* ZERO_PAGE() in modules */
++EXPORT_SYMBOL(empty_zero_page);
+ 
+ /*
+  * Memory that grows on demand. With the optional host operation mem_commit,
+-- 
+2.53.0
+

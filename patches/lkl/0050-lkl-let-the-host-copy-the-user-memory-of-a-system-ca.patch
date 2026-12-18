@@ -1,0 +1,231 @@
+From 0f299d8fe723ca7fbab2954578a6271f51395b52 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:57:14 +0900
+Subject: [PATCH] lkl: let the host copy the user memory of a system call
+
+Without an MMU, the user memory of a system call is host memory that the
+kernel reads and writes in place (CONFIG_UACCESS_MEMCPY). A host whose
+applications run in other processes copies the arguments of each system
+call into memory that the kernel can reach, as it knows their layout. It
+cannot do so for the ioctls whose arguments only the driver knows, such
+as those of out-of-tree modules (OpenZFS passes a zfs_cmd_t with pointers
+to more buffers), so they failed with -ENOTTY.
+
+Add the user_copy host operation: when the host runs a system call with
+the user memory left in the application's process, the user copies
+(raw_copy_{from,to}_user(), __get_user_fn(), __put_user_fn() and
+__clear_user()) go through it. Otherwise they are the memcpy() and
+direct accesses of CONFIG_UACCESS_MEMCPY as before, which the arch now
+provides itself.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Kconfig                     |   1 -
+ arch/lkl/include/asm/uaccess.h       | 138 +++++++++++++++++++++++++++
+ arch/lkl/include/uapi/asm/host_ops.h |  15 +++
+ 3 files changed, 153 insertions(+), 1 deletion(-)
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 76c603d84..043f9bec8 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -16,7 +16,6 @@ config LKL
+ 	select NO_HZ_IDLE
+ 	select NO_PREEMPT
+ 	select ARCH_WANT_FRAME_POINTERS
+-	select UACCESS_MEMCPY
+ 	select GENERIC_STRNCPY_FROM_USER
+ 	select GENERIC_STRNLEN_USER
+ 	select HAVE_ARCH_KASAN
+diff --git a/arch/lkl/include/asm/uaccess.h b/arch/lkl/include/asm/uaccess.h
+index 88dd4702c..4cc0e4b1f 100644
+--- a/arch/lkl/include/asm/uaccess.h
++++ b/arch/lkl/include/asm/uaccess.h
+@@ -2,6 +2,10 @@
+ #ifndef _ASM_LKL_UACCESS_H
+ #define _ASM_LKL_UACCESS_H
+ 
++#include <linux/build_bug.h>
++#include <linux/errno.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
+ #include <asm/page.h>
+ #include <asm/host_ops.h>
+ 
+@@ -52,6 +56,140 @@ static inline unsigned long lkl_user_str_max(unsigned long addr,
+ }
+ #define user_str_max(addr, max) lkl_user_str_max(addr, max)
+ 
++/*
++ * The user memory of a system call is usually where the host put a copy of
++ * the arguments, in its own memory, and is read and written in place. A host
++ * may also run a system call with the user memory of the calling application
++ * left in the application's process (lkl_host_ops.user_copy), for the ioctls
++ * whose arguments only the driver knows: the copies then go through the host.
++ * Returns -1 when the user memory is in place.
++ */
++static __always_inline int lkl_user_copy(void *kaddr, const void __user *uaddr,
++					 unsigned long len, int write,
++					 unsigned long *left)
++{
++	if (!lkl_ops->user_copy)
++		return -1;
++	return lkl_ops->user_copy(kaddr, (unsigned long)uaddr, len, write, left);
++}
++
++static __always_inline int
++__get_user_fn(size_t size, const void __user *from, void *to)
++{
++	unsigned long left;
++
++	BUILD_BUG_ON(!__builtin_constant_p(size));
++	if (lkl_user_copy(to, from, size, 0, &left) == 0)
++		return left ? -EFAULT : 0;
++	switch (size) {
++	case 1:
++		*(u8 *)to = *((u8 __force *)from);
++		return 0;
++	case 2:
++		*(u16 *)to = get_unaligned((u16 __force *)from);
++		return 0;
++	case 4:
++		*(u32 *)to = get_unaligned((u32 __force *)from);
++		return 0;
++	case 8:
++		*(u64 *)to = get_unaligned((u64 __force *)from);
++		return 0;
++	default:
++		BUILD_BUG();
++		return 0;
++	}
++}
++#define __get_user_fn(sz, u, k)	__get_user_fn(sz, u, k)
++
++static __always_inline int
++__put_user_fn(size_t size, void __user *to, void *from)
++{
++	unsigned long left;
++
++	BUILD_BUG_ON(!__builtin_constant_p(size));
++	if (lkl_user_copy(from, to, size, 1, &left) == 0)
++		return left ? -EFAULT : 0;
++	switch (size) {
++	case 1:
++		*(u8 __force *)to = *(u8 *)from;
++		return 0;
++	case 2:
++		put_unaligned(*(u16 *)from, (u16 __force *)to);
++		return 0;
++	case 4:
++		put_unaligned(*(u32 *)from, (u32 __force *)to);
++		return 0;
++	case 8:
++		put_unaligned(*(u64 *)from, (u64 __force *)to);
++		return 0;
++	default:
++		BUILD_BUG();
++		return 0;
++	}
++}
++#define __put_user_fn(sz, u, k)	__put_user_fn(sz, u, k)
++
++#define __get_kernel_nofault(dst, src, type, err_label)			\
++do {									\
++	*((type *)dst) = get_unaligned((type *)(src));			\
++	if (0) /* make sure the label looks used to the compiler */	\
++		goto err_label;						\
++} while (0)
++
++#define __put_kernel_nofault(dst, src, type, err_label)			\
++do {									\
++	put_unaligned(*((type *)src), (type *)(dst));			\
++	if (0) /* make sure the label looks used to the compiler */	\
++		goto err_label;						\
++} while (0)
++
++static inline __must_check unsigned long
++raw_copy_from_user(void *to, const void __user *from, unsigned long n)
++{
++	unsigned long left;
++
++	if (lkl_user_copy(to, from, n, 0, &left) == 0)
++		return left;
++	memcpy(to, (const void __force *)from, n);
++	return 0;
++}
++
++static inline __must_check unsigned long
++raw_copy_to_user(void __user *to, const void *from, unsigned long n)
++{
++	unsigned long left;
++
++	if (lkl_user_copy((void *)from, to, n, 1, &left) == 0)
++		return left;
++	memcpy((void __force *)to, from, n);
++	return 0;
++}
++#define INLINE_COPY_FROM_USER
++#define INLINE_COPY_TO_USER
++
++static inline __must_check unsigned long
++__clear_user(void __user *to, unsigned long n)
++{
++	static const char zero[64];
++	unsigned long left, done = 0;
++
++	if (lkl_user_copy(NULL, to, 0, 1, &left) != 0) {
++		memset((void __force *)to, 0, n);
++		return 0;
++	}
++	while (done < n) {
++		unsigned long c = n - done < sizeof(zero) ? n - done :
++							    sizeof(zero);
++
++		lkl_user_copy((void *)zero, to + done, c, 1, &left);
++		done += c - left;
++		if (left)
++			break;
++	}
++	return n - done;
++}
++#define __clear_user __clear_user
++
+ #include <asm-generic/uaccess.h>
+ 
+ #endif /* _ASM_LKL_UACCESS_H */
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 7d4dcafd6..dfba11f67 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -296,6 +296,18 @@ struct lkl_hostfs_ops;
+  * it again, it may find any contents there. Called from a worker of the
+  * kernel: it must not block on LKL
+  *
++ * @user_copy - optional; with it, the host may run a system call with the
++ * user memory of the calling application left where the application has it,
++ * outside of the memory of the kernel: a host that copies the arguments of
++ * the system calls for the kernel cannot do so for the ioctls whose arguments
++ * only the driver knows (those of out-of-tree modules), whose pointers it
++ * then passes as they are. Returns -1 when the user memory of the current
++ * thread is in place (the usual case: the kernel reads and writes it
++ * directly). Otherwise copy @len bytes from the user address @uaddr to
++ * @kaddr (@write == 0) or from @kaddr to @uaddr (@write == 1), store in
++ * *@left the number of bytes that could not be copied, and return 0. Called
++ * for every user copy, so it must be cheap when it returns -1
++ *
+  * @sched_clock - optional; a monotonic clock in nanoseconds, counted from a
+  * point before the kernel starts, for sched_clock(). The kernel reads it a few
+  * times per system call (the scheduler and the steal clock), so it should be
+@@ -399,6 +411,9 @@ struct lkl_host_operations {
+ 	void (*mem_discard)(void *addr, unsigned long size);
+ 
+ 	unsigned long long (*sched_clock)(void);
++
++	int (*user_copy)(void *kaddr, unsigned long uaddr, unsigned long len,
++			 int write, unsigned long *left);
+ };
+ 
+ /*
+-- 
+2.53.0
+

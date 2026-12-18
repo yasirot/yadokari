@@ -1,0 +1,561 @@
+From c50e636e31785d55b548fb56f55630c243816027 Mon Sep 17 00:00:00 2001
+From: root <root@feat-xps13.localdomain>
+Date: Thu, 17 Dec 2026 15:18:12 +0900
+Subject: [PATCH] lkl: give the tracer the registers and the memory of a
+ stopped host task
+
+A debugger could not work with a traced host task. Its registers came
+only with the report of a system call stop: at every other stop (the
+signal-delivery-stop, the group-stop, the PTRACE_EVENT stops) the tracer
+read zeros. gdb then took a cs of 0 for a 32-bit program, found no
+program counter, and could not set a breakpoint. The memory of the
+process, which belongs to the application, could only be reached with
+PTRACE_PEEKDATA and PTRACE_POKEDATA: /proc/<pid>/mem, through which gdb
+reads and writes the memory of the program, failed with -EIO, as without
+an MMU mem_rw() looks into an mm that holds none of it. /proc/<pid>/auxv
+was empty, so a debugger could not find where a position independent
+program was loaded.
+
+- At the other stops, the task is parked in the application, which keeps
+  its registers. Read and write them, and the floating point registers,
+  through the new optional host operation ptrace_state, as a struct
+  lkl_ptrace_state (the registers as before, then the FXSAVE area). This
+  serves PTRACE_GETREGS / SETREGS / GETFPREGS / SETFPREGS, the
+  NT_PRSTATUS and NT_PRFPREG regsets and PTRACE_PEEKUSR / POKEUSR. At a
+  system call stop the registers of the report still win, and the
+  floating point registers come from the host.
+- Support PTRACE_SINGLESTEP, which a debugger needs to step over a
+  breakpoint: it was refused with -EIO as arch_has_single_step() was not
+  defined. user_enable_single_step() marks the task with TIF_SINGLESTEP,
+  and host_task_ptrace() returns LKL_PTRACE_STEP for it, so that the
+  application sets the trap flag when the task resumes from the stop and
+  reports the trap (SIGTRAP) after one instruction. ptrace_disable()
+  clears it on detach.
+- PTRACE_POKEUSR of DR7 with an enable bit now fails with -EIO instead of
+  doing nothing, so a debugger knows that hardware watchpoints do not
+  work instead of waiting for one that never triggers. Writes that enable
+  nothing still succeed: gdb clears DR7 of every new thread.
+- LKL_PTRACE_SET_AUXV lets the application give the auxiliary vector that
+  it put on the stack of the program, for /proc/<pid>/auxv.
+- LKL_PTRACE_MEM reads or writes the memory of a process through its
+  /proc/<pid>/mem file open as a file descriptor, with the host operation
+  ptrace_access. mem_open() already checked that the caller may access
+  the memory and kept the mm in private_data; the process is the one with
+  that mm (every process has its own since clone_host_task()). As the
+  process keeps its mm across an execve() done by the application, where
+  Linux gives it a new one, every access checks again that the caller
+  may access the memory (PTRACE_MODE_ATTACH_FSCREDS), and reads nothing
+  otherwise: a file open before the process ran a set-user-ID program
+  does not reach the memory of that program. The application asks so
+  when a read or write of such a file fails with -EIO.
+---
+ arch/lkl/include/asm/ptrace.h        |   9 +
+ arch/lkl/include/asm/thread_info.h   |   1 +
+ arch/lkl/include/uapi/asm/host_ops.h |  33 ++++
+ arch/lkl/kernel/ptrace.c             | 284 ++++++++++++++++++++++++---
+ 4 files changed, 299 insertions(+), 28 deletions(-)
+
+diff --git a/arch/lkl/include/asm/ptrace.h b/arch/lkl/include/asm/ptrace.h
+index 65a975ffa..90dcbf82b 100644
+--- a/arch/lkl/include/asm/ptrace.h
++++ b/arch/lkl/include/asm/ptrace.h
+@@ -21,8 +21,17 @@ extern struct pt_regs lkl_user_regs;
+ long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
+ 		 unsigned long data);
+ 
++/*
++ * PTRACE_SINGLESTEP: the application runs one instruction of the task and
++ * reports the trap (arch/lkl/kernel/ptrace.c, LKL_PTRACE_STEP)
++ */
++#define arch_has_single_step()	(1)
++void user_enable_single_step(struct task_struct *child);
++void user_disable_single_step(struct task_struct *child);
++
+ static inline void ptrace_disable(struct task_struct *child)
+ {
++	user_disable_single_step(child);
+ }
+ 
+ #endif
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index e2510cde6..8d28ef740 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -134,6 +134,7 @@ void threads_cleanup(void);
+ #define TIF_SCHED_JB			7
+ #define TIF_HOST_THREAD			8
+ #define TIF_NOTIFY_SIGNAL		9
++#define TIF_SINGLESTEP			10	/* the tracer single-steps the task */
+ 
+ #define __HAVE_THREAD_FUNCTIONS
+ 
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index dfba11f67..42afab0a4 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -313,7 +313,16 @@ struct lkl_hostfs_ops;
+  * times per system call (the scheduler and the steal clock), so it should be
+  * cheap, but it does not need to follow the time of day. Without it, the
+  * kernel uses time()
++ *
++ * @ptrace_state - optional; read (@write == 0) or write the registers of the
++ * task @tid (a thread id in the initial pid namespace) that is stopped for its
++ * tracer, as a struct lkl_ptrace_state: the application keeps them while the
++ * task is parked (see arch/lkl/kernel/ptrace.c). Returns 0, or -EIO when the
++ * application has no registers for the task at this stop. Called from the
++ * system call of the tracer: it must not call into LKL
+  */
++struct lkl_ptrace_state;
++
+ /* the memory of a process, in bytes (see task_mem below) */
+ struct lkl_task_mem {
+ 	unsigned long long vsize;	/* address space in use */
+@@ -414,6 +423,8 @@ struct lkl_host_operations {
+ 
+ 	int (*user_copy)(void *kaddr, unsigned long uaddr, unsigned long len,
+ 			 int write, unsigned long *left);
++
++	int (*ptrace_state)(int tid, struct lkl_ptrace_state *state, int write);
+ };
+ 
+ /*
+@@ -430,15 +441,37 @@ struct lkl_host_operations {
+ #define LKL_PTRACE_ATTACH_FORK	8
+ #define LKL_PTRACE_ATTACH_VFORK	9
+ #define LKL_PTRACE_ATTACH_CLONE	10
++#define LKL_PTRACE_SET_AUXV	11
++#define LKL_PTRACE_MEM		12
++
++/* LKL_PTRACE_MEM: read or write the memory of a process through its
++ * /proc/<pid>/mem file open as @fd */
++struct lkl_ptrace_mem {
++	int fd;
++	int write;
++	unsigned long long addr;
++	void *buf;
++	unsigned long long len;
++};
+ 
+ /* bits of the result of host_task_ptrace() */
+ #define LKL_PTRACE_SYSCALL	1	/* report the system calls */
+ #define LKL_PTRACE_TRACED	2	/* the task is traced */
+ #define LKL_PTRACE_FATAL	4	/* a fatal signal is pending */
+ #define LKL_PTRACE_ATTACHED	8	/* LKL_PTRACE_ATTACH_*: the child is traced */
++#define LKL_PTRACE_STEP		16	/* run one instruction, then trap (SIGTRAP) */
+ 
+ /* size of the register set (struct user_regs_struct of the application) */
+ #define LKL_PTRACE_REGS_SIZE	216
++/* size of the floating point registers (struct user_fpregs_struct, FXSAVE) */
++#define LKL_PTRACE_FPREGS_SIZE	512
++
++/* the registers of a stopped task (see ptrace_state above) */
++struct lkl_ptrace_state {
++	unsigned long long regs[LKL_PTRACE_REGS_SIZE / 8];
++	unsigned long long pad[5];
++	unsigned char fpregs[LKL_PTRACE_FPREGS_SIZE];
++};
+ 
+ /*
+  * Flags of the host_task_exec_creds() system call, see
+diff --git a/arch/lkl/kernel/ptrace.c b/arch/lkl/kernel/ptrace.c
+index e852a7e8d..baa96c7d1 100644
+--- a/arch/lkl/kernel/ptrace.c
++++ b/arch/lkl/kernel/ptrace.c
+@@ -14,11 +14,23 @@
+  *
+  * The registers are a struct user_regs_struct of the application's
+  * architecture (LKL_PTRACE_REGS_SIZE bytes) that the kernel does not look
+- * into; they are only valid while the task reports a system call stop, and
+- * the tracer may change them (e.g. to skip the system call).
++ * into. While the task reports a system call stop, they come with the report
++ * and the tracer may change them (e.g. to skip the system call). At the other
++ * stops (signal-delivery-stop, group-stop, PTRACE_EVENT stops), the task is
++ * parked in the application, which keeps its registers: they and the
++ * floating point registers are read and written through the host
++ * (lkl_host_ops.ptrace_state), as a struct lkl_ptrace_state.
+  */
++#include <linux/auxvec.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/gfp.h>
++#include <linux/magic.h>
++#include <linux/mm_types.h>
+ #include <linux/ptrace.h>
+ #include <linux/sched.h>
++#include <linux/sched/mm.h>
++#include <linux/slab.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+ #include <linux/uaccess.h>
+@@ -34,22 +46,77 @@
+ #define PTRACE_SETFPREGS_X86	15
+ 
+ #define REGS_SIZE	LKL_PTRACE_REGS_SIZE
+-#define FPREGS_SIZE	512
+-#define USER_SIZE	1024	/* PTRACE_PEEKUSR/POKEUSR beyond the registers */
++#define FPREGS_SIZE	LKL_PTRACE_FPREGS_SIZE
++/* struct user of x86-64: the registers, then u_fpvalid, the FPU state, ... */
++#define USER_SIZE	912
++#define USER_DEBUGREG	848	/* u_debugreg[8] */
+ #define ORIG_AX		(15 * 8)
+ 
++/* the state of a task parked in the application (see above) */
++static int host_state(struct task_struct *child, struct lkl_ptrace_state *st,
++		      int write)
++{
++	if (!lkl_ops->ptrace_state)
++		return -EIO;
++	return lkl_ops->ptrace_state(task_pid_nr(child), st, write);
++}
++
+ static void get_regs(struct task_struct *child, void *buf)
+ {
+ 	void *regs = task_thread_info(child)->ptrace_regs;
++	struct lkl_ptrace_state st;
+ 
+ 	if (regs) {
+ 		memcpy(buf, regs, REGS_SIZE);
++	} else if (host_state(child, &st, 0) == 0) {
++		memcpy(buf, st.regs, REGS_SIZE);
+ 	} else {
+ 		memset(buf, 0, REGS_SIZE);
+ 		*(unsigned long *)(buf + ORIG_AX) = -1;
+ 	}
+ }
+ 
++/* change @len bytes at @off of the registers */
++static int set_regs(struct task_struct *child, const void *src,
++		    unsigned long off, unsigned long len)
++{
++	void *regs = task_thread_info(child)->ptrace_regs;
++	struct lkl_ptrace_state st;
++	int ret;
++
++	if (regs) {
++		memcpy(regs + off, src, len);
++		return 0;
++	}
++	ret = host_state(child, &st, 0);
++	if (ret)
++		return ret;
++	memcpy((void *)st.regs + off, src, len);
++	return host_state(child, &st, 1);
++}
++
++static void get_fpregs(struct task_struct *child, void *buf)
++{
++	struct lkl_ptrace_state st;
++
++	if (host_state(child, &st, 0) == 0)
++		memcpy(buf, st.fpregs, FPREGS_SIZE);
++	else
++		memset(buf, 0, FPREGS_SIZE);
++}
++
++static int set_fpregs(struct task_struct *child, const void *src,
++		      unsigned long len)
++{
++	struct lkl_ptrace_state st;
++	int ret = host_state(child, &st, 0);
++
++	if (ret)
++		return ret;
++	memcpy(st.fpregs, src, len);
++	return host_state(child, &st, 1);
++}
++
+ static int access_mem(struct task_struct *child, unsigned long addr,
+ 		      void *buf, unsigned long len, int write)
+ {
+@@ -62,10 +129,10 @@ static int access_mem(struct task_struct *child, unsigned long addr,
+ static long regset(struct task_struct *child, long request, unsigned long type,
+ 		   struct iovec __user *uiov)
+ {
+-	void *regs = task_thread_info(child)->ptrace_regs;
+-	char buf[REGS_SIZE];
++	char buf[FPREGS_SIZE];
+ 	struct iovec iov;
+ 	size_t n;
++	int ret = 0;
+ 
+ 	if (copy_from_user(&iov, uiov, sizeof(iov)))
+ 		return -EFAULT;
+@@ -77,29 +144,51 @@ static long regset(struct task_struct *child, long request, unsigned long type,
+ 			if (copy_to_user(iov.iov_base, buf, n))
+ 				return -EFAULT;
+ 		} else {
+-			if (!regs)
+-				return -EIO;
+-			if (copy_from_user(regs, iov.iov_base, n))
++			if (copy_from_user(buf, iov.iov_base, n))
+ 				return -EFAULT;
++			ret = set_regs(child, buf, 0, n);
+ 		}
+ 		break;
+ 	case NT_PRFPREG:
+ 		n = min_t(size_t, iov.iov_len, FPREGS_SIZE);
+-		if (request == PTRACE_GETREGSET && clear_user(iov.iov_base, n))
+-			return -EFAULT;
++		if (request == PTRACE_GETREGSET) {
++			get_fpregs(child, buf);
++			if (copy_to_user(iov.iov_base, buf, n))
++				return -EFAULT;
++		} else {
++			if (copy_from_user(buf, iov.iov_base, n))
++				return -EFAULT;
++			ret = set_fpregs(child, buf, n);
++		}
+ 		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
++	if (ret)
++		return ret;
+ 	iov.iov_len = n;
+ 	return copy_to_user(uiov, &iov, sizeof(iov)) ? -EFAULT : 0;
+ }
+ 
++/*
++ * The application sets the trap flag when the task resumes from the stop, and
++ * reports the trap after one instruction (host_task_ptrace() tells it with
++ * LKL_PTRACE_STEP)
++ */
++void user_enable_single_step(struct task_struct *child)
++{
++	set_tsk_thread_flag(child, TIF_SINGLESTEP);
++}
++
++void user_disable_single_step(struct task_struct *child)
++{
++	clear_tsk_thread_flag(child, TIF_SINGLESTEP);
++}
++
+ long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
+ 		 unsigned long data)
+ {
+-	void *regs = task_thread_info(child)->ptrace_regs;
+-	char buf[REGS_SIZE];
++	char buf[FPREGS_SIZE];
+ 	unsigned long word;
+ 
+ 	switch (request) {
+@@ -127,26 +216,34 @@ long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
+ 	case PTRACE_POKEUSR:
+ 		if ((addr & 7) || addr >= USER_SIZE)
+ 			return -EIO;
+-		if (addr < REGS_SIZE) {
+-			if (!regs)
+-				return -EIO;
+-			memcpy(regs + addr, &data, sizeof(data));
+-		}
++		if (addr < REGS_SIZE)
++			return set_regs(child, &data, addr, sizeof(data));
++		/*
++		 * The debug registers are not kept: enabling a breakpoint in
++		 * DR7 fails, so a debugger knows that hardware watchpoints do
++		 * not work. Writes that enable nothing (the addresses, DR6, a
++		 * DR7 without enable bits, as gdb writes to every new thread)
++		 * succeed.
++		 */
++		if (addr == USER_DEBUGREG + 7 * 8 && (data & 0xff))
++			return -EIO;
+ 		return 0;
+ 	case PTRACE_GETREGS_X86:
+ 		get_regs(child, buf);
+ 		return copy_to_user((void __user *)data, buf, REGS_SIZE) ?
+ 			-EFAULT : 0;
+ 	case PTRACE_SETREGS_X86:
+-		if (!regs)
+-			return -EIO;
+-		return copy_from_user(regs, (void __user *)data, REGS_SIZE) ?
+-			-EFAULT : 0;
++		if (copy_from_user(buf, (void __user *)data, REGS_SIZE))
++			return -EFAULT;
++		return set_regs(child, buf, 0, REGS_SIZE);
+ 	case PTRACE_GETFPREGS_X86:
+-		return clear_user((void __user *)data, FPREGS_SIZE) ?
++		get_fpregs(child, buf);
++		return copy_to_user((void __user *)data, buf, FPREGS_SIZE) ?
+ 			-EFAULT : 0;
+ 	case PTRACE_SETFPREGS_X86:
+-		return 0;
++		if (copy_from_user(buf, (void __user *)data, FPREGS_SIZE))
++			return -EFAULT;
++		return set_fpregs(child, buf, FPREGS_SIZE);
+ 	case PTRACE_GETREGSET:
+ 	case PTRACE_SETREGSET:
+ 		return regset(child, request, addr,
+@@ -155,6 +252,105 @@ long arch_ptrace(struct task_struct *child, long request, unsigned long addr,
+ 	return ptrace_request(child, request, addr, data);
+ }
+ 
++/*
++ * LKL_PTRACE_MEM: the memory of a process through its /proc/<pid>/mem file.
++ * Without an MMU, mem_rw() reads the memory of the mm (access_remote_vm()),
++ * which holds nothing of the memory of a host task: it belongs to the
++ * application, as for PTRACE_PEEKDATA, and every read and write failed with
++ * -EIO (a debugger such as gdb reads and writes the memory of the program
++ * through that file only). The application asks again with the open file:
++ * mem_open() already checked that the caller may access the memory (as
++ * PTRACE_MODE_ATTACH), and kept the mm of the process in private_data.
++ * Returns the number of bytes, or -EINVAL if @fd is not such a file.
++ */
++static long proc_mem(struct lkl_ptrace_mem __user *um)
++{
++	struct lkl_ptrace_mem m;
++	struct task_struct *p;
++	struct mm_struct *mm;
++	struct file *file;
++	unsigned long long done = 0;
++	pid_t tgid = 0;
++	long ret = 0;
++	char *page;
++
++	if (copy_from_user(&m, um, sizeof(m)))
++		return -EFAULT;
++	if (!lkl_ops->ptrace_access)
++		return -EIO;
++	file = fget(m.fd);
++	if (!file)
++		return -EBADF;
++	if (file_inode(file)->i_sb->s_magic != PROC_SUPER_MAGIC ||
++	    strcmp(file->f_path.dentry->d_name.name, "mem")) {
++		ret = -EINVAL;
++		goto out;
++	}
++	if (!(file->f_mode & (m.write ? FMODE_WRITE : FMODE_READ))) {
++		ret = -EBADF;
++		goto out;
++	}
++	mm = file->private_data;
++	if (!mm)
++		goto out;
++	/* every process has its own mm (clone_host_task()) */
++	rcu_read_lock();
++	for_each_process(p) {
++		if (p->mm == mm) {
++			get_task_struct(p);
++			tgid = task_tgid_nr(p);
++			break;
++		}
++	}
++	rcu_read_unlock();
++	if (!tgid)
++		goto out;	/* the process is gone: end of file, as mem_rw() */
++	/*
++	 * The process keeps its mm across an execve() done by the
++	 * application, where Linux gives it a new one and the file reads
++	 * nothing more. Check again that the caller may access the memory,
++	 * so that a file open before the process ran a set-user-ID program
++	 * does not reach the memory of that program.
++	 */
++	if (!ptrace_may_access(p, PTRACE_MODE_ATTACH_FSCREDS))
++		tgid = 0;
++	put_task_struct(p);
++	if (!tgid)
++		goto out;
++	page = (char *)__get_free_page(GFP_KERNEL);
++	if (!page) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	while (done < m.len) {
++		unsigned long n = min_t(unsigned long long, m.len - done,
++					PAGE_SIZE);
++		int k;
++
++		if (m.write && copy_from_user(page, m.buf + done, n)) {
++			ret = -EFAULT;
++			break;
++		}
++		k = lkl_ops->ptrace_access(tgid, m.addr + done, page, n,
++					   m.write);
++		if (k <= 0) {
++			ret = k < 0 ? k : -EIO;
++			break;
++		}
++		if (!m.write && copy_to_user(m.buf + done, page, k)) {
++			ret = -EFAULT;
++			break;
++		}
++		done += k;
++		if (k < n)
++			break;
++	}
++	free_page((unsigned long)page);
++out:
++	fput(file);
++	return done ? done : ret;
++}
++
+ static struct task_struct *get_child(pid_t tid)
+ {
+ 	struct task_struct *child;
+@@ -234,7 +430,12 @@ static int child_event(int op)
+  * @arg: for LKL_PTRACE_REPORT_ENTRY / EXIT, the registers (see above); for
+  * LKL_PTRACE_REPORT_EXEC, the thread id before the execve(); for the
+  * ATTACH_ / REPORT_ FORK / VFORK / CLONE operations, the new child (its
+- * thread id in the initial pid namespace, as host_task_clone() returns)
++ * thread id in the initial pid namespace, as host_task_clone() returns); for
++ * LKL_PTRACE_SET_AUXV, the auxiliary vector of the program that the process
++ * runs (pairs of unsigned longs up to AT_NULL), which the application put on
++ * its stack, for /proc/<pid>/auxv (a debugger finds where a position
++ * independent program was loaded from it); for LKL_PTRACE_MEM, a struct
++ * lkl_ptrace_mem (see proc_mem())
+  *
+  * The application calls it around the system calls of a task when told to
+  * (LKL_PTRACE_SYSCALL), after a successful execve() that it did itself
+@@ -248,8 +449,10 @@ static int child_event(int op)
+  *
+  * Returns the LKL_PTRACE_* bits of the task after the call: whether its
+  * system calls are to be reported (PTRACE_SYSCALL), whether it is traced,
+- * and whether a fatal signal is pending (the system call is then to be
+- * skipped).
++ * whether a fatal signal is pending (the system call is then to be
++ * skipped), and whether the tracer single-steps it (PTRACE_SINGLESTEP: the
++ * application runs one instruction, or completes the system call, and then
++ * traps with SIGTRAP).
+  */
+ SYSCALL_DEFINE2(host_task_ptrace, int, op, unsigned long, arg)
+ {
+@@ -283,11 +486,36 @@ SYSCALL_DEFINE2(host_task_ptrace, int, op, unsigned long, arg)
+ 		break;
+ 	case LKL_PTRACE_QUERY:
+ 		break;
++	case LKL_PTRACE_SET_AUXV: {
++		struct mm_struct *mm = current->mm;
++		unsigned long *v;
++		size_t n = ARRAY_SIZE(mm->saved_auxv);
++
++		if (!mm)
++			return -EINVAL;
++		v = kmalloc_array(n, sizeof(*v), GFP_KERNEL);
++		if (!v)
++			return -ENOMEM;
++		if (copy_from_user(v, (void __user *)arg, n * sizeof(*v))) {
++			kfree(v);
++			return -EFAULT;
++		}
++		/* always ends with AT_NULL, as create_elf_tables() leaves it */
++		v[n - 2] = AT_NULL;
++		v[n - 1] = 0;
++		memcpy(mm->saved_auxv, v, n * sizeof(*v));
++		kfree(v);
++		break;
++	}
++	case LKL_PTRACE_MEM:
++		return proc_mem((struct lkl_ptrace_mem __user *)arg);
+ 	default:
+ 		return -EINVAL;
+ 	}
+ 	return (test_thread_flag(TIF_SYSCALL_TRACE) ? LKL_PTRACE_SYSCALL : 0) |
+ 	       (current->ptrace ? LKL_PTRACE_TRACED : 0) |
+ 	       (fatal || fatal_signal_pending(current) ? LKL_PTRACE_FATAL : 0) |
+-	       (attached ? LKL_PTRACE_ATTACHED : 0);
++	       (attached ? LKL_PTRACE_ATTACHED : 0) |
++	       (current->ptrace && test_thread_flag(TIF_SINGLESTEP) ?
++		LKL_PTRACE_STEP : 0);
+ }
+-- 
+2.53.0
+

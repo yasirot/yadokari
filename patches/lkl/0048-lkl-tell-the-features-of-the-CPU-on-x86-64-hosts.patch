@@ -1,0 +1,293 @@
+From c69957f95d3a1cd4b99da770eb115dcfc91a01e7 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:20:47 +0900
+Subject: [PATCH] lkl: tell the features of the CPU on x86-64 hosts
+
+Code with x86 paths, such as the SIMD code of OpenZFS, asks
+<asm/cpufeature.h> for the features of the CPU (boot_cpu_has(),
+cpu_feature_enabled(), static_cpu_has_bug() and X86_FEATURE_*). LKL on
+an x86-64 host runs on such a CPU, but had no such header.
+
+Add it for x86-64 hosts, with the numbers and the names of x86 for the
+words of CPUID that it fills (leaf 1 EDX and ECX, leaf 7 EBX and ECX,
+leaf 0xd:1 EAX), and fill boot_cpu_data.x86_capability with CPUID in
+setup_arch(). Set only what the code of LKL may use: LKL runs in the user
+mode of the host, so XSAVES (kernel mode only) is never set, and the
+AVX and AVX-512 features need their state enabled by the host in XCR0,
+as x86 clears them when the kernel does not enable the state. No bug is
+set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/include/asm/cpufeature.h | 110 ++++++++++++++++++++++++++++++
+ arch/lkl/kernel/Makefile          |   2 +-
+ arch/lkl/kernel/cpufeature.c      | 106 ++++++++++++++++++++++++++++
+ arch/lkl/kernel/setup.c           |   2 +
+ 4 files changed, 219 insertions(+), 1 deletion(-)
+ create mode 100644 arch/lkl/include/asm/cpufeature.h
+ create mode 100644 arch/lkl/kernel/cpufeature.c
+
+diff --git a/arch/lkl/include/asm/cpufeature.h b/arch/lkl/include/asm/cpufeature.h
+new file mode 100644
+index 000000000..8f7c31a62
+--- /dev/null
++++ b/arch/lkl/include/asm/cpufeature.h
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_CPUFEATURE_H
++#define _ASM_LKL_CPUFEATURE_H
++
++/*
++ * x86-64 hosts: the features of the CPU, for code with x86 paths (modules
++ * such as OpenZFS pick their SIMD code with these). The numbers and the
++ * names are those of x86 (arch/x86/include/asm/cpufeatures.h): word N of
++ * x86_capability is the CPUID register of that word on x86. Only what the
++ * code of LKL may use is set: features that the host enables in XCR0, and
++ * no instructions of the kernel mode of the CPU (XSAVES), as LKL runs in the
++ * user mode of the host.
++ */
++#if defined(__x86_64__)
++
++#include <linux/types.h>
++
++#define NCAPINTS	19	/* words of features */
++#define NBUGINTS	1	/* words of bugs */
++
++/* word 0: CPUID 0x00000001, EDX */
++#define X86_FEATURE_FPU		(0*32 + 0)
++#define X86_FEATURE_TSC		(0*32 + 4)
++#define X86_FEATURE_CX8		(0*32 + 8)
++#define X86_FEATURE_CMOV	(0*32 + 15)
++#define X86_FEATURE_CLFLUSH	(0*32 + 19)
++#define X86_FEATURE_MMX		(0*32 + 23)
++#define X86_FEATURE_FXSR	(0*32 + 24)
++#define X86_FEATURE_XMM		(0*32 + 25)
++#define X86_FEATURE_XMM2	(0*32 + 26)
++
++/* word 4: CPUID 0x00000001, ECX */
++#define X86_FEATURE_XMM3	(4*32 + 0)
++#define X86_FEATURE_PCLMULQDQ	(4*32 + 1)
++#define X86_FEATURE_SSSE3	(4*32 + 9)
++#define X86_FEATURE_FMA		(4*32 + 12)
++#define X86_FEATURE_CX16	(4*32 + 13)
++#define X86_FEATURE_XMM4_1	(4*32 + 19)
++#define X86_FEATURE_XMM4_2	(4*32 + 20)
++#define X86_FEATURE_MOVBE	(4*32 + 22)
++#define X86_FEATURE_POPCNT	(4*32 + 23)
++#define X86_FEATURE_AES		(4*32 + 25)
++#define X86_FEATURE_XSAVE	(4*32 + 26)
++#define X86_FEATURE_OSXSAVE	(4*32 + 27)
++#define X86_FEATURE_AVX		(4*32 + 28)
++#define X86_FEATURE_F16C	(4*32 + 29)
++#define X86_FEATURE_RDRAND	(4*32 + 30)
++
++/* word 9: CPUID 0x00000007:0, EBX */
++#define X86_FEATURE_BMI1	(9*32 + 3)
++#define X86_FEATURE_AVX2	(9*32 + 5)
++#define X86_FEATURE_BMI2	(9*32 + 8)
++#define X86_FEATURE_ERMS	(9*32 + 9)
++#define X86_FEATURE_AVX512F	(9*32 + 16)
++#define X86_FEATURE_AVX512DQ	(9*32 + 17)
++#define X86_FEATURE_RDSEED	(9*32 + 18)
++#define X86_FEATURE_ADX		(9*32 + 19)
++#define X86_FEATURE_AVX512IFMA	(9*32 + 21)
++#define X86_FEATURE_AVX512PF	(9*32 + 26)
++#define X86_FEATURE_AVX512ER	(9*32 + 27)
++#define X86_FEATURE_AVX512CD	(9*32 + 28)
++#define X86_FEATURE_SHA_NI	(9*32 + 29)
++#define X86_FEATURE_AVX512BW	(9*32 + 30)
++#define X86_FEATURE_AVX512VL	(9*32 + 31)
++
++/* word 10: CPUID 0x0000000d:1, EAX */
++#define X86_FEATURE_XSAVEOPT	(10*32 + 0)
++#define X86_FEATURE_XSAVEC	(10*32 + 1)
++#define X86_FEATURE_XGETBV1	(10*32 + 2)
++#define X86_FEATURE_XSAVES	(10*32 + 3)
++
++/* word 16: CPUID 0x00000007:0, ECX */
++#define X86_FEATURE_AVX512VBMI		(16*32 + 1)
++#define X86_FEATURE_AVX512_VBMI2	(16*32 + 6)
++#define X86_FEATURE_GFNI		(16*32 + 8)
++#define X86_FEATURE_VAES		(16*32 + 9)
++#define X86_FEATURE_VPCLMULQDQ		(16*32 + 10)
++#define X86_FEATURE_AVX512_VNNI		(16*32 + 11)
++#define X86_FEATURE_AVX512_BITALG	(16*32 + 12)
++#define X86_FEATURE_AVX512_VPOPCNTDQ	(16*32 + 14)
++
++/* bugs: none is set */
++#define X86_BUG(x)		(NCAPINTS*32 + (x))
++#define X86_BUG_FXSAVE_LEAK	X86_BUG(6)
++
++struct cpuinfo_x86 {
++	__u32 x86_capability[NCAPINTS + NBUGINTS];
++};
++
++extern struct cpuinfo_x86 boot_cpu_data;
++
++#define cpu_has(c, bit)							\
++	(!!((c)->x86_capability[(bit) / 32] & (1U << ((bit) % 32))))
++#define boot_cpu_has(bit)		cpu_has(&boot_cpu_data, bit)
++#define static_cpu_has(bit)		boot_cpu_has(bit)
++#define cpu_feature_enabled(bit)	boot_cpu_has(bit)
++#define boot_cpu_has_bug(bit)		boot_cpu_has(bit)
++#define static_cpu_has_bug(bit)		boot_cpu_has(bit)
++
++void lkl_cpu_features_init(void);
++
++#else
++
++static inline void lkl_cpu_features_init(void)
++{
++}
++
++#endif /* __x86_64__ */
++
++#endif /* _ASM_LKL_CPUFEATURE_H */
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 10fddc1c6..f7423afed 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -5,7 +5,7 @@ KASAN_SANITIZE_init.o := n
+ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o ptrace.o exec.o \
+-	syscalls_32.o cpu.o init.o stacktrace.o hostfile.o
++	syscalls_32.o cpu.o init.o stacktrace.o hostfile.o cpufeature.o
+ obj-$(CONFIG_SMP) += smp.o
+ obj-$(CONFIG_PROC_FS) += proc.o
+ obj-$(CONFIG_NET) += hostsock.o
+diff --git a/arch/lkl/kernel/cpufeature.c b/arch/lkl/kernel/cpufeature.c
+new file mode 100644
+index 000000000..aa4502f7d
+--- /dev/null
++++ b/arch/lkl/kernel/cpufeature.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * x86-64 hosts: read the features of the CPU with CPUID for
++ * <asm/cpufeature.h>.
++ */
++#include <linux/export.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/printk.h>
++#include <asm/cpufeature.h>
++
++#if defined(__x86_64__)
++
++struct cpuinfo_x86 boot_cpu_data;
++EXPORT_SYMBOL(boot_cpu_data);
++
++static void cpuid_count(u32 leaf, u32 sub, u32 *a, u32 *b, u32 *c, u32 *d)
++{
++	asm volatile("cpuid"
++		     : "=a" (*a), "=b" (*b), "=c" (*c), "=d" (*d)
++		     : "a" (leaf), "c" (sub));
++}
++
++static u64 xgetbv(u32 index)
++{
++	u32 lo, hi;
++
++	asm volatile("xgetbv" : "=a" (lo), "=d" (hi) : "c" (index));
++	return ((u64)hi << 32) | lo;
++}
++
++static void clear_feature(unsigned int bit)
++{
++	boot_cpu_data.x86_capability[bit / 32] &= ~(1U << (bit % 32));
++}
++
++/* the state components of XCR0 that the features need */
++#define XSTATE_SSE		0x2
++#define XSTATE_YMM		0x4
++#define XSTATE_AVX512		0xe0	/* opmask, ZMM_Hi256, Hi16_ZMM */
++
++void __init lkl_cpu_features_init(void)
++{
++	u32 *cap = boot_cpu_data.x86_capability;
++	u32 max, a, b, c, d;
++	u64 xcr0 = 0;
++	unsigned int i;
++	static const unsigned int ymm[] = {
++		X86_FEATURE_AVX, X86_FEATURE_AVX2, X86_FEATURE_FMA,
++		X86_FEATURE_F16C, X86_FEATURE_VAES, X86_FEATURE_VPCLMULQDQ,
++	};
++	static const unsigned int zmm[] = {
++		X86_FEATURE_AVX512F, X86_FEATURE_AVX512DQ,
++		X86_FEATURE_AVX512IFMA, X86_FEATURE_AVX512PF,
++		X86_FEATURE_AVX512ER, X86_FEATURE_AVX512CD,
++		X86_FEATURE_AVX512BW, X86_FEATURE_AVX512VL,
++		X86_FEATURE_AVX512VBMI, X86_FEATURE_AVX512_VBMI2,
++		X86_FEATURE_AVX512_VNNI, X86_FEATURE_AVX512_BITALG,
++		X86_FEATURE_AVX512_VPOPCNTDQ,
++	};
++
++	cpuid_count(0, 0, &max, &b, &c, &d);
++	if (max >= 1) {
++		cpuid_count(1, 0, &a, &b, &c, &d);
++		cap[0] = d;
++		cap[4] = c;
++	}
++	if (max >= 7) {
++		cpuid_count(7, 0, &a, &b, &c, &d);
++		cap[9] = b;
++		cap[16] = c;
++	}
++	if (max >= 0xd) {
++		cpuid_count(0xd, 1, &a, &b, &c, &d);
++		cap[10] = a;
++	}
++
++	/* the kernel mode of the CPU only */
++	clear_feature(X86_FEATURE_XSAVES);
++
++	if (boot_cpu_has(X86_FEATURE_OSXSAVE))
++		xcr0 = xgetbv(0);
++	else
++		clear_feature(X86_FEATURE_XSAVE);
++	if (!boot_cpu_has(X86_FEATURE_XSAVE)) {
++		clear_feature(X86_FEATURE_XSAVEOPT);
++		clear_feature(X86_FEATURE_XSAVEC);
++		clear_feature(X86_FEATURE_XGETBV1);
++	}
++	if ((xcr0 & (XSTATE_SSE | XSTATE_YMM)) != (XSTATE_SSE | XSTATE_YMM)) {
++		for (i = 0; i < ARRAY_SIZE(ymm); i++)
++			clear_feature(ymm[i]);
++	}
++	if ((xcr0 & (XSTATE_SSE | XSTATE_YMM | XSTATE_AVX512)) !=
++	    (XSTATE_SSE | XSTATE_YMM | XSTATE_AVX512)) {
++		for (i = 0; i < ARRAY_SIZE(zmm); i++)
++			clear_feature(zmm[i]);
++	}
++
++	pr_info("x86 features: avx2 %d, avx512f %d, aes %d, sha_ni %d, xsave %d\n",
++		boot_cpu_has(X86_FEATURE_AVX2), boot_cpu_has(X86_FEATURE_AVX512F),
++		boot_cpu_has(X86_FEATURE_AES), boot_cpu_has(X86_FEATURE_SHA_NI),
++		boot_cpu_has(X86_FEATURE_XSAVE));
++}
++
++#endif /* __x86_64__ */
+diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
+index dd861965b..8b4caf24f 100644
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -13,6 +13,7 @@
+ #include <asm/setup.h>
+ #include <asm/syscalls.h>
+ #include <asm/cpu.h>
++#include <asm/cpufeature.h>
+ #include <linux/screen_info.h>
+ 
+ struct lkl_host_operations *lkl_ops;
+@@ -43,6 +44,7 @@ void __init setup_arch(char **cl)
+ {
+ 	*cl = cmd_line;
+ 	panic_blink = lkl_panic_blink;
++	lkl_cpu_features_init();
+ 	parse_early_param();
+ #ifdef CONFIG_SMP
+ 	{
+-- 
+2.53.0
+

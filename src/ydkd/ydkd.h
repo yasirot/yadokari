@@ -56,6 +56,14 @@ struct server {
 	HANDLE fx_evt;             /* プロセスをまたぐ futex で起こされたとき鳴る (shm.c) */
 	void *fxw;                 /* その待ち (並んでいる間) */
 	volatile int host_wait;    /* 要求の処理の中で、LKL の外で眠っている (プロセスをまたぐ futex。/proc の状態と負荷) */
+	/* ptrace (server.c の ptrace_state): idle_stop は syscall の外のシグナルを取り出す間 ydkproc を止めている (レジスタは
+	 * スレッドの CONTEXT)。auxv_done は今のプログラムの auxv を LKL に入れた (execve で下ろす) */
+	volatile int idle_stop;
+	int auxv_done;
+	/* fork の後で親を止める PTRACE_EVENT_FORK / VFORK (LKL_PTRACE_REPORT_*。0 なら無い) と子の tid。LKP_REQ_FORK で決め、
+	 * 子の ydkproc ができた FORK_DONE で止める */
+	int fork_report;
+	long fork_report_tid;
 	/*
 	 * vfork の子 (CLONE_VM | CLONE_VFORK) を、親の ydkproc の中のスレッドで動かしている (server.c の do_fork_done)。
 	 * proc は親のプロセスの複製なので、終わらせたり終わるのを待ったりしない (親ごと終わる)。vthread はそのスレッドで、

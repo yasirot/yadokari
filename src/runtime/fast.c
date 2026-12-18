@@ -23,6 +23,8 @@
 #include <windows.h>
 #include <string.h>
 #include <cpuid.h>
+#include <lkl.h>
+#include <lkl_host.h>
 #include "runtime.h"
 
 int lkr_nofast;
@@ -171,6 +173,12 @@ i64 lkr_fast_syscall(u64 nr, i64 *args, const u8 *xsave)
 		args[9] = 2;
 		return (i64)nr;
 	}
+	if (__builtin_expect(lk_ptrace_flags() & LKL_PTRACE_TRACED, 0)) {
+		/* トレースされていれば int3 の経路でやり直す。トレーサーが止まっている間にレジスタを全部読み書きでき (CONTEXT)、
+		 * 書き換えたものが戻るときに効く */
+		args[9] = 2;
+		return (i64)nr;
+	}
 	/* スレッドの clone と新しいスタックを指定した clone は、子のレジスタを CONTEXT から作る。int3 の経路で
 	 * やり直すと、Windows が例外の記録を Linux のスタックに積む。Go の LockOSThread などはゴルーチンの
 	 * スタックの上からスレッドを作り、はみ出した記録を直前に確保した新しいスレッドのスタックが上書きした */
@@ -185,7 +193,10 @@ i64 lkr_fast_syscall(u64 nr, i64 *args, const u8 *xsave)
 	lkr_cur->sys_rsp = (u64)args[11];
 	mem_stack_check(lkr_cur, (u64)args[11]);
 	lkr_cur->sys_ip = (u64)args[10]; /* 戻り先 = syscall 命令の次 (seccomp)。TRAP の SIGSYS は lkr_fast_sigtrap で配送する */
+	/* 止まっている間のレジスタ (syscall の中のタスクに後から付けたトレーサーが読む。読むだけ) */
+	lk_ptrace_publish(args, LK_REGS_FAST);
 	i64 r = sys_call(nr, args);
+	lk_ptrace_publish(NULL, 0);
 	if (built) {
 		lkr_cur->ctx = NULL;
 		/* 新しいスタックを指定した fork の子: do_clone が ctx.Rsp を newsp にした */
@@ -194,7 +205,9 @@ i64 lkr_fast_syscall(u64 nr, i64 *args, const u8 *xsave)
 	}
 	if (lkr_verbose >= 2)
 		lkr_log("  = %lld (fast)", (long long)r);
-	args[9] = sig_actionable();
+	/* 配るシグナルがあるか、トレーサーが PTRACE_SINGLESTEP で続けた (syscall の中で付けられた): 戻るところで
+	 * lkr_fast_sigtrap に入る (trap.c が単一ステップのトラップを報告する) */
+	args[9] = sig_actionable() || (lk_ptrace_flags() & LKL_PTRACE_STEP);
 	/* 待ちが入るとコンテキストスイッチで FS base が消えているので入れ直す */
 	u64 fs = trap_get_fsbase();
 	if (fs)

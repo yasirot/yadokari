@@ -1,0 +1,179 @@
+From 94178fea53043fe39d96ce3eee334d7ea89107d1 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:37:15 +0900
+Subject: [PATCH] lkl: give modules a GOT
+
+Modules for LKL on x86-64 are built with -fpie and hidden visibility, so
+that they reach the kernel and themselves RIP-relative from wherever the
+host puts them. A symbol that the source declares with default visibility
+(OpenZFS does so for its interfaces shared with user space) is still
+reached through the GOT where its address is taken, with the
+R_X86_64_GOTPCREL, GOTPCRELX and REX_GOTPCRELX relocations, which the
+module loader did not know.
+
+Give each module a GOT, as arm64 and riscv do for their PLT and GOT: the
+module linker script puts an empty .got section in every module,
+module_frob_arch_sections() counts the GOT relocations and sizes the
+section to one slot each, and apply_relocate_add() fills a slot with the
+address of the symbol and points the relocation to it. The section is in
+the memory of the module, within reach of the 32-bit PC-relative
+relocations, and is freed with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Kconfig                  |  1 +
+ arch/lkl/include/asm/module.h     | 16 +++++++
+ arch/lkl/include/asm/module.lds.h |  5 +++
+ arch/lkl/kernel/module.c          | 75 +++++++++++++++++++++++++++++++
+ 4 files changed, 97 insertions(+)
+ create mode 100644 arch/lkl/include/asm/module.h
+ create mode 100644 arch/lkl/include/asm/module.lds.h
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 70ee6e47b..76c603d84 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -23,6 +23,7 @@ config LKL
+ 	select TRACING
+ 	select MODULES_USE_ELF_RELA
+ 	select ARCH_HAS_MODULE_IMAGE_ALLOC
++	select HAVE_MOD_ARCH_SPECIFIC if MODULES
+ 	select HAVE_EFFICIENT_UNALIGNED_ACCESS if OUTPUT_FORMAT = "pe-x86-64" || OUTPUT_FORMAT = "elf64-x86-64" || OUTPUT_FORMAT = "elf32-i386"
+ 
+ config LKL_FUZZING
+diff --git a/arch/lkl/include/asm/module.h b/arch/lkl/include/asm/module.h
+new file mode 100644
+index 000000000..c8f1ff1f8
+--- /dev/null
++++ b/arch/lkl/include/asm/module.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_MODULE_H
++#define _ASM_LKL_MODULE_H
++
++#include <asm-generic/module.h>
++
++#ifdef CONFIG_HAVE_MOD_ARCH_SPECIFIC
++/* The GOT of a module, in its .got section (arch/lkl/kernel/module.c) */
++struct mod_arch_specific {
++	unsigned int got_sec;
++	unsigned int got_used;
++	unsigned int got_max;
++};
++#endif
++
++#endif /* _ASM_LKL_MODULE_H */
+diff --git a/arch/lkl/include/asm/module.lds.h b/arch/lkl/include/asm/module.lds.h
+new file mode 100644
+index 000000000..2bc60fb62
+--- /dev/null
++++ b/arch/lkl/include/asm/module.lds.h
+@@ -0,0 +1,5 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* The GOT, which the module loader sizes and fills (arch/lkl/kernel/module.c) */
++SECTIONS {
++	.got 0 : { BYTE(0) }
++}
+diff --git a/arch/lkl/kernel/module.c b/arch/lkl/kernel/module.c
+index 658e8cc02..2379c125b 100644
+--- a/arch/lkl/kernel/module.c
++++ b/arch/lkl/kernel/module.c
+@@ -32,6 +32,9 @@ EXPORT_SYMBOL(___chkstk_ms);
+ #define R_X86_64_32	10
+ #define R_X86_64_32S	11
+ #define R_X86_64_PC64	24
++#define R_X86_64_GOTPCREL	9
++#define R_X86_64_GOTPCRELX	41
++#define R_X86_64_REX_GOTPCRELX	42
+ 
+ void *execmem_alloc(enum execmem_type type, size_t size)
+ {
+@@ -66,6 +69,59 @@ void module_image_free(void *image)
+ 		lkl_ops->mem_free(image);
+ }
+ 
++static bool is_got_reloc(unsigned int type)
++{
++	return type == R_X86_64_GOTPCREL || type == R_X86_64_GOTPCRELX ||
++	       type == R_X86_64_REX_GOTPCRELX;
++}
++
++/*
++ * Modules are built with -fpie and hidden visibility, so that they reach
++ * the kernel and themselves RIP-relative. A symbol that the source declares
++ * with default visibility is still reached through the GOT where its address
++ * is taken. The module loader of x86 has no GOT, as its modules are not PIE:
++ * give each module one, in the .got section that the module linker script
++ * (asm/module.lds.h) puts in it, with a slot per such relocation. The
++ * section is in the memory of the module, within reach of the 32-bit
++ * PC-relative relocations, and is freed with it.
++ */
++int module_frob_arch_sections(Elf_Ehdr *hdr, Elf_Shdr *sechdrs,
++			      char *secstrings, struct module *mod)
++{
++	Elf_Shdr *got = NULL;
++	unsigned int i, j, n = 0;
++
++	for (i = 1; i < hdr->e_shnum; i++) {
++		Elf_Shdr *s = &sechdrs[i];
++		Elf64_Rela *rel = (void *)hdr + s->sh_offset;
++
++		if (!strcmp(secstrings + s->sh_name, ".got")) {
++			got = s;
++			mod->arch.got_sec = i;
++			continue;
++		}
++		if (s->sh_type != SHT_RELA ||
++		    !(sechdrs[s->sh_info].sh_flags & SHF_ALLOC))
++			continue;
++		for (j = 0; j < s->sh_size / sizeof(*rel); j++)
++			if (is_got_reloc(ELF64_R_TYPE(rel[j].r_info)))
++				n++;
++	}
++	mod->arch.got_used = 0;
++	mod->arch.got_max = n;
++	if (!got) {
++		if (!n)
++			return 0;
++		pr_err("%s: GOT relocations but no .got section\n", mod->name);
++		return -ENOEXEC;
++	}
++	got->sh_type = SHT_NOBITS;
++	got->sh_flags = SHF_ALLOC | SHF_WRITE;
++	got->sh_addralign = sizeof(u64);
++	got->sh_size = n * sizeof(u64);
++	return 0;
++}
++
+ int apply_relocate_add(Elf64_Shdr *sechdrs, const char *strtab,
+ 		       unsigned int symindex, unsigned int relsec,
+ 		       struct module *me)
+@@ -112,6 +168,25 @@ int apply_relocate_add(Elf64_Shdr *sechdrs, const char *strtab,
+ 			val -= (u64)loc;
+ 			memcpy(loc, &val, 8);
+ 			break;
++		case R_X86_64_GOTPCREL:
++		case R_X86_64_GOTPCRELX:
++		case R_X86_64_REX_GOTPCRELX: {
++			u64 *slot;
++
++			if (me->arch.got_used >= me->arch.got_max) {
++				pr_err("%s: GOT overflow\n", me->name);
++				return -ENOEXEC;
++			}
++			slot = (u64 *)sechdrs[me->arch.got_sec].sh_addr +
++			       me->arch.got_used++;
++			*slot = sym->st_value;
++			val = (u64)slot + rel[i].r_addend - (u64)loc;
++			if ((s64)val != (s32)val)
++				goto overflow;
++			v32 = val;
++			memcpy(loc, &v32, 4);
++			break;
++		}
+ 		default:
+ 			pr_err("%s: unknown relocation %u for %s\n", me->name,
+ 			       type, strtab + sym->st_name);
+-- 
+2.53.0
+

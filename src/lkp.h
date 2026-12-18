@@ -73,11 +73,20 @@ struct lkp_slot {
 	                           複製された ydkproc が残っていれば、これを見て自分を終わらせる (resp も鳴らす) */
 	uint32_t sc_len;        /* execve の前のプログラムの seccomp のフィルタ (src/runtime/seccomp.c の sc_exec_put の形) の長さ。
 	                           データ部の開始情報の後ろ (start_len を 8 の倍数に切り上げた位置) にある。0 なら無い */
+	int64_t exec_report;    /* トレースされたタスクの execve: 前の tid + 1 (0 なら無い)。新しい ydkproc がプログラムを読み込み、
+	                           最初のスタックを積んでから LKP_REQ_PTRACE (LKL_PTRACE_REPORT_EXEC) で報告する */
 
 	/* ydkproc が書く。ydkd が /proc の CPU 時間と状態に使う (ydkproc は信用できないので、このタスクの値にだけ使い、
 	 * wtid はこのスロットの ydkproc のスレッドであることを確かめる) */
 	_Alignas(64) uint32_t wtid; /* この Linux のスレッドを動かす Windows のスレッドの id */
 	uint32_t native_wait;   /* LKL の外で眠っている (futex など) */
+	/* ptrace (ydkd の ptrace_state。patches/lkl/0051): このスレッドが要求の応答を待つ間の Linux のレジスタのありか
+	 * (ydkproc の番地)。下のビットが 0 なら CONTEXT (int3 の経路の syscall、例外、execve の報告)、1 なら速い経路の
+	 * lkr_fast_entry が積んだレジスタ (fast.c の build_ctx の形。args の番地 | 1)。0 なら無い。regs_fs はその時の
+	 * FS base。auxv_at は最初のスタックに積んだ auxv の写し (start.c の lkr_auxv。/proc/<pid>/auxv) */
+	uint64_t regs_at;
+	uint64_t regs_fs;
+	uint64_t auxv_at;
 
 	/* シグナル。sigmask は ydkproc が書く (LKL のタスクのマスクと同じにしてある)。
 	 * キューは ydkd が LKL のタスクから取り出したシグナルで、ydkd が書いて sig_head を進め、
@@ -127,7 +136,8 @@ struct lkp_start {
 /* LKP_REQ_SIGEXIT: シグナル args[0] で死ぬ (既定の動作が終了のシグナルを ydkproc が受けたとき)。
  * 応答は来ない (ydkd が ydkproc を終わらせる)。args[1] が 1 なら例外の道からで、args[2] と args[3] は siginfo の si_code と
  * 番地。トレースされていなければ 1 を返し (ydkproc は args[1] を 0 にして送り直す)、トレースされていてトレーサーが
- * シグナルを消すか替えたら 0 を返す (ydkproc は続ける) */
+ * シグナルを消すか替えたら 0 を返す (ydkproc は続ける)。args[1] が 2 なら、トレースされたタスクのハンドラのある例外の
+ * シグナル: 処理方法は変えずに送り、トレーサーに止まった後で配送するシグナルをキューに入れて 0 を返す (ydkproc が配送する) */
 #define LKP_REQ_SIGEXIT (-4)
 /* LKP_REQ_CLONE_THREAD: 同じプロセスのスレッドのタスクとスロットを作る
  * (host_task_clone(呼んだスレッド, CLONE_THREAD|CLONE_SIGHAND|CLONE_FILES|CLONE_FS))。データ部に
@@ -170,7 +180,9 @@ struct lkp_tmpl {
 
 /* LKP_REQ_PTRACE: syscall の入口 (args[0] = LKL_PTRACE_REPORT_ENTRY) / 出口 (EXIT) の報告。データ部に
  * x86-64 の struct user_regs_struct (216 バイト) を置く。ydkd は host_task_ptrace (patches/lkl/0008) を呼び
- * (トレーサーが続けるまで止まる)、トレーサーが書き換えたレジスタをデータ部に戻して、LKL_PTRACE_* を返す */
+ * (トレーサーが続けるまで止まる)、トレーサーが書き換えたレジスタをデータ部に戻して、LKL_PTRACE_* を返す。
+ * args[0] = LKL_PTRACE_REPORT_EXEC は execve の後の最初の停止 (スロットの exec_report が立っているときだけ)。レジスタは
+ * regs_at の CONTEXT で、トレーサーが書き換えたらそこに入っている */
 #define LKP_REQ_PTRACE (-9)
 
 /* LKP_REQ_SCAN: 走査の結果のキャッシュ。args[0] = 1 (fd で取る) / 2 (fd で入れる) / 3 (同一性で取る) /
@@ -211,6 +223,12 @@ struct lkp_tmpl {
  * ydkd は CAP_SYS_ADMIN で入れたことを覚え (args[0] が 1 なら TSYNC で、同じプロセスのスレッドの全部に)、そのフィルタを
  * 権限が上がる execve にも渡す。フィルタは ydkproc の中にあって偽れるので、ydkd が見たものだけを信じる */
 #define LKP_REQ_SECCOMP (-14)
+/*
+ * 詰め替え表に無い ioctl (外部モジュールのドライバなど)。args は ioctl の (fd, cmd, arg) で、arg は ydkproc の番地のまま。
+ * 引数の形はドライバしか知らないので、ydkd はその間だけカーネルのユーザーメモリの読み書きを ydkproc のメモリに向ける
+ * (server.c の user_copy。patches/lkl/0050)
+ */
+#define LKP_REQ_IOCTL_DIRECT (-15)
 
 struct lkp_dbgfault {
 	uint64_t magic;                 /* LKP_DBGFAULT_MAGIC */

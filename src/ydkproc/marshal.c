@@ -1798,14 +1798,12 @@ static i64 marshal_one(long nr, i64 *orig)
 		}
 		spec[2] = ioctl_spec((u32)orig[1]);
 		if (spec[2] == ~0u) {
-			/* 知らない命令。Linux は fd が無効か O_PATH なら命令より先に EBADF */
-			i64 fa[6] = {orig[0], 3 /* F_GETFL */, 0, 0, 0, 0};
-			if ((r = rpc_call(__lkl__NR_fcntl, fa)) < 0)
-				return r;
-			if (r & 010000000 /* O_PATH */)
-				return E(9 /* EBADF */);
-			unknown("ioctl", 512, (u32)orig[1]);
-			return E(LX_ENOTTY);
+			/* 詰め替え表に無い命令 (外部モジュールのドライバなど。OpenZFS の /dev/zfs は zfs_cmd_t の中にさらに
+			 * バッファのポインタがある)。引数の形はドライバしか知らないので写さず、番地のまま渡してカーネルに
+			 * ydkproc のメモリを読み書きさせる (src/lkp.h の LKP_REQ_IOCTL_DIRECT)。知らない命令の ENOTTY や、
+			 * 無効な fd と O_PATH の EBADF もカーネルが返す */
+			i64 da[6] = {orig[0], orig[1], orig[2], 0, 0, 0};
+			return rpc_call(LKP_REQ_IOCTL_DIRECT, da);
 		}
 		break;
 	case SP_FCNTL:

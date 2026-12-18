@@ -14,7 +14,9 @@ CCWRAP=$WORK/bin/lkl-cc
 mkdir -p "$WORK/bin" "$OUT"
 # CRLF を除いてコピーし、実行可能にする
 tr -d '\r' < "$ROOT/tools/build/lkl-cc" > "$CCWRAP"
-chmod +x "$CCWRAP"
+# モジュールのコンパイラ (lkl-cc が -DMODULE のときに呼ぶ。カーネルの木の中では scripts/mod の empty.o)
+tr -d '\r' < "$ROOT/tools/build/lkl-mcc" > "$WORK/bin/lkl-mcc"
+chmod +x "$CCWRAP" "$WORK/bin/lkl-mcc"
 # Makefile.clang は `which x86_64-w64-mingw32-elfedit` のディレクトリを clang の --prefix にする。
 # そこに as の前段 (tools/build/mingw-as) を置き、PATH の先頭に足す
 ASDIR=$WORK/bin/as-wrap

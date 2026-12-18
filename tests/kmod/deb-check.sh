@@ -2,7 +2,7 @@
 # ydkd の中で root で動かす (apt の使える Ubuntu のイメージ): linux-headers の .deb (tools/build/lkl-extmod.sh) を入れ、
 # DKMS の autoinstall、make M=、check.sh、空きが細切れのときの insmod (パッチ 0030)、purge を確かめる。
 #   ydkd.exe --no-tty --no-gpu <イメージ> /bin/sh /mnt/<ドライブ>/.../tests/kmod/deb-check.sh /mnt/.../linux-headers-<版>_amd64.deb
-# clang、make、dkms、busybox-static が無ければ apt で入れる (ネットワークが要る)。イメージに DKMS の kmod_hello を残さない
+# gcc、make、dkms、busybox-static が無ければ apt で入れる (ネットワークが要る)。イメージに DKMS の kmod_hello を残さない
 DEB=${1:?linux-headers-*_amd64.deb のパス}
 T=$(cd "$(dirname "$0")" && pwd)
 R=$(uname -r)
@@ -10,11 +10,11 @@ export DEBIAN_FRONTEND=noninteractive
 fail=0
 ng() { echo "NG: $*"; fail=1; }
 case $DEB in */linux-headers-${R}_amd64.deb) ;; *) echo "エラー: $DEB は動いているカーネル ($R) のものではありません" >&2; exit 1 ;; esac
-for p in clang make dkms busybox; do
+for p in gcc make dkms busybox; do
 	command -v $p >/dev/null || need=1
 done
 if [ "${need:-0}" = 1 ]; then
-	apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends clang make dkms kmod binutils busybox-static \
+	apt-get update -q >/dev/null && apt-get install -y -q --no-install-recommends gcc libc6-dev make dkms kmod binutils busybox-static \
 		>/tmp/kmod-apt.log 2>&1 || { tail -20 /tmp/kmod-apt.log; exit 1; }
 fi
 H=$(mktemp -d)
@@ -37,10 +37,11 @@ else
 	ng "modprobe"
 fi
 
-# make M= (ARCH などを渡さない)。出てよい警告は、カーネルと違う clang のものだけ
+# make M= (ARCH などを渡さない)。出てよい警告は、カーネルの設定を評価した gcc と違う版のものだけ
 make -C "/lib/modules/$R/build" M="$H" >/tmp/kmod-make.log 2>&1 || { tail -20 /tmp/kmod-make.log; ng "make M="; }
 grep 'warning:' /tmp/kmod-make.log | grep -v 'the compiler differs' && ng "make M= の警告"
-[ "$(modinfo -F vermagic "$H/kmod_hello.ko")" = "$R mod_unload " ] || ng "vermagic"
+smp=; grep -q '^CONFIG_SMP=y' "/lib/modules/$R/build/.config" && smp='SMP '
+[ "$(modinfo -F vermagic "$H/kmod_hello.ko")" = "$R ${smp}mod_unload " ] || ng "vermagic"
 sh "$T/check.sh" "$H/kmod_hello.ko" >/dev/null || ng "check.sh"
 
 # ページキャッシュで空きを細切れにしてから読む: kmod は finit_module、busybox は init_module。0030 の前は、order 6 (hello の

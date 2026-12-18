@@ -48,6 +48,13 @@ static long long S(long nr, long long a, long long b, long long c, long long d)
  */
 static __thread int ur_on;
 static __thread unsigned long long ur_lo, ur_hi;
+/*
+ * ydkproc の番地のまま渡した ioctl (LKP_REQ_IOCTL_DIRECT) の間の ydkproc のプロセス。カーネルのユーザーメモリの読み書きは
+ * user_copy (lkl_host_ops.user_copy。patches/lkl/0050) がこのプロセスのメモリに対して行う
+ */
+static __thread HANDLE ur_proc;
+static int user_copy(void *kaddr, unsigned long long uaddr, unsigned long long len, int write,
+		     unsigned long long *left);
 
 static int user_range(unsigned long long *start, unsigned long long *end)
 {
@@ -58,20 +65,28 @@ static int user_range(unsigned long long *start, unsigned long long *end)
 	return 1;
 }
 
-static long long client_syscall(struct server *s, long nr, long long *a)
+/* direct: ポインタは ydkproc の番地のまま (LKP_REQ_IOCTL_DIRECT)。ユーザー空間の全体を許し、読み書きは user_copy が行う */
+static long long client_syscall(struct server *s, long nr, long long *a, int direct)
 {
-	ur_lo = (unsigned long long)(uintptr_t)lkp_data(s->sh);
-	ur_hi = ur_lo + LKP_DATA_SIZE;
+	if (direct) {
+		ur_lo = 0x1000;
+		ur_hi = 0x800000000000ull;
+		ur_proc = s->proc;
+	} else {
+		ur_lo = (unsigned long long)(uintptr_t)lkp_data(s->sh);
+		ur_hi = ur_lo + LKP_DATA_SIZE;
+	}
 	ur_on = 1;
 	long long r = lkl_syscall(nr, a);
 	ur_on = 0;
+	ur_proc = NULL;
 	return r;
 }
 
 static long long SC(struct server *s, long nr, long long a, long long b, long long c, long long d)
 {
 	long long p[6] = {a, b, c, d, 0, 0};
-	return client_syscall(s, nr, p);
+	return client_syscall(s, nr, p, 0);
 }
 
 /*
@@ -151,6 +166,7 @@ static void reset_handlers(void);
 static void kill_siblings(struct server *s);
 static void take_leader(struct server *s);
 static int ptrace_access(int pid, unsigned long long addr, void *buf, unsigned long long len, int write);
+static int ptrace_state(int tid, struct lkl_ptrace_state *st, int write);
 static int task_cmdline(int pid, char *buf, int size);
 static void signal_wake_up(int pid);
 static int task_state(int pid);
@@ -258,8 +274,10 @@ void server_init(HANDLE j)
 			"sandbox = false と書いてください。docs/security.md)");
 	}
 	lkl_host_ops.ptrace_access = ptrace_access;
+	lkl_host_ops.ptrace_state = ptrace_state;
 	lkl_host_ops.task_cmdline = task_cmdline;
 	lkl_host_ops.user_range = user_range;
+	lkl_host_ops.user_copy = user_copy;
 	lkl_host_ops.signal_wake_up = signal_wake_up;
 	lkl_host_ops.task_state = task_state;
 	lkl_host_ops.task_nr_running = task_nr_running;
@@ -644,6 +662,28 @@ static SIZE_T access_pages(HANDLE h, unsigned long long addr, unsigned char *buf
 }
 
 /*
+ * カーネルのユーザーメモリの読み書き (lkl_host_ops.user_copy。patches/lkl/0050)。ydkproc の番地のまま渡した ioctl の
+ * 間だけ、ydkproc のメモリを読み書きする。それ以外 (ydkproc が引数を受け渡し領域に写した syscall と、ydkd 自身の
+ * 呼び出し) は -1 で、カーネルがその場で読み書きする。予約だけのページ (遅延コミット) は ptrace と同じく扱う
+ */
+static int user_copy(void *kaddr, unsigned long long uaddr, unsigned long long len, int write,
+		     unsigned long long *left)
+{
+	HANDLE h = ur_proc;
+	if (!h)
+		return -1;
+	SIZE_T n = 0;
+	BOOL ok = !len || (write ? WriteProcessMemory(h, (void *)uaddr, kaddr, len, &n)
+				 : ReadProcessMemory(h, (void *)uaddr, kaddr, len, &n));
+	if (!len)
+		n = 0;
+	else if (!ok)
+		n = access_pages(h, uaddr, kaddr, len, write);
+	*left = len - n;
+	return 0;
+}
+
+/*
  * ptrace のメモリの読み書き (lkl_host_ops.ptrace_access。patches/lkl/0008)。LKL のカーネルの中 (トレーサーの
  * サーバースレッド) から呼ばれるので、LKL は呼ばない。pid のプロセスの ydkproc のメモリを読み書きする
  */
@@ -696,6 +736,192 @@ static int ptrace_access(int pid, unsigned long long addr, void *buf, unsigned l
 		ok = TRUE; /* 予約だけのページを含んでいた (遅延コミット) */
 	CloseHandle(h);
 	return ok ? (int)n : -5;
+}
+
+/*
+ * トレーサーに止まっているタスクのレジスタ (lkl_host_ops.ptrace_state。patches/lkl/0051)。LKL のカーネルの中 (トレーサーの
+ * サーバースレッド) から呼ばれるので、LKL は呼ばない。止まっている間、レジスタは ydkproc が持っている:
+ * - ydkproc のスレッドが要求の応答を待っている (syscall、例外、execve の報告): スロットの regs_at が指す CONTEXT か、
+ *   速い経路の syscall が積んだレジスタ (読むだけ)
+ * - syscall の外 (Linux のコードを実行中) のシグナルを取り出す間: ydkproc を止めてあり (sig_fetch の idle)、スレッドの CONTEXT
+ * レジスタの並びは x86-64 の struct user_regs_struct (FP は FXSAVE の形で、CONTEXT の FltSave と同じ)
+ */
+enum { UR_R15, UR_R14, UR_R13, UR_R12, UR_RBP, UR_RBX, UR_R11, UR_R10, UR_R9, UR_R8, UR_RAX, UR_RCX, UR_RDX, UR_RSI,
+       UR_RDI, UR_ORIG_RAX, UR_RIP, UR_CS, UR_EFLAGS, UR_RSP, UR_SS, UR_FS_BASE, UR_GS_BASE, UR_DS, UR_ES, UR_FS, UR_GS };
+#define REGS_AT_FAST 1ull    /* regs_at の印: 速い経路のレジスタ */
+#define REGS_AT_SYSCALL 2ull /* regs_at の印: syscall の中の CONTEXT (Rip は syscall 命令、Rax は番号) */
+
+static void ctx_to_state(const CONTEXT *c, int in_sys, u64 fs, struct lkl_ptrace_state *st)
+{
+	u64 *r = st->regs;
+	memset(st, 0, sizeof *st);
+	r[UR_R15] = c->R15, r[UR_R14] = c->R14, r[UR_R13] = c->R13, r[UR_R12] = c->R12;
+	r[UR_RBP] = c->Rbp, r[UR_RBX] = c->Rbx, r[UR_R11] = c->R11, r[UR_R10] = c->R10;
+	r[UR_R9] = c->R9, r[UR_R8] = c->R8, r[UR_RAX] = c->Rax, r[UR_RCX] = c->Rcx;
+	r[UR_RDX] = c->Rdx, r[UR_RSI] = c->Rsi, r[UR_RDI] = c->Rdi;
+	r[UR_ORIG_RAX] = (u64)-1;
+	r[UR_RIP] = c->Rip, r[UR_EFLAGS] = c->EFlags, r[UR_RSP] = c->Rsp;
+	if (in_sys) {
+		/* Linux で syscall の中で止まったタスクと同じ見え方 (rip は syscall 命令の次、orig_rax は番号) */
+		r[UR_ORIG_RAX] = c->Rax;
+		r[UR_RAX] = (u64)-LX_ENOSYS;
+		r[UR_RIP] = c->Rip + 2;
+	}
+	r[UR_CS] = 0x33, r[UR_SS] = 0x2b, r[UR_FS_BASE] = fs;
+	memcpy(st->fpregs, &c->FltSave, sizeof st->fpregs);
+}
+
+static void ctx_from_state(CONTEXT *c, int in_sys, const struct lkl_ptrace_state *st)
+{
+	const u64 *r = st->regs;
+	c->R15 = r[UR_R15], c->R14 = r[UR_R14], c->R13 = r[UR_R13], c->R12 = r[UR_R12];
+	c->Rbp = r[UR_RBP], c->Rbx = r[UR_RBX], c->R11 = r[UR_R11], c->R10 = r[UR_R10];
+	c->R9 = r[UR_R9], c->R8 = r[UR_R8], c->Rcx = r[UR_RCX];
+	c->Rdx = r[UR_RDX], c->Rsi = r[UR_RSI], c->Rdi = r[UR_RDI];
+	c->Rsp = r[UR_RSP];
+	/* 書き換えられないフラグ (IOPL など) は今のまま。TF (シングルステップ) と RF も受け取らない (後で) */
+	c->EFlags = (c->EFlags & ~0xcd5u) | ((DWORD)r[UR_EFLAGS] & 0xcd5u);
+	if (in_sys) {
+		c->Rip = r[UR_RIP] - 2;
+		c->Rax = r[UR_ORIG_RAX];
+	} else {
+		c->Rip = r[UR_RIP];
+		c->Rax = r[UR_RAX];
+	}
+	memcpy(&c->FltSave, st->fpregs, sizeof st->fpregs);
+	c->MxCsr = c->FltSave.MxCsr;
+}
+
+/*
+ * まだ動き出していない子 (fork / clone の後、ydkproc が動かす前に自動で付けられて止まったもの) のレジスタ: clone を呼んで
+ * 応答を待っている親の CONTEXT を元に、Linux の子の最初の状態にする (rax は 0、rip は syscall 命令の次。スタックと TLS は
+ * clone / clone3 の引数のもの)。gdb は新しいスレッドの fs_base から libthread_db でスレッドを調べる (0 だと落ちた)
+ */
+static int child_regs(HANDLE h, u64 at, u64 fs, struct lkl_ptrace_state *st)
+{
+	CONTEXT c;
+	SIZE_T n = 0;
+	if (!(at & REGS_AT_SYSCALL) || !ReadProcessMemory(h, (void *)(at & ~3ull), &c, sizeof c, &n) || n != sizeof c)
+		return -5;
+	u64 nr = c.Rax, flags = c.Rdi, sp = 0;
+	if (nr == 56) { /* clone(flags, newsp, ptid, ctid, tls) */
+		sp = c.Rsi;
+		if (flags & 0x80000 /* CLONE_SETTLS */)
+			fs = c.R8;
+	} else if (nr == 435) { /* clone3(struct clone_args *, size) */
+		u64 ca[8] = {0}; /* flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls */
+		if (!ReadProcessMemory(h, (void *)c.Rdi, ca, sizeof ca, &n) || n != sizeof ca)
+			return -5;
+		flags = ca[0];
+		if (ca[5])
+			sp = ca[5] + ca[6];
+		if (flags & 0x80000)
+			fs = ca[7];
+	} else if (nr != 57 && nr != 58) { /* fork、vfork */
+		return -5;
+	}
+	ctx_to_state(&c, 1, fs, st);
+	st->regs[UR_RAX] = 0;
+	if (sp)
+		st->regs[UR_RSP] = sp;
+	return 0;
+}
+
+static int ptrace_state(int tid, struct lkl_ptrace_state *st, int write)
+{
+	HANDLE h = NULL;
+	u64 at = 0, fs = 0;
+	DWORD wtid = 0;
+	int idle = 0, unstarted = 0;
+	long from = 0;
+	AcquireSRWLockShared(&slot_lock);
+	for (unsigned i = 0; i < slot_lim && !h; i++) {
+		struct server *t = slots[i];
+		if (!t || t->tid != tid || t->finished || !t->proc || t->gui)
+			continue;
+		at = __atomic_load_n(&t->sh->regs_at, __ATOMIC_ACQUIRE);
+		fs = t->sh->regs_fs;
+		wtid = t->sh->wtid;
+		idle = t->idle_stop;
+		unstarted = !__atomic_load_n(&t->go_set, __ATOMIC_ACQUIRE);
+		from = t->from;
+		DuplicateHandle(GetCurrentProcess(), t->proc, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+	}
+	/* まだ ydkproc のスレッドが付いていない (go の前か、go の後でも Windows のスレッドを作る前で wtid が 0) */
+	unstarted = !at && from && (unstarted ? !idle || !wtid : idle && !wtid);
+	if (unstarted) {
+		/* 親 (clone を呼んだタスク) の CONTEXT から作る。読むのは親の ydkproc */
+		if (h)
+			CloseHandle(h);
+		h = NULL;
+		for (unsigned i = 0; i < slot_lim && !h; i++) {
+			struct server *t = slots[i];
+			if (!t || t->tid != from || t->finished || !t->proc || t->gui)
+				continue;
+			at = __atomic_load_n(&t->sh->regs_at, __ATOMIC_ACQUIRE);
+			fs = t->sh->regs_fs;
+			DuplicateHandle(GetCurrentProcess(), t->proc, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+		}
+	} else {
+		unstarted = 0;
+	}
+	ReleaseSRWLockShared(&slot_lock);
+	if (!h)
+		return -5; /* EIO */
+	if (unstarted) {
+		int r = write ? -5 : child_regs(h, at, fs, st);
+		CloseHandle(h);
+		return r;
+	}
+	int ret = -5;
+	CONTEXT c;
+	if (at & REGS_AT_FAST) {
+		/* fast.c の build_ctx と同じ並び: args の 6 語前から r15、r14、r13、r12、rbp、rbx、rdi、rsi、rdx、r10、r8、r9、
+		 * (2 語)、rflags、(1 語)、戻り先 (syscall 命令の次)、rsp */
+		u64 w[18];
+		SIZE_T n = 0;
+		if (!write && ReadProcessMemory(h, (void *)((at & ~3ull) - 6 * 8), w, sizeof w, &n) && n == sizeof w) {
+			memset(&c, 0, sizeof c);
+			c.R15 = w[0], c.R14 = w[1], c.R13 = w[2], c.R12 = w[3], c.Rbp = w[4], c.Rbx = w[5];
+			c.Rdi = w[6], c.Rsi = w[7], c.Rdx = w[8], c.R10 = w[9], c.R8 = w[10], c.R9 = w[11];
+			c.EFlags = (DWORD)w[14], c.Rip = w[16], c.Rsp = w[17], c.Rcx = w[16], c.R11 = w[14];
+			ctx_to_state(&c, 0, fs, st);
+			st->regs[UR_RAX] = (u64)-LX_ENOSYS;
+			ret = 0;
+		}
+	} else if (at) {
+		int in_sys = (at & REGS_AT_SYSCALL) != 0;
+		void *p = (void *)(at & ~3ull);
+		SIZE_T n = 0;
+		if (ReadProcessMemory(h, p, &c, sizeof c, &n) && n == sizeof c) {
+			if (!write) {
+				ctx_to_state(&c, in_sys, fs, st);
+				ret = 0;
+			} else {
+				ctx_from_state(&c, in_sys, st);
+				ret = WriteProcessMemory(h, p, &c, sizeof c, &n) && n == sizeof c ? 0 : -5;
+			}
+		}
+	} else if (idle && wtid) {
+		/* syscall の外で止めてある。スレッドがこのプロセスのものか確かめる (wtid は ydkproc が書く) */
+		HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, wtid);
+		if (th && GetProcessIdOfThread(th) == GetProcessId(h)) {
+			c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+			if (GetThreadContext(th, &c)) {
+				if (!write) {
+					ctx_to_state(&c, 0, fs, st);
+					ret = 0;
+				} else {
+					ctx_from_state(&c, 0, st);
+					ret = SetThreadContext(th, &c) ? 0 : -5;
+				}
+			}
+		}
+		if (th)
+			CloseHandle(th);
+	}
+	CloseHandle(h);
+	return ret;
 }
 
 /*
@@ -2517,20 +2743,14 @@ static long long do_execve(struct server *s, uint32_t seq, long long len, int di
 		slot_close(&prev);
 	if (lkr_verbose)
 		lkr_log("tid %ld: 古い ydkproc が応答を読みました", s->tid);
-	/* ptrace: PTRACE_EVENT_EXEC (古いトレーサーには SIGTRAP)。新しいプログラムが動き出す前に止まる */
-	if (S(__lkl__NR_host_task_ptrace, LKL_PTRACE_REPORT_EXEC, old_vtid, 0, 0) & LKL_PTRACE_TRACED) {
-		/* 止まっている間に、トレーサーが SIGKILL などで終わらせることがある。そのときタスクはもう無く (sig_fetch が
-		 * task_died を済ませ、新しい ydkproc も終わらせた)、このスレッドから LKL を呼んではいけない。呼ぶと LKL が
-		 * このスレッドに host0 のスレッドとして新しいホストタスクを作り、後の exit_group で host0 に SIGKILL が残って
-		 * ydkd が止まらず、新しいセッションのパイプも作れなくなった (gVisor の PtraceExecveTest) */
-		if (sig_pending_now() && sig_fetch(s, 0) < 0) {
-			CloseHandle(pi.hThread);
-			free(copy);
-			free(v);
-			return 3;
-		}
-		ptrace_refresh(s);
-	}
+	/* ptrace: PTRACE_EVENT_EXEC (古いトレーサーには SIGTRAP) は、新しい ydkproc がプログラムを読み込んで最初のスタックを
+	 * 積んでから、動き出す前に報告する (LKP_REQ_PTRACE。トレーサーはレジスタとメモリを読める)。止まっている間に
+	 * トレーサーが SIGKILL などで終わらせたら、要求の処理 (sig_fetch) がタスクを終える */
+	s->auxv_done = 0;
+	long long pq = S(__lkl__NR_host_task_ptrace, LKL_PTRACE_QUERY, 0, 0, 0);
+	s->sh->exec_report = pq >= 0 && (pq & LKL_PTRACE_TRACED) ? old_vtid + 1 : 0;
+	if (pq >= 0)
+		__atomic_store_n(&s->sh->ptrace, (uint32_t)pq, __ATOMIC_SEQ_CST);
 	server_resume(&pi);
 	free(copy);
 	free(v);
@@ -2742,15 +2962,16 @@ static long long do_fork(struct server *s, unsigned long long cflags)
 	 * 知らせてよい (do_fork_done) */
 	c->vfork_ok = (cflags & LKL_CLONE_VM) != 0;
 	s->pending = c;
-	/* ptrace: トレーサーが PTRACE_O_TRACEFORK なら子を付けて、子のサーバースレッドに停止を処理させてから
-	 * (Linux の子は親と関係なく SIGSTOP で止まる。トレーサーは親を続ける前に子の停止を待つことがある)、
-	 * 親を PTRACE_EVENT_FORK で止める */
+	/* ptrace: トレーサーが PTRACE_O_TRACEFORK なら子を付けて、子のサーバースレッドに停止を処理させる (Linux の子は親と
+	 * 関係なく SIGSTOP で止まる。トレーサーは親を続ける前に子の停止を待つことがある)。親を PTRACE_EVENT_FORK で止めるのは、
+	 * 子の ydkproc ができた後 (do_fork_done)。前はここで止めていて、子のメモリがまだ無く (gdb がブレークポイントを外す
+	 * 書き込みが EIO)、子を動かせないまま親も止まっていて、子を 1 命令進めてから外す gdb が待ち続けた */
 	int vfork = (cflags & LKL_CLONE_VFORK) != 0;
 	uint32_t pt = ptrace_report_child(s, vfork ? LKL_PTRACE_ATTACH_VFORK : LKL_PTRACE_ATTACH_FORK, tid);
 	if (pt & LKL_PTRACE_ATTACHED)
 		SetEvent(c->prego);
-	if (pt & LKL_PTRACE_TRACED)
-		ptrace_report_child(s, vfork ? LKL_PTRACE_REPORT_VFORK : LKL_PTRACE_REPORT_FORK, tid);
+	s->fork_report = pt & LKL_PTRACE_TRACED ? (vfork ? LKL_PTRACE_REPORT_VFORK : LKL_PTRACE_REPORT_FORK) : 0;
+	s->fork_report_tid = tid;
 	return 0;
 }
 
@@ -2934,7 +3155,12 @@ static long long do_fork_done(struct server *s, DWORD winpid, int inproc, DWORD 
 		}
 	}
 	long vt = h ? (long)S(__lkl__NR_host_task_pid, c->tid, 0, 0, 0) : 0;
+	int report = s->fork_report;
+	s->fork_report = 0;
 	server_go(c, h);
+	/* ptrace: 子の ydkproc ができたので、親を PTRACE_EVENT_FORK で止める (do_fork の注釈) */
+	if (report && h)
+		ptrace_report_child(s, report, s->fork_report_tid);
 	return h ? vt : -LX_ENOMEM;
 }
 
@@ -3021,19 +3247,59 @@ static void ptrace_refresh(struct server *s)
 static int sig_fetch(struct server *s, int idle);
 
 /*
- * LKP_REQ_PTRACE: ydkproc が syscall の入口 / 出口を報告した。トレーサーが続けるまで LKL の中で止まる。
- * トレーサーが書き換えたレジスタはスロットに戻す。致命的なシグナル (PTRACE_KILL など) が来ていれば処理する
+ * 今のプログラムの auxv (ydkproc が最初のスタックに積んだもの) を LKL のタスクの mm に入れる (/proc/<pid>/auxv。
+ * patches/lkl/0051)。LKL は ydkproc が読み込むプログラムを知らない。デバッガが位置独立のプログラムの読み込み先を知るのに
+ * 使うので、トレースされたときだけ入れる (execve の報告と、付けられた後の最初のシグナル)
  */
-static long long ptrace_report(struct server *s, long long op)
+static void ptrace_auxv(struct server *s)
+{
+	u64 at = s->sh->auxv_at, v[64];
+	SIZE_T n = 0;
+	s->auxv_done = 1;
+	if (!at || !s->proc || !ReadProcessMemory(s->proc, (void *)at, v, sizeof v, &n) || n != sizeof v)
+		return;
+	S(__lkl__NR_host_task_ptrace, LKL_PTRACE_SET_AUXV, (long long)v, 0, 0);
+}
+
+/*
+ * LKP_REQ_PTRACE: ydkproc が syscall の入口 / 出口を報告した。トレーサーが続けるまで LKL の中で止まる。
+ * トレーサーが書き換えたレジスタはスロットに戻す。致命的なシグナル (PTRACE_KILL など) が来ていれば処理する。
+ * execve の後の最初の停止 (REPORT_EXEC) もここ。新しい ydkproc がプログラムを読み込み、レジスタ (regs_at) を用意してから
+ * 報告する (前は ydkd が新しい ydkproc を動かす前に報告していて、メモリもレジスタも無く、gdb は 32 ビットのプログラムと
+ * 取り違え、位置独立のプログラムの読み込み先も分からなかった)
+ */
+static long long ptrace_report(struct server *s, const long long *a)
 {
 	struct lkp_slot *sh = s->sh;
-	/* ほかの op (ATTACH_* など) は ydkd だけが出す。引数の意味が違う (tid) ので ydkproc には出させない */
-	if (op != LKL_PTRACE_REPORT_ENTRY && op != LKL_PTRACE_REPORT_EXIT)
-		return -LX_EINVAL;
+	long long op = a[0];
+	if (op == LKL_PTRACE_MEM) {
+		/* /proc/<pid>/mem の読み書き (LKL だけでは EIO になる。patches/lkl/0051): args[1] = fd、[2] = 番地、[3] = 長さ、
+		 * [4] = 書くなら 1。中身はデータ部。権限は LKL が開いたときに確かめてある */
+		if (a[3] < 0 || (unsigned long long)a[3] > LKP_DATA_SIZE)
+			return -LX_EINVAL;
+		struct lkl_ptrace_mem m = {(int)a[1], a[4] != 0, (unsigned long long)a[2], lkp_data(sh),
+					   (unsigned long long)a[3]};
+		return S(__lkl__NR_host_task_ptrace, LKL_PTRACE_MEM, (long long)&m, 0, 0);
+	}
 	if (s->gui) {
 		gui_traced(s);
 		return -1; /* EPERM */
 	}
+	if (op == LKL_PTRACE_REPORT_EXEC) {
+		/* ydkd が execve で立てたときだけ (引数の tid は ydkproc からは受け取らない) */
+		long long old = sh->exec_report - 1;
+		if (old < 0)
+			return -LX_EINVAL;
+		sh->exec_report = 0;
+		ptrace_auxv(s);
+		long long r = S(__lkl__NR_host_task_ptrace, LKL_PTRACE_REPORT_EXEC, old, 0, 0);
+		if (r >= 0)
+			__atomic_store_n(&sh->ptrace, (uint32_t)r, __ATOMIC_SEQ_CST);
+		return r;
+	}
+	/* ほかの op (ATTACH_* など) は ydkd だけが出す。引数の意味が違う (tid) ので ydkproc には出させない */
+	if (op != LKL_PTRACE_REPORT_ENTRY && op != LKL_PTRACE_REPORT_EXIT)
+		return -LX_EINVAL;
 	u64 regs[LKL_PTRACE_REGS_SIZE / 8];
 	memcpy(regs, lkp_data(sh), sizeof regs);
 	long long r = S(__lkl__NR_host_task_ptrace, op, (long long)regs, 0, 0);
@@ -3077,6 +3343,15 @@ static int sig_fetch(struct server *s, int idle)
 		suspended = s->vthread && SuspendThread(s->vthread) != (DWORD)-1 ? 2 : 0;
 	else if (idle && s->proc)
 		suspended = nt_suspend(s->proc) >= 0;
+	/* 止めている間にトレーサーに止まれば、レジスタはスレッドの CONTEXT (ptrace_state) */
+	s->idle_stop = suspended != 0;
+	/* 付けられたばかり (PTRACE_ATTACH の SIGSTOP など): 止まる前に /proc/<pid>/auxv を入れる (デバッガが PIE の
+	 * 読み込み先を知る) */
+	if (!s->auxv_done) {
+		long long q = S(__lkl__NR_host_task_ptrace, LKL_PTRACE_QUERY, 0, 0, 0);
+		if (q >= 0 && (q & LKL_PTRACE_TRACED))
+			ptrace_auxv(s);
+	}
 	int got = 0, dead = 0;
 	for (;;) {
 		uint32_t h = sh->sig_head, t = __atomic_load_n(&sh->sig_tail, __ATOMIC_ACQUIRE);
@@ -3093,6 +3368,26 @@ static int sig_fetch(struct server *s, int idle)
 		q->sig = (int32_t)r;
 		__atomic_store_n(&sh->sig_head, h + 1, __ATOMIC_RELEASE);
 		got++;
+	}
+	s->idle_stop = 0;
+	if (suspended && !dead) {
+		/* トレーサーが PTRACE_SINGLESTEP で続けた: 止めてあるスレッドに TF を立て、1 命令の後のトラップ (SIGTRAP) を
+		 * ydkproc の例外の道でトレーサーに知らせる。syscall の中や例外で止まったときは ydkproc が自分で立てる */
+		ptrace_refresh(s);
+		DWORD wtid = s->sh->wtid;
+		HANDLE th = (sh->ptrace & LKL_PTRACE_STEP) && wtid
+				    ? OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, wtid)
+				    : NULL;
+		if (th && GetProcessIdOfThread(th) == GetProcessId(s->proc)) {
+			CONTEXT c;
+			c.ContextFlags = CONTEXT_CONTROL;
+			if (GetThreadContext(th, &c)) {
+				c.EFlags |= 0x100;
+				SetThreadContext(th, &c);
+			}
+		}
+		if (th)
+			CloseHandle(th);
 	}
 	if (suspended == 2)
 		ResumeThread(s->vthread);
@@ -3148,9 +3443,12 @@ static void kill_task(struct server *s, int code)
  * トレーサーの PTRACE_GETSIGINFO に見える)。
  * トレースされたタスクは、送ったシグナルで LKL の中でトレーサーに止まる (signal-delivery-stop)。トレーサーがシグナルを
  * 消すか、ハンドラのあるシグナルに替えたら終わらない。cont なら 0 を返し (ydkproc は例外の次から続け、替えたシグナルは
- * キューに入れてあるので配送する)、そうでなければ今まで通り終わらせる。終わらせたら -1
+ * キューに入れてあるので配送する)、そうでなければ今まで通り終わらせる。終わらせたら -1。
+ * keep (cont と一緒) は、ハンドラのある例外のシグナルをトレースされたタスクに送るとき: 処理方法を変えずに送り、
+ * トレーサーに止まった後で配送するもの (トレーサーが替えたものも) をキューに入れる (Linux の force_sig_fault で、
+ * ハンドラがあってブロックされていないとき。ydkproc が sig_handled で確かめてある)
  */
-static int sig_exit(struct server *s, int sig, int code, unsigned long long addr, int cont)
+static int sig_exit(struct server *s, int sig, int code, unsigned long long addr, int cont, int keep)
 {
 	struct lkp_slot *sh = s->sh;
 	if (sig >= 1 && sig <= 64) {
@@ -3158,8 +3456,10 @@ static int sig_exit(struct server *s, int sig, int code, unsigned long long addr
 			u64 handler, flags, mask;
 		} dfl = {0, 0, 0};
 		u64 m = SIGB(sig);
-		S(__lkl__NR_rt_sigaction, sig, (long long)&dfl, 0, 8);
-		S(__lkl__NR_rt_sigprocmask, 1 /* SIG_UNBLOCK */, (long long)&m, 0, 8);
+		if (!keep) {
+			S(__lkl__NR_rt_sigaction, sig, (long long)&dfl, 0, 8);
+			S(__lkl__NR_rt_sigprocmask, 1 /* SIG_UNBLOCK */, (long long)&m, 0, 8);
+		}
 		long long pid = S(__lkl__NR_getpid, 0, 0, 0, 0);
 		uint8_t info[128] = {0};
 		memcpy(info, &sig, 4);
@@ -3516,6 +3816,7 @@ static DWORD WINAPI server_thread(void *arg)
 	}
 	sh->tid = (int32_t)s->vtid;
 	sh->wtid = 0; /* ydkproc のスレッドが書く (lk_thread_owner) */
+	sh->regs_at = 0; /* 使い回したスロットに前のスレッドの値 (exit で下ろさないまま終わった) を残さない */
 	sh->native_wait = 0;
 	int is_thread = (s->clone_flags & LKL_CLONE_THREAD) != 0;
 	TT(122);
@@ -3617,6 +3918,10 @@ static DWORD WINAPI server_thread(void *arg)
 		long long nr = sh->nr;
 		long long a[6], r;
 		memcpy(a, sh->args, sizeof a);
+		/* ydkproc の番地のまま渡す ioctl (src/lkp.h)。それ以外はいつもの ioctl と同じ */
+		int direct = nr == LKP_REQ_IOCTL_DIRECT;
+		if (direct)
+			nr = __lkl__NR_ioctl;
 		if (nr == LKP_REQ_FORK || nr == LKP_REQ_CLONE_THREAD) {
 			if (commit_low(0, "新しいプロセスとスレッドを作りません (EAGAIN)"))
 				r = -LX_EAGAIN;
@@ -3662,10 +3967,11 @@ static DWORD WINAPI server_thread(void *arg)
 		} else if (nr == LKP_REQ_SIGINIT) {
 			r = sig_init_request(s);
 		} else if (nr == LKP_REQ_PTRACE) {
-			r = ptrace_report(s, a[0]);
+			r = ptrace_report(s, a);
 			if (s->die)
 				goto die;
-			if (r >= 0 && (r & LKL_PTRACE_FATAL)) {
+			/* execve の停止は、古いトレーサーへの SIGTRAP の signal-delivery-stop まで (ydkproc はレジスタを持って待っている) */
+			if (r >= 0 && ((r & LKL_PTRACE_FATAL) || (a[0] == LKL_PTRACE_REPORT_EXEC && sig_pending_now()))) {
 				s->sigcheck = 0;
 				if (sig_fetch(s, 0) < 0)
 					break;
@@ -3683,14 +3989,14 @@ static DWORD WINAPI server_thread(void *arg)
 		} else if (nr == LKP_REQ_SIGEXIT) {
 			/* a[1] が 1: 例外の道から (トレーサーがシグナルを消せば続けられる)。トレースされていなければ 1 を返し、ydkproc は
 			 * いつもの形 (a[1] が 0) で終わり直す (親が終わりを知る前に区画を外すため。rpc.c の lk_sigexit) */
-			int cont = a[1] == 1;
+			int cont = a[1] == 1 || a[1] == 2, keep = a[1] == 2;
 			long long pq = cont ? S(__lkl__NR_host_task_ptrace, LKL_PTRACE_QUERY, 0, 0, 0) : 0;
 			if (cont && !(pq >= 0 && (pq & LKL_PTRACE_TRACED))) {
 				r = 1;
 			} else {
-				if (lkr_verbose)
+				if (lkr_verbose && !keep)
 					lkr_log("tid %lld: シグナル %lld で終わります", tid, a[0]);
-				if (sig_exit(s, (int)a[0], (int)a[2], (unsigned long long)a[3], cont) < 0)
+				if (sig_exit(s, (int)a[0], (int)a[2], (unsigned long long)a[3], cont, keep) < 0)
 					break;
 				r = 0;
 			}
@@ -3745,7 +4051,7 @@ static DWORD WINAPI server_thread(void *arg)
 				r = lkl_syscall(nr, a);
 			} else if (pi < 0 && !fuse_rw(s, nr, a, &r)) {
 				TT(101);
-				r = client_syscall(s, nr, a);
+				r = client_syscall(s, nr, a, direct);
 				TT(102);
 			}
 			if (nr == __lkl__NR_openat && r >= 0 && !fuse_used) {
@@ -3755,6 +4061,11 @@ static DWORD WINAPI server_thread(void *arg)
 			}
 			if (nr == __lkl__NR_shmctl && ((int)a[1] & ~0x100) == 0 /* IPC_RMID */ && r == 0)
 				shm_sysv_removed((long)a[0]);
+			/* PTRACE_TRACEME: すぐにトレースされたことを ydkproc に知らせる (スロットの ptrace)。止まらずに例外を起こすことが
+			 * あり (gdb の起動時の確かめ。TRACEME の直後に実行できないページへ ret する)、知らなければトレーサーに止まらずに
+			 * ハンドラを呼んでいた */
+			if (nr == __lkl__NR_ptrace && a[0] == 0 && r == 0)
+				ptrace_refresh(s);
 			/* ファイルの中身が変わったら MAP_SHARED の区画にもコピーする (shm.c) */
 			if (r >= 0 && shm_file_active())
 				shm_file_written(s, nr, a, r);

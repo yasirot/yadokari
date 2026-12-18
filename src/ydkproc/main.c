@@ -266,7 +266,16 @@ int main(int argc, char **argv)
 		lk_exit(127);
 	trap_init(&img);
 	sys_init(&img);
-	if (lk_ptrace_flags() & LKL_PTRACE_SYSCALL) {
+	/* ptrace: execve の停止と出口は、64 ビットのプログラムなら最初のスタックを積んでから報告する (start.c)。i386 はここで
+	 * (レジスタは入口の番地だけ) */
+	if (lkr_ia32 && lk_ptrace_exec_pending()) {
+		static CONTEXT c;
+		memset(&c, 0, sizeof c);
+		c.Rip = img.entry;
+		c.EFlags = 0x202;
+		lk_ptrace_exec(&c);
+	}
+	if (lkr_ia32 && (lk_ptrace_flags() & LKL_PTRACE_SYSCALL)) {
 		/* ptrace: execve の出口 (戻り値 0) は新しいプログラムで報告する (Linux と同じ順) */
 		u64 regs[27];
 		i64 none[6] = {0};

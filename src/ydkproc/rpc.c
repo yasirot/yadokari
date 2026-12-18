@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <lkl.h>
+#include <lkl_host.h>
 #include "ydkproc.h"
 #include "../tt.h"
 
@@ -63,8 +64,12 @@ void lk_thread_attach(void *p)
 
 void lk_thread_owner(void)
 {
-	if (rpc_slot)
+	if (rpc_slot) {
 		__atomic_store_n(&rpc_slot->wtid, (uint32_t)GetCurrentThreadId(), __ATOMIC_RELAXED);
+		/* ptrace (ydkd の ptrace_state と ptrace_auxv) が読む */
+		rpc_slot->regs_fs = trap_get_fsbase();
+		rpc_slot->auxv_at = (u64)lkr_auxv;
+	}
 }
 
 void lk_native_wait(int on)
@@ -246,7 +251,8 @@ void lk_sigexit(int sig)
 int lk_sigexit_traced(int sig, int code, u64 addr)
 {
 	/* トレースされていなければ ydkd は 1 を返す (呼んだ側が lk_sigexit で終わる)。トレースされていれば、トレーサーが
-	 * シグナルを消すか替えたときだけ 0 が返る。終わるなら応答は来ない (ydkd がこのプロセスを終わらせる) */
+	 * シグナルを消すか替えたときだけ 0 が返る。終わるなら応答は来ない (ydkd がこのプロセスを終わらせる)。
+	 * 止まっている間のレジスタは呼んだ側が lk_ptrace_publish で出しておく */
 	i64 a[6] = {sig, 1, code, (i64)addr, 0, 0};
 	return rpc_call(LKP_REQ_SIGEXIT, a) == 0 ? 0 : 1;
 }
@@ -349,6 +355,65 @@ i64 lk_ptrace_report(int op, u64 *regs)
 	if (r >= 0)
 		memcpy(regs, lkp_data(rpc_slot), 27 * 8);
 	return r;
+}
+
+/*
+ * 応答を待つ間のこのスレッドの Linux のレジスタのありか (lkp.h の regs_at。tag は REGS_AT_*)。トレーサーに止まったとき、
+ * ydkd が読み書きする (server.c の ptrace_state)。at が 0 なら下ろす
+ */
+void lk_ptrace_publish(const void *at, int tag)
+{
+	struct lkp_slot *s = rpc_slot;
+	if (s) /* FS base (regs_fs) は trap_set_fsbase と lk_thread_owner が書いておく */
+		__atomic_store_n(&s->regs_at, at ? (u64)at | (u64)tag : 0, __ATOMIC_RELEASE);
+}
+
+void lk_ptrace_fsbase(u64 v)
+{
+	if (rpc_slot)
+		rpc_slot->regs_fs = v;
+}
+
+/* /proc/<pid>/mem の fd の読み書き (lkp.h の LKP_REQ_PTRACE の LKL_PTRACE_MEM)。buf は ydkproc のメモリ。len はデータ部まで */
+i64 lk_ptrace_mem(int fd, u64 addr, void *buf, u64 len, int write)
+{
+	if (len > LKP_DATA_SIZE)
+		len = LKP_DATA_SIZE;
+	if (write)
+		memcpy(lkp_data(rpc_slot), buf, len);
+	i64 a[6] = {LKL_PTRACE_MEM, fd, (i64)addr, (i64)len, write, 0};
+	i64 r = rpc_call(LKP_REQ_PTRACE, a);
+	if (r > 0 && !write)
+		memcpy(buf, lkp_data(rpc_slot), (size_t)r);
+	return r;
+}
+
+/* execve の後、トレーサーに知らせる停止がある (ydkd が立てた exec_report) */
+int lk_ptrace_exec_pending(void)
+{
+	return rpc_slot && rpc_slot->exec_report != 0;
+}
+
+/* execve の後の最初の停止 (PTRACE_EVENT_EXEC か古いトレーサーへの SIGTRAP)。c は動き出すときのレジスタで、トレーサーが
+ * 書き換えたらそこに入る */
+i64 lk_ptrace_exec(CONTEXT *c)
+{
+	rpc_slot->auxv_at = (u64)lkr_auxv;
+	lk_ptrace_publish(c, 0);
+	i64 a[6] = {LKL_PTRACE_REPORT_EXEC, 0, 0, 0, 0, 0};
+	i64 r = rpc_call(LKP_REQ_PTRACE, a);
+	lk_ptrace_publish(NULL, 0);
+	return r;
+}
+
+/* トレースされたタスクの、ハンドラのある例外のシグナル: LKL に送り、トレーサーに止まる。配送するシグナル (トレーサーが
+ * 替えたものも) は ydkd がキューに入れる。c は例外の CONTEXT (止まっている間のレジスタ) */
+void lk_sigfault_traced(CONTEXT *c, int sig, int code, u64 addr)
+{
+	lk_ptrace_publish(c, 0);
+	i64 a[6] = {sig, 2, code, (i64)addr, 0, 0};
+	rpc_call(LKP_REQ_SIGEXIT, a);
+	lk_ptrace_publish(NULL, 0);
 }
 
 /* --- 走査の結果のキャッシュ (elf.c) --------------------------------------------- */

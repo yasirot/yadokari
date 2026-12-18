@@ -84,16 +84,10 @@ for a in "$@"; do
 	esac
 done
 
-# カーネルモジュール (kbuild が -DMODULE を付ける): カーネルの ELF のローダーが読めるよう、同じ呼び出し規約 (MS x64) と
-# 構造体の並びのまま ELF の .o を出す。アセンブルは clang の統合アセンブラ (mingw の as は COFF しか出さない)。
-# __MINGW32__ などは付けない: カーネルのヘッダがこれで選ぶのは COFF の形 (gnu_printf の書式の属性、節の属性) で、
-# ELF の clang は gnu_printf を知らず、書式の属性ごと無視していた
+# カーネルモジュール (kbuild が -DMODULE を付ける。カーネルの木の中では scripts/mod の empty.o): モジュールのコンパイラ
+# (tools/build/lkl-mcc。Linux 向けの gcc の -mabi=ms で ELF の .o を出す) に渡す
 if [ $module = 1 ]; then
-	ex=()
-	for a in "${extra[@]}"; do
-		case "$a" in --prefix=*|-D__MINGW32__|-D__MINGW64__|-D_WIN32|-D_WIN64) ;; *) ex+=("$a") ;; esac
-	done
-	exec clang "${args[@]}" "${ex[@]}" -fintegrated-as --target=x86_64-pc-cygwin-elf
+	exec "${0%/*}/lkl-mcc" "${args[@]}"
 fi
 
 exec clang "${args[@]}" "${extra[@]}" --target=x86_64-pc-cygwin

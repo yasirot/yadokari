@@ -89,7 +89,7 @@ ydkd は ydk.conf の名前ごとに 1 つ動く。一時実行（最初のプ�
 |---|---|---|
 | `lkl.dll` | LKL（カーネル本体と LKL のホスト側のライブラリ）。ydkd.exe と ydkrun.exe が読み込む。デバッグ情報は `lkl.dll.debug` | `tools/build/host-build.sh` |
 | `ydkd.exe` | LKL（lkl.dll）を 1 つ持つ。Linux のスレッドごとにサーバースレッドを置き、ydkproc から来た syscall を LKL に渡す | `src/ydkd/`、`src/boot/` |
-| `ydkproc.exe` | Linux のプロセス 1 つ。ELF を読み込み、`syscall` 命令を書き換え、引数を詰め替えて ydkd に送る。シグナルのハンドラの呼び出し、vDSO、`/proc/self/maps` もここで扱う | `src/ydkproc/`、`src/runtime/` |
+| `ydkproc.exe` | Linux のプロセス 1 つ。ELF を読み込み、`syscall` 命令を書き換え、引数を詰め替えて ydkd に送る。詰め替え表に無い ioctl（外部モジュールのドライバなど）は番地のまま送り、その間はカーネルが ydkproc のメモリを直接読み書きする（パッチ 0050）。シグナルのハンドラの呼び出し、vDSO、`/proc/self/maps` もここで扱う | `src/ydkproc/`、`src/runtime/` |
 | `ydk.exe` | 常駐している ydkd にコマンドやシェルを頼むクライアント（wsl.exe に当たる） | `src/ydk/` |
 | `ydkrun.exe` | LKL と Linux のプログラムを同じプロセスに置く単一プロセス版。比べるのと測るのに使う。fork は使えない | `src/ydkrun/` |
 | `rootfs.img` / `ubuntu.img` | ext4 のディスクイメージ（VHDX も使える）。LKL がマウントして `/` にする | `tools/image/mkrootfs*.sh` |
@@ -337,11 +337,21 @@ LKL の汎用の ptrace（付ける、停止と wait4 への報告、シグナ�
 ydkproc にあり、syscall の入口と出口も LKL を通らない。そこで、ydkproc がこれらの出来事を LKL に報告する（パッチ
 0008 の `host_task_ptrace`）。
 
+トレースされたタスクが止まるのは、ydkproc のスレッドがレジスタを持って待っている間だけにしている。syscall はトレース
+されていれば CONTEXT のある int3 の経路で通し、例外（ハンドラのあるものも）は VEH の CONTEXT を持ったまま LKL に
+送ってトレーサーに止まり、execve の停止は新しい ydkproc がプログラムを読み込んで最初のスタックを積んでから報告する。
+ydkproc はそのレジスタのありかをスロット（`regs_at`）に書き、トレーサーの PTRACE_GETREGS などはホスト操作
+`ptrace_state`（パッチ 0051）で ydkd がそこを読み書きする。syscall の外で止めたタスクはスレッドの CONTEXT、まだ動き
+出していない fork や clone の子は、clone を呼んで待っている親の CONTEXT と clone の引数から作る。PTRACE_SINGLESTEP は
+TF で 1 命令ずつ進め、syscall 命令は syscall の後で止まる。`/proc/<pid>/mem` は LKL だけでは EIO なので、ydkproc が
+EIO を受けたら fd ごと ydkd に頼み直し、`/proc/<pid>/auxv` はトレースされたときに ydkd が入れる（gdb が PIE の
+読み込み先を知る）。
+
 ```mermaid
 flowchart LR
   tracer["トレーサー<br/>strace など"] -- "ptrace(GETREGS、PEEKDATA …)" --> k["LKL の ptrace"]
   lp["トレースされる ydkproc"] -- "LKP_REQ_PTRACE<br/>syscall の入口と出口のレジスタ、<br/>execve、fork の子" --> srv["ydkd"] -- "host_task_ptrace" --> k
-  k -- "PEEKDATA / POKEDATA<br/>（ホスト操作 ptrace_access）" --> srv
+  k -- "PEEKDATA / POKEDATA、/proc/pid/mem<br/>（ホスト操作 ptrace_access）<br/>止まっている間のレジスタ<br/>（ホスト操作 ptrace_state）" --> srv
   srv -- "ReadProcessMemory /<br/>WriteProcessMemory" --> lp
 ```
 

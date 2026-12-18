@@ -34,12 +34,31 @@ srctree=. SRCARCH=lkl CC="gcc -static" HOSTCC=gcc MAKE="$STAGE/kmake" \
 	sh scripts/package/install-extmod-build "$STAGE/pkg/$HDR"
 rm "$STAGE/kmake"
 P=$STAGE/pkg
-cp .config "$P/$HDR/.config"
+# 外部モジュール向けの設定: カーネルの .config を、モジュールのコンパイラ (lkl-mcc。gcc の -mabi=ms) で評価し直す。
+# kbuild はこれで gcc のオプションを付け、DKMS も clang を前提にしない (CC=clang を足さない)。違ってよいのは
+# コンパイラと道具の情報だけで、構造体の並びなどに効く設定が違えば止める
+MC=$STAGE/mcfg
+mkdir -p "$MC/include/config" "$MC/include/generated"
+cp .config "$MC/.config"
+mvars=(ARCH=lkl CROSS_COMPILE= CC="$WORK/bin/lkl-mcc" LD=ld)
+KCONFIG_CONFIG=$MC/.config make -s "${mvars[@]}" olddefconfig >/dev/null
+KCONFIG_CONFIG=$MC/.config KCONFIG_AUTOCONFIG=$MC/include/config/auto.conf \
+	KCONFIG_AUTOHEADER=$MC/include/generated/autoconf.h make -s "${mvars[@]}" syncconfig >/dev/null
+bad=$(diff <(sort include/config/auto.conf) <(sort "$MC/include/config/auto.conf") | sed -n 's/^[<>] //p' |
+	grep -vE '^CONFIG_(CC_|GCC_|CLANG_|AS_|LD_|TOOLS_SUPPORT_RELR|HAVE_CFI_ICALL_NORMALIZE_INTEGERS_CLANG|PAHOLE_)' || true)
+if [ -n "$bad" ]; then
+	echo "エラー: モジュールのコンパイラで評価し直すと、コンパイラの情報のほかにも違う設定があります:" >&2
+	echo "$bad" >&2
+	exit 1
+fi
+cp "$MC/.config" "$P/$HDR/.config"
+cp "$MC/include/config/auto.conf" "$P/$HDR/include/config/auto.conf"
+cp "$MC/include/generated/autoconf.h" "$P/$HDR/include/generated/autoconf.h"
 # make modules_install は build の System.map が無いと depmod を飛ばす。vmlinux は PE なので mingw の nm で読む
 # (ld -r のままなので番地は節の中の位置。depmod が使うのは名前だけ)
 x86_64-w64-mingw32-nm -n vmlinux | sed -f scripts/mksysmap > "$P/$HDR/System.map"
-tr -d '\r' < "$ROOT/tools/build/lkl-cc" > "$P/$HDR/scripts/lkl-cc"
-chmod +x "$P/$HDR/scripts/lkl-cc"
+tr -d '\r' < "$ROOT/tools/build/lkl-mcc" > "$P/$HDR/scripts/lkl-mcc"
+chmod +x "$P/$HDR/scripts/lkl-mcc"
 tr -d '\r' < "$ROOT/tools/build/extmod.mk" > "$P/$HDR/GNUmakefile"
 for f in "$P/$HDR/scripts/basic/fixdep" "$P/$HDR/scripts/mod/modpost"; do
 	file "$f" | grep -q 'statically linked' || { echo "エラー: $f が静的にリンクされていません" >&2; exit 1; }
@@ -58,13 +77,13 @@ Package: linux-headers-$REL
 Version: $REL
 Architecture: amd64
 Maintainer: yasirot <54184397+yasirot@users.noreply.github.com>
-Depends: make, clang, binutils
+Depends: make, gcc, binutils
 Recommends: kmod
 Section: kernel
 Priority: optional
 Description: yadokari のカーネル $REL の外部モジュールをビルドするもの
  make -C /lib/modules/$REL/build M=\$PWD と DKMS で、yadokari の LKL に読み込める
- モジュールをビルドする (clang の --target=x86_64-pc-cygwin-elf)。
+ モジュールをビルドする (gcc の -mabi=ms)。
 EOF
 cat > "$P/DEBIAN/postinst" <<EOF
 #!/bin/sh

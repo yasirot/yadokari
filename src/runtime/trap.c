@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <lkl.h>
+#include <lkl_host.h>
 #include "runtime.h"
 #include "../lkp.h"
 
@@ -147,6 +149,7 @@ void trap_set_fsbase(u64 v)
 {
 	TlsSetValue(tls_fs, (void *)v);
 	wrfsbase(v);
+	lk_ptrace_fsbase(v); /* トレーサーに見せる (PTRACE_GETREGS の fs_base。gdb はスレッドの TLS を見る) */
 }
 
 u64 trap_get_fsbase(void)
@@ -529,6 +532,30 @@ static int raised_by_dll(const EXCEPTION_RECORD *er, u64 ip)
 	return re && ((u64)er->ExceptionAddress == re || (ip >= re && ip < re + 0x100));
 }
 
+/* トレースされたタスクがトレーサーに止まった後: PTRACE_SINGLESTEP で続けられたなら TF を立てて 1 命令で止まるように
+ * し、そうでなければ下ろす (再開する CONTEXT に) */
+static void ptrace_resume_flags(CONTEXT *c)
+{
+	if (lk_ptrace_flags() & LKL_PTRACE_STEP)
+		c->EFlags |= 0x100;
+	else
+		c->EFlags &= ~0x100u;
+}
+
+/* 単一ステップのトラップを報告する (syscall 命令を 1 命令として実行した後。CPU のトラップは ydkproc の中で起きるので
+ * 代わりに)。SIGTRAP (TRAP_TRACE) で止まり、トレーサーが通せば Linux と同じく配送するか終わる */
+static void ptrace_step_trap(CONTEXT *c)
+{
+	if (sig_handled(5)) {
+		lk_sigfault_traced(c, 5, 2 /* TRAP_TRACE */, 0);
+	} else {
+		lk_ptrace_publish(c, 0);
+		lk_sigexit_traced(5, 2, 0); /* トレースされていなければ何もせず 1 (付けたトレーサーが外れた) */
+		lk_ptrace_publish(NULL, 0);
+	}
+	ptrace_resume_flags(c);
+}
+
 static LONG veh_body(void *arg)
 {
 	EXCEPTION_POINTERS *ep = arg;
@@ -566,6 +593,13 @@ static LONG veh_body(void *arg)
 	 */
 	if (!from_dbg && raised_by_dll(ep->ExceptionRecord, ip))
 		return EXCEPTION_CONTINUE_SEARCH;
+
+	/* PTRACE_SINGLESTEP の TF のまま ydkproc のコード (vDSO の関数など) に入った: Linux のコードに戻るまで止めずに進める
+	 * (トラップは Linux のコードの命令の後で報告する) */
+	if (code == EXCEPTION_SINGLE_STEP && in_pe_image(ip) && (lk_ptrace_flags() & LKL_PTRACE_STEP)) {
+		c->EFlags |= 0x100;
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
 
 	/* 遅延コミットの範囲 (予約だけ) に触った: コミットしてその命令からやり直す (sys.c の lazy の注釈)。
 	 * Linux のコードでも ydkproc の中 (詰め替えの memcpy、uc_copy) でも同じ */
@@ -690,14 +724,24 @@ static LONG veh_body(void *arg)
 		lkr_cur->sys_rsp = c->Rsp;
 		mem_stack_check(lkr_cur, c->Rsp);
 		lkr_cur->sys_ip = ip + 2; /* syscall 命令の次 (seccomp) */
+		/* トレースされていれば、止まっている間のレジスタとしてこの CONTEXT を出す (トレーサーが書き換えたら c に入る。
+		 * Rip は syscall 命令のまま) */
+		int traced = (lk_ptrace_flags() & LKL_PTRACE_TRACED) != 0;
+		if (traced)
+			lk_ptrace_publish(c, LK_REGS_SYSCALL);
 		i64 r = sys_call(nr, args);
+		if (traced)
+			lk_ptrace_publish(NULL, 0);
 		lkr_cur->ctx = NULL;
 		if (lkr_verbose >= 2)
 			lkr_log("  = %lld (int3)", (long long)r);
 		c->Rax = (u64)r;
-		c->Rip = ip + 2;
+		c->Rip += 2;
 		c->Rcx = c->Rip;
 		c->R11 = c->EFlags;
+		/* PTRACE_SINGLESTEP で syscall 命令を実行した: syscall の後で止まる (Linux の syscall の後の単一ステップのトラップ) */
+		if (traced && (lk_ptrace_flags() & LKL_PTRACE_STEP))
+			ptrace_step_trap(c);
 		sig_deliver(c, 1, nr);
 		return resume();
 	}
@@ -710,6 +754,9 @@ static LONG veh_body(void *arg)
 		c->Rip = back;
 		c->Rcx = back;
 		c->R11 = c->EFlags;
+		/* syscall の中で付けられて PTRACE_SINGLESTEP で続けられた: syscall の後で止まる */
+		if (lk_ptrace_flags() & LKL_PTRACE_STEP)
+			ptrace_step_trap(c);
 		sig_deliver(c, 1, lkr_cur->fast_nr);
 		return resume();
 	}
@@ -804,6 +851,15 @@ static LONG veh_body(void *arg)
 		/* Linux のコードの例外はシグナルとして配送する。ydkproc の中 (詰め替えで不正なポインタを
 		 * 読んだなど) やハンドラが無いときは、そのシグナルで死ぬ */
 		if (!in_pe_image(ip) && sig_handled(sig)) {
+			if (lk_ptrace_flags() & LKL_PTRACE_TRACED) {
+				/* トレースされていれば、ハンドラを呼ぶ前にトレーサーに止まる (Linux の signal-delivery-stop。gdb は
+				 * 自分の SIGSEGV のハンドラを持つプログラムでも、例外の場所で止まる)。配送するもの (トレーサーが消したら
+				 * 無い。替えたものも) は ydkd がキューに入れる。止まっている間のレジスタはこの CONTEXT */
+				lk_sigfault_traced(c, sig, scode, addr);
+				ptrace_resume_flags(c);
+				sig_deliver(c, 0, 0);
+				return resume();
+			}
 			/* 調べるときの手がかり。わざと起こすプログラム (JVM、wasm のガードページ) もあるので最初の数回だけ */
 			static volatile LONG nlogged;
 			if (InterlockedIncrement(&nlogged) <= 4)
@@ -813,10 +869,16 @@ static LONG veh_body(void *arg)
 		}
 		/* トレースされていれば、このシグナルでトレーサーに止まる (Linux の signal-delivery-stop)。トレーサーが消したら例外の
 		 * 次から続ける (int3 なら上で rip を次の命令にした。ほかの例外はその命令からやり直し、また起きる。Linux と同じ)。
-		 * 替えたシグナルは届いているので配送する */
-		if (!in_pe_image(ip) && lk_sigexit_traced(sig, scode, addr) == 0) {
-			sig_deliver(c, 0, 0);
-			return resume();
+		 * 替えたシグナルは届いているので配送する。止まっている間のレジスタはこの CONTEXT */
+		if (!in_pe_image(ip)) {
+			lk_ptrace_publish(c, 0);
+			int traced_cont = lk_sigexit_traced(sig, scode, addr) == 0;
+			lk_ptrace_publish(NULL, 0);
+			if (traced_cont) {
+				ptrace_resume_flags(c);
+				sig_deliver(c, 0, 0);
+				return resume();
+			}
 		}
 		char mod[MAX_PATH] = "?";
 		HMODULE hm = NULL;

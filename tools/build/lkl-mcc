@@ -1,0 +1,52 @@
+#!/bin/bash
+# LKL のカーネルモジュールのコンパイラ (外部モジュールのビルドの CC。tools/build/extmod.mk が使い、カーネルのビルドでは
+# lkl-cc が -DMODULE のときにこれを呼ぶ)。
+#
+# Linux 向けの gcc の -mabi=ms で、カーネル (lkl.dll。clang の x86_64-pc-cygwin) と同じ呼び出し規約 (MS x64) と構造体の
+# 並び (LP64、va_list は char *) の ELF の .o を出す。clang の cygwin のターゲットは sysv_abi の属性を捨てるので、x86 の
+# Linux 向けのアセンブリ (SysV) を C から正しく呼べない (OpenZFS の ASMABI)。gcc の -mabi=ms は sysv_abi の呼び出しで
+# rdi、rsi、xmm6〜15 も保つ。Linux のターゲットなので __linux__ もある。
+# -fpie と hidden (linux/hidden.h。カーネルの x86 の PIE の部品と同じ) で、カーネルの関数と変数も GOT を通さず RIP 相対で
+# 指す (モジュールは lkl.dll の近くに置かれ、ローダーが読むのは 64、PC32、PLT32 などだけ)。-fstack-clash-protection で、
+# ページより大きなフレームもスタックを 1 ページずつ触る (ホストのスレッドのスタックはガードページで伸びる)。
+# 外部モジュール向けの設定 (linux-headers の .deb) は gcc で評価してあるので、kbuild が付けるのは gcc のオプション。
+# カーネルの木の中 (scripts/mod の empty.o) で呼ばれるときは clang 向けのものが来るので外す (--prefix= は gcc では -B と
+# 同じで、残すと gcc が mingw の as を呼び、ELF のアセンブリを読めない)
+args=()
+skip=0
+for a in "$@"; do
+	if [ $skip = 1 ]; then skip=0; continue; fi
+	case "$a" in
+	--target=*|--prefix=*|-Qunused-arguments|-fintegrated-as|-fno-integrated-as|-Wa,-g|-Wa,-gdwarf-*) ;;
+	-mllvm|-target|-Xclang) skip=1 ;;
+	-mretpoline-external-thunk|-mstack-alignment=*|-fno-emulated-tls) ;;
+	-Werror=unknown-warning-option|-Werror=ignored-optimization-argument|-Werror=option-ignored) ;;
+	-Werror=unused-command-line-argument) ;;
+	-fno-PIE|-fno-pie|-fno-pic|-fno-PIC) ;;
+	*) args+=("$a") ;;
+	esac
+done
+MCC=${YDK_MODULE_CC:-}
+if [ -z "$MCC" ]; then
+	case "$(gcc -dumpmachine 2>/dev/null)" in *linux*) MCC=gcc ;; esac
+fi
+if [ -z "$MCC" ]; then
+	# Linux 向けの gcc が無い (MSYS2 だけでカーネルをビルドするとき。使うのは scripts/mod の empty.o だけで、modpost が
+	# 読む ELF の形が分かればよい)
+	exec clang "${args[@]}" -D__linux__=1 -fintegrated-as --target=x86_64-pc-cygwin-elf
+fi
+# モジュールのコードのコンパイル (-D__KERNEL__) だけ。--version などの問い合わせと、Kconfig や kbuild のコンパイラの
+# 試しには -mabi=ms だけを付ける。kbuild の cc-option / cc-disable-warning の試し (/dev/null をコンパイルする) は
+# -D__KERNEL__ 付きでもインクルードのパスを渡さないので、そこで -include linux/hidden.h を足すと試しが全部失敗し、
+# -Wno-unused-but-set-variable なども落ちる (OpenZFS の configure は -Werror で試すので、カーネルの機能を見誤る)
+kernel=0 probe=0
+for a in "${args[@]}"; do
+	case "$a" in
+	-D__KERNEL__) kernel=1 ;;
+	/dev/null) probe=1 ;;
+	esac
+done
+if [ $kernel = 1 ] && [ $probe = 0 ]; then
+	exec $MCC "${args[@]}" -mabi=ms -fpie -include linux/hidden.h -fstack-clash-protection -fno-stack-protector
+fi
+exec $MCC "${args[@]}" -mabi=ms

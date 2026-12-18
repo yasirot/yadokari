@@ -5247,8 +5247,9 @@ static inline i64 sys_call_sc(u64 nr, const i64 *args)
  * トレーサーが書き換えた番号・引数・戻り値を使う (番号が -1 なら syscall を飛ばす)。
  * execve の出口は新しい ydkproc が報告する (ydkproc の main)
  */
-enum { R_R10 = 7, R_R9 = 8, R_R8 = 9, R_RAX = 10, R_RDX = 12, R_RSI = 13, R_RDI = 14, R_ORIG_RAX = 15,
-       R_RIP = 16, R_CS = 17, R_EFLAGS = 18, R_RSP = 19, R_SS = 20, R_FS_BASE = 21 };
+enum { R_R15 = 0, R_R14 = 1, R_R13 = 2, R_R12 = 3, R_RBP = 4, R_RBX = 5, R_R11 = 6, R_R10 = 7, R_R9 = 8, R_R8 = 9,
+       R_RAX = 10, R_RCX = 11, R_RDX = 12, R_RSI = 13, R_RDI = 14, R_ORIG_RAX = 15, R_RIP = 16, R_CS = 17, R_EFLAGS = 18,
+       R_RSP = 19, R_SS = 20, R_FS_BASE = 21 };
 
 void sys_ptrace_regs(u64 *regs, u64 nr, const i64 *args)
 {
@@ -5265,11 +5266,31 @@ void sys_ptrace_regs(u64 *regs, u64 nr, const i64 *args)
 	regs[R_SS] = 0x2b;
 	regs[R_EFLAGS] = 0x246;
 	regs[R_FS_BASE] = trap_get_fsbase();
-	if (lkr_cur && lkr_cur->ctx) {
-		regs[R_RIP] = lkr_cur->ctx->Rip + 2;
-		regs[R_RSP] = lkr_cur->ctx->Rsp;
-		regs[R_EFLAGS] = lkr_cur->ctx->EFlags;
+	const CONTEXT *c = lkr_cur ? lkr_cur->ctx : NULL;
+	if (c) {
+		/* 引数でないレジスタも見せる (gdb の bt は rbp や rsp から、呼び出し元のフレームは rbx や r12〜r15 から) */
+		regs[R_R15] = c->R15, regs[R_R14] = c->R14, regs[R_R13] = c->R13, regs[R_R12] = c->R12;
+		regs[R_RBP] = c->Rbp, regs[R_RBX] = c->Rbx;
+		regs[R_RIP] = c->Rip + 2;
+		regs[R_RCX] = regs[R_RIP]; /* syscall 命令は rcx に戻り先、r11 に rflags を入れる */
+		regs[R_R11] = c->EFlags;
+		regs[R_RSP] = c->Rsp;
+		regs[R_EFLAGS] = c->EFlags;
 	}
+}
+
+/* トレーサーが書き換えたレジスタのうち、引数と戻り値と番号でないもの (rip も) を戻るときの CONTEXT に入れる。
+ * Rip は syscall 命令の番地で持つ (trap.c が syscall の後で 2 を足す) */
+static void ptrace_regs_back(const u64 *regs)
+{
+	CONTEXT *c = lkr_cur ? lkr_cur->ctx : NULL;
+	if (!c)
+		return;
+	c->R15 = regs[R_R15], c->R14 = regs[R_R14], c->R13 = regs[R_R13], c->R12 = regs[R_R12];
+	c->Rbp = regs[R_RBP], c->Rbx = regs[R_RBX];
+	c->Rip = regs[R_RIP] - 2;
+	c->Rsp = regs[R_RSP];
+	c->EFlags = (c->EFlags & ~0xcd5u) | ((DWORD)regs[R_EFLAGS] & 0xcd5u);
 }
 
 static i64 traced_call(u64 nr, const i64 *args0)
@@ -5277,6 +5298,7 @@ static i64 traced_call(u64 nr, const i64 *args0)
 	u64 regs[27];
 	sys_ptrace_regs(regs, nr, args0);
 	lk_ptrace_report(LKL_PTRACE_REPORT_ENTRY, regs);
+	ptrace_regs_back(regs);
 	nr = regs[R_ORIG_RAX];
 	i64 args[6] = {(i64)regs[R_RDI], (i64)regs[R_RSI], (i64)regs[R_RDX], (i64)regs[R_R10], (i64)regs[R_R8],
 		       (i64)regs[R_R9]};
@@ -5288,6 +5310,7 @@ static i64 traced_call(u64 nr, const i64 *args0)
 	if (lk_ptrace_flags() & LKL_PTRACE_SYSCALL) {
 		regs[R_RAX] = (u64)r;
 		lk_ptrace_report(LKL_PTRACE_REPORT_EXIT, regs);
+		ptrace_regs_back(regs);
 		r = (i64)regs[R_RAX];
 	}
 	return r;
@@ -5314,6 +5337,43 @@ i64 sys_call(u64 nr, const i64 *args)
 	__atomic_store_n(&t->in_sys, 0, __ATOMIC_SEQ_CST);
 	TT(13);
 	return r;
+}
+
+/*
+ * /proc/<pid>/mem の pread / pwrite。LKL (MMU なし) はプロセスのメモリを持たず、mem のファイルはいつも EIO を返すので、EIO の
+ * ときだけ ydkd に頼み直す (LKL_PTRACE_MEM。ydkd が ydkproc のメモリを読み書きする。gdb はプログラムのメモリをこのファイルで
+ * 読み書きする)。mem のファイルでなければ -EINVAL が返るので、元の EIO のまま
+ */
+static i64 procmem_rw(i64 fd, i64 ubuf, i64 len, i64 off, int write)
+{
+	if (len <= 0)
+		return -EIO;
+	enum { CHUNK = 64 << 10 };
+	u8 *tmp = malloc(CHUNK);
+	if (!tmp)
+		return -ENOMEM;
+	i64 done = 0, err = 0;
+	while (done < len) {
+		u64 n = (u64)(len - done) < CHUNK ? (u64)(len - done) : CHUNK;
+		if (write && uc_copy(tmp, (const void *)(ubuf + done), n) < 0) {
+			err = -EFAULT;
+			break;
+		}
+		i64 r = lk_ptrace_mem((int)fd, (u64)(off + done), tmp, n, write);
+		if (r <= 0) {
+			err = r == -EINVAL ? -EIO : r < 0 ? r : 0;
+			break;
+		}
+		if (!write && uc_copy((void *)(ubuf + done), tmp, (u64)r) < 0) {
+			err = -EFAULT;
+			break;
+		}
+		done += r;
+		if ((u64)r < n)
+			break;
+	}
+	free(tmp);
+	return done ? done : err;
 }
 
 static i64 sys_call_plain(u64 nr, const i64 *args)
@@ -5684,10 +5744,16 @@ static i64 sys_call1(u64 nr, const i64 *args)
 			}
 		}
 		return r;
-	case X_pread64:
+	case X_pread64: {
 		if (d4 == 0)
 			procfile_rewind(a);
-		return L4(__lkl__NR_pread64, a, b, d3, d4);
+		i64 r = L4(__lkl__NR_pread64, a, b, d3, d4);
+		return r == -EIO ? procmem_rw(a, b, d3, d4, 0) : r;
+	}
+	case X_pwrite64: {
+		i64 r = L4(__lkl__NR_pwrite64, a, b, d3, d4);
+		return r == -EIO ? procmem_rw(a, b, d3, d4, 1) : r;
+	}
 	case X_stat:
 		return do_fstatat(AT_FDCWD, a, b, 0);
 	case X_lstat:
