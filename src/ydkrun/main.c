@@ -318,6 +318,7 @@ int main(int argc, char **argv)
 	}
 	if (boot_kernel(argv[ai], lkr_verbose) < 0)
 		return 1;
+	win_task_mem_base(GetCurrentProcess()); /* カーネル (lkl.dll と LKL のメモリ) までは VmSize に数えない */
 	if (console_setup(0) < 0) {
 		lkr_log("標準入出力を用意できません");
 		return 1;

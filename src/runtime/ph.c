@@ -678,11 +678,21 @@ void *ph_demand_reserve(u64 len)
 				   NULL, 0);
 }
 
+/* 同じ placeholder から別々のスレッドが同時にページを切り出すと、VirtualFree (MEM_PRESERVE_PLACEHOLDER) がときどき
+ * ERROR_INVALID_ADDRESS で失敗して切り出せず、MapViewOfFile3 も失敗する (ページは予約のまま残り、触ったスレッドに
+ * SIGSEGV が行く)。Go のリンカが並列に入力の .a を読むときに起きた。切り出しと写しをプロセスの中で1つずつにする
+ * (どちらも ydkd に読ませた後の短い呼び出しなので、待ちは小さい) */
+static SRWLOCK demand_map_lock = SRWLOCK_INIT;
+
 int ph_demand_map(HANDLE h, u64 addr, u64 off, u64 len, DWORD prot)
 {
+	AcquireSRWLockExclusive(&demand_map_lock);
+	/* 既に len ちょうどの placeholder なら切り出す所が無く失敗するが、そのまま写せる */
 	VirtualFree((void *)addr, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-	return p_MapViewOfFile3(h, GetCurrentProcess(), (void *)addr, off, len, MEM_REPLACE_PLACEHOLDER, prot, NULL,
-				0) != NULL;
+	int ok = p_MapViewOfFile3(h, GetCurrentProcess(), (void *)addr, off, len, MEM_REPLACE_PLACEHOLDER, prot, NULL,
+				  0) != NULL;
+	ReleaseSRWLockExclusive(&demand_map_lock);
+	return ok;
 }
 
 void ph_demand_unmap(u64 base, u64 len)

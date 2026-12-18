@@ -7,6 +7,14 @@
 # バイナリごとに動かし、落ちたり時間切れになったりしたら、結果の出ていないケースを1つずつ動かし直す。
 # 結果のファイルにもう載っているテストは飛ばす (途中から続けられる)。
 OUT=${1:?結果のディレクトリ}
+# マウントの伝播を private にした別のマウント名前空間で動かす。yadokari は / を rshared にする (systemd のホストと同じ。
+# Docker の rslave のため) が、gVisor の mount_test、pivot_root_test、mount_fd_test はコンテナの中の private の / を
+# 前提にしていて、shared のままだと pivot_root が EINVAL、伝播の試験が時間切れになる。/ を直接変えないのは、
+# WSL2 の chroot で動かしたときにホストの側まで変わるため
+if [ -z "$GV_PRIVATE" ] && command -v unshare > /dev/null; then
+	export GV_PRIVATE=1
+	exec unshare -m --propagation private bash "$0" "$@"
+fi
 FILTER=${2:-.}
 JOBS=${3:-4}
 G=/opt/compat/gvisor

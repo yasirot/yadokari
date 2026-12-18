@@ -1,13 +1,15 @@
 /*
  * fork の子と書き込み時コピーで共有する私有のメモリ (yadokari の src/runtime/sys.c の cow) の試験。WSL2 と同じ結果になること。
  * 1MB の読み書きの匿名の写像を N 個作って模様を書き、fork を 2 回する (yadokari は 2 回目の fork の前に置き換える)。
- * 子は模様を確かめ、書き、munmap / mprotect / madvise(DONTNEED) / mremap を試す。親は子の書き込みが見えないことを確かめる。
+ * 子は模様を確かめ、書き、munmap / mprotect / madvise(DONTNEED) / mremap と、写像を sigaltstack にしたハンドラを試す。
+ * 親は子の書き込みが見えないことを確かめる。
  *   cowfork [秒]   子を秒だけ眠らせる (外からコミットを測る。pid を出す)
  */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,6 +19,16 @@
 
 static unsigned char *r[N];
 static unsigned char *part; /* 1MB の PROT_NONE の前半だけを読み書きにしたもの (一部だけコミットした割り当て) */
+static volatile int handled;
+
+/* 代わりのスタックの上で 32KB を使うハンドラ */
+static void on_usr1(int s)
+{
+	volatile unsigned char buf[32 << 10];
+	for (int k = 0; k < (int)sizeof buf; k += 512)
+		buf[k] = (unsigned char)k;
+	handled = buf[512] == 0 && s == SIGUSR1 ? 1 : 2;
+}
 
 static int check(int i, unsigned char v, const char *who)
 {
@@ -71,6 +83,22 @@ static int child(int secs)
 	} else {
 		bad = 1;
 	}
+	/* 親が fork の前に sigaltstack にした写像の上で、親から送られたシグナルのハンドラを動かす (yadokari は fork の前に
+	 * それを書き込み時コピーの読むだけのビューにしていて、ハンドラが書くと例外の記録を積めずにプロセスごと終わった。
+	 * stress-ng の子) */
+	for (int i = 0; i < 300 && !handled; i++)
+		usleep(10000);
+	if (handled != 1) {
+		printf("子: 代わりのスタックの上のハンドラ (%d)\n", handled);
+		bad = 1;
+	}
+	/* 子が自分で sigaltstack にした、fork の前の写像の上 */
+	handled = 0;
+	stack_t ss = {.ss_sp = r[8], .ss_size = SZ};
+	if (sigaltstack(&ss, NULL) || raise(SIGUSR1) || handled != 1) {
+		printf("子: 子が付けた代わりのスタックの上のハンドラ (%d)\n", handled);
+		bad = 1;
+	}
 	if (secs) {
 		printf("子 %d (2 回目の fork)\n", getpid());
 		sleep(secs);
@@ -91,11 +119,17 @@ int main(int argc, char **argv)
 	mprotect(part, SZ / 2, PROT_READ | PROT_WRITE);
 	for (int k = 0; k < SZ / 2; k += 4096)
 		part[k] = (unsigned char)(77 + k / 4096);
+	stack_t ss = {.ss_sp = r[7], .ss_size = SZ};
+	struct sigaction sa = {.sa_handler = on_usr1, .sa_flags = SA_ONSTACK};
+	if (sigaltstack(&ss, NULL) || sigaction(SIGUSR1, &sa, NULL))
+		return 1;
 	int bad = 0;
 	for (int f = 0; f < 2; f++) {
 		pid_t c = fork();
 		if (c == 0)
 			_exit(child(f == 1 ? secs : 0));
+		usleep(50000);
+		kill(c, SIGUSR1);
 		int st;
 		waitpid(c, &st, 0);
 		if (!WIFEXITED(st) || WEXITSTATUS(st)) {

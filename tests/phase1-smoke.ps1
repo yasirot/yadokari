@@ -10,7 +10,8 @@ $tmp = [System.IO.Path]::GetTempPath()
 $tolx = { param($w) '/mnt/' + $w.Substring(0, 1).ToLower() + ($w.Substring(2) -replace '\\', '/') }
 $bt = [System.IO.Path]::GetFullPath("$PSScriptRoot\..\build\tests")
 # busybox の rootfs.img (WSL の tools/image/mkrootfs.sh で作っていた) が無ければ Ubuntu のイメージを使い、
-# rootfs.img に入れていたテストのプログラムは tests/linux/build-tests.sh が build/tests に作ったものを hostfs から動かす
+# rootfs.img に入れていたテストのプログラムは tests/linux/build-tests.sh が build/tests に作ったものを hostfs から動かす。
+# Ubuntu のイメージには vim が要る (tty の vim.txt。apt-get install vim)
 $map = @{}
 if (-not $PSBoundParameters.ContainsKey('Img') -and -not (Test-Path $Img)) {
 	$Img = [System.IO.Path]::GetFullPath("$PSScriptRoot\..\build\ubuntu-test.img")
@@ -44,7 +45,7 @@ if ($Exe -notmatch 'ydkrun') {
 	$cases += , @('/bin/thrtest')
 	# 動的リンク (Phase 2e): ld.so、共有ライブラリの mmap(PROT_EXEC)、dlopen
 	$cases += , @('/usr/bin/dyntest')
-	$cases += , @('/usr/bin/bash', '-c', 'echo $BASH_VERSION; ls -l /etc/motd | wc -l; for i in 1 2 3; do echo -n $i; done; echo')
+	$cases += , @('/usr/bin/bash', '-c', 'echo $BASH_VERSION; ls -l /proc/version | wc -l; for i in 1 2 3; do echo -n $i; done; echo')
 	$cases += , @('/usr/bin/thrtest-dyn')
 	$cases += , @('/usr/bin/sigtest-dyn')
 	# サーバー機能 (Phase 3): ソケット (Winsock の中継)、epoll、eventfd など、AF_UNIX、共有メモリ、SysV IPC

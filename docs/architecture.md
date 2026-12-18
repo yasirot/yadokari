@@ -270,6 +270,11 @@ vfork（`CLONE_VM | CLONE_VFORK`）は Windows のプロセスを複製せず、
 動かす（`src/runtime/thread.c` の `thread_vfork`）。glibc の posix_spawn と system()、Go の os/exec、Python の
 subprocess、dash の外部コマンド、gcc のドライバがこの道を通る。子の LKL のタスクは、fork と同じく別のプロセスになる。
 
+`CLONE_VFORK` の無い `CLONE_VM` の clone（メモリを共有する別のプロセス）も同じ道で動かし、親は待たない。
+`CLONE_SIGHAND` があれば、シグナルの処理方法を ydkproc の表でも LKL のタスクでも親と共有する。名前空間の旗は LKL の
+タスクの側で効く。同じ Windows のプロセスの中なので、子が動いている間に親のプロセスが終わるか execve すると、子も
+終わる（Linux では子が残る）。親の中で動かしている子（vfork と CLONE_VM の子）からのスレッドの作成は断る（ENOSYS）。
+
 ### execve
 
 同じ Windows のプロセスの中で入れ替えず、別の ydkproc に引き継ぐ。起動の待ち時間を隠すため、ydkd はスロットの

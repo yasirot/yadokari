@@ -84,6 +84,7 @@ public static class Settings
         new("メモリ", "memory-min", "メモリ (最小)", "起動時に確保するメモリ (128M〜64G)。空なら 256M です。", SettingKind.Size),
         new("メモリ", "memory-max", "メモリ (最大)", "足りなくなると 64MB ずつここまで増やします (128M〜64G)。空なら 4G か RAM の半分の小さいほうです。", SettingKind.Size),
         new("メモリ", "memory-return", "未使用メモリの返却 (試験的)", "Linux 側で使っていないメモリを Windows に返します。", SettingKind.Bool, "false"),
+        new("メモリ", "fork-share", "fork のメモリの共有 (試験的)", "fork した子とメモリを共有して、Windows のコミットを減らします (Waydroid など)。自分でスタックを作るプログラム (コルーチンなど) が落ちることがあります。", SettingKind.Bool, "false"),
         new("メモリ", "file-cache", "ファイルキャッシュ (試験的)",
             "ライブラリや APK などの読み取り専用のファイルを、このフォルダにキャッシュしてメモリを節約します。自分だけがアクセスできるフォルダにしてください。", SettingKind.Folder),
 

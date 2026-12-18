@@ -547,6 +547,23 @@ static int on_altstack(const struct lthread *t, u64 sp)
 }
 
 /*
+ * ハンドラが動くスタックの、fork の子と共有している読むだけのページを書けるようにする (sys.c の mem_cow_stack)。代わりの
+ * スタックならその全体 (上から 1MB まで)、ふつうのスタックなら新しい sp の下 64KB から元の rsp まで
+ */
+static void cow_stack_for(const struct lthread *t, u64 sp, u64 rsp, int onstack)
+{
+	u64 lo, hi;
+	if (onstack) {
+		hi = t->altstack.sp + t->altstack.size;
+		lo = t->altstack.size > (1ull << 20) ? hi - (1ull << 20) : t->altstack.sp;
+	} else {
+		hi = rsp;
+		lo = sp > (64ull << 10) ? sp - (64ull << 10) : 0;
+	}
+	mem_cow_stack(lo, hi);
+}
+
+/*
  * 中断された syscall をやり直すように c を書き換える (Linux は rax = 番号、rip を syscall 命令に戻す)。
  * 速い経路にした syscall 命令は int3 になっていて、そこからやり直すと VEH の経路になる (Windows が例外の記録を
  * Linux のスタックに積み、Go のゴルーチンのスタックからはみ出す)。トランポリンの中の、コピーした命令の次に戻す
@@ -673,6 +690,7 @@ static void setup_frame32(CONTEXT *c, int s, const struct ksa *a, const u8 *info
 	sp = ((sp + 4) & ~15ull) - 4; /* ハンドラの入口で (esp + 4) が 16 の倍数 */
 	if (onstack && !on_altstack(t, sp))
 		lk_sigexit(S_SEGV);
+	cow_stack_for(t, sp, (u32)c->Rsp, onstack);
 	struct sigtramp *tr = &t->tramp;
 	u8 *fp = tr->buf + (fpdst - sp);
 	memset(tr->buf, 0, fpdst + FP32_SIZE - sp);
@@ -834,6 +852,7 @@ static void setup_frame(CONTEXT *c, int s, const struct ksa *a, const u8 *info, 
 	 * (get_sigframe が -1 を返し、force_sigsegv で既定の動作になる) */
 	if (onstack && !on_altstack(t, sp))
 		lk_sigexit(S_SEGV);
+	cow_stack_for(t, sp, c->Rsp, onstack);
 	/*
 	 * Linux のスタックの rsp より下は、いまこの VEH を実行している例外の処理 (CONTEXT を含む) が
 	 * 使っているので、ここでは書けない。同じ形でスレッドのバッファに組み立てておき、VEH から戻った後に
@@ -1120,6 +1139,7 @@ struct mon {
 	struct lthread *volatile t;
 	volatile LONG sleeping; /* go で眠っている (sig_monitor_start が見る) */
 	volatile LONG quit;     /* 使い回さずに終わる */
+	volatile LONG quit_sent; /* quit を立てた側が go を鳴らし終えた (それまで監視スレッドは go を閉じず、m を解放しない) */
 };
 /* 手放した後に次のスレッドを回って待つ長さ (TSC のサイクル。3GHz で約 50µs。thread.c の WORKER_SPIN と同じ考え) */
 #define MON_SPIN 150000ull
@@ -1154,6 +1174,12 @@ static DWORD WINAPI sig_thread(void *arg)
 		if (!n)
 			break;
 	}
+	/* 回って待つ間に quit を見て抜けたとき、sig_monitor_stop はまだ go を鳴らしている途中かもしれない。先に閉じると
+	 * 閉じたハンドルを鳴らし (厳しいハンドルの確かめで例外になり、Linux のプロセスに SIGSEGV が届いていた。stress-ng の
+	 * pthread)、解放した m を読む */
+	if (__atomic_load_n(&m->quit, __ATOMIC_SEQ_CST))
+		while (!__atomic_load_n(&m->quit_sent, __ATOMIC_ACQUIRE))
+			_mm_pause();
 	CloseHandle(m->go);
 	CloseHandle(m->parked);
 	free(m);
@@ -1284,6 +1310,7 @@ void sig_monitor_stop(struct lthread *t)
 	if (!keep) {
 		__atomic_store_n(&m->quit, 1, __ATOMIC_SEQ_CST); /* t が NULL のまま起こすと終わる */
 		SetEvent(m->go);
+		__atomic_store_n(&m->quit_sent, 1, __ATOMIC_RELEASE); /* この後 m を触らない */
 	}
 }
 

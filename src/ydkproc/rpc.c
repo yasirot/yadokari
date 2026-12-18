@@ -466,6 +466,22 @@ i64 lk_debug_me(u64 teb_off, u64 trap, u64 kstack_size)
 /* --- スレッド ----------------------------------------------------------------- */
 static struct rpc *kept_take(uint64_t slot);
 
+/*
+ * ydkd が渡したスロットの番地に写す。ydkd はスロットの番号を 1024 個から順繰りに使うが、スレッドを大量に作って壊すと
+ * (stress-ng の pthread)、このプロセスの終わりかけのスレッドがまだビューを外していない番号が 1 周して回ってきて、
+ * ERROR_INVALID_ADDRESS になる (pthread_create が失敗し、ydkd の側のタスクが残っていた)。そのスレッドはすぐ外すので、
+ * 少し待って写し直す (200ms ほどまで)
+ */
+static struct lkp_slot *map_slot(HANDLE sec, uint64_t slot)
+{
+	for (int i = 0;; i++) {
+		struct lkp_slot *s = MapViewOfFileEx(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0, (void *)slot);
+		if (s || GetLastError() != ERROR_INVALID_ADDRESS || i >= 220)
+			return s;
+		Sleep(i < 20 ? 0 : 1);
+	}
+}
+
 void *lk_thread_new(long *tid)
 {
 	i64 a[6] = {0};
@@ -493,10 +509,9 @@ void *lk_thread_new(long *tid)
 		/* 取っておいたつもりのスロットを ydkd が使い回さずに手放し (スレッドの作成に失敗したときなど)、同じ番地を新しい
 		 * スロットに使った: 取っておいたものを外して写し直す */
 		struct rpc *k = kept_take(f.slot);
-		if (k) {
+		if (k)
 			rpc_close(k);
-			s = MapViewOfFileEx(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0, (void *)f.slot);
-		}
+		s = map_slot(sec, f.slot);
 	}
 	if (!s) {
 		lkr_log("スレッドのスロットを %p にマップできません (err %lu)", (void *)f.slot, GetLastError());
@@ -702,6 +717,14 @@ i64 lk_fork(u64 flags)
 		CloseHandle(cur->resp);
 		CloseHandle(cur->sig);
 		struct lkp_slot *s = MapViewOfFileEx(csec, FILE_MAP_ALL_ACCESS, 0, 0, 0, (void *)f.slot);
+		if (!s && GetLastError() == ERROR_INVALID_ADDRESS) {
+			/* 親の終わりかけのスレッドがまだ外していなかったスロットのビューが、同じ番地に複製されている (map_slot の注釈。
+			 * 子にはそのスレッドが無いので、ここで外す。ほかのスレッドの分は thread_after_fork が外す) */
+			MEMORY_BASIC_INFORMATION mi;
+			if (VirtualQuery((void *)f.slot, &mi, sizeof mi) && mi.Type == MEM_MAPPED && (uint64_t)mi.AllocationBase == f.slot)
+				UnmapViewOfFile((void *)f.slot);
+			s = MapViewOfFileEx(csec, FILE_MAP_ALL_ACCESS, 0, 0, 0, (void *)f.slot);
+		}
 		if (!s)
 			TerminateProcess(GetCurrentProcess(), 255);
 		cur->slot = s;
@@ -793,7 +816,7 @@ void *lk_vfork_new(u64 flags, long *tid)
 	struct lkp_fork f = *(struct lkp_fork *)lkp_data(rpc_slot);
 	HANDLE sec = (HANDLE)(uintptr_t)f.section, req = (HANDLE)(uintptr_t)f.req, resp = (HANDLE)(uintptr_t)f.resp,
 	       sig = (HANDLE)(uintptr_t)f.sig;
-	struct lkp_slot *s = MapViewOfFileEx(sec, FILE_MAP_ALL_ACCESS, 0, 0, 0, (void *)f.slot);
+	struct lkp_slot *s = map_slot(sec, f.slot);
 	if (!s) {
 		lkr_log("vfork の子のスロットを %p にマップできません (err %lu)", (void *)f.slot, GetLastError());
 		CloseHandle(sec);

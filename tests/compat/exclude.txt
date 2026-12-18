@@ -5,7 +5,7 @@
 #   [hostsock]  AF_INET / AF_INET6 は Winsock への中継 (パッチ 0006)。Windows の TCP / UDP の振る舞いになる
 #   [nommu]     LKL は MMU なし。プロセスのメモリはカーネル (LKL) の外 (ydkproc) にある
 #   [noconfig]  LKL に無い機能 (NUMA、io_uring、landlock、AIO など)
-#   [proc]      Linux のプロセスとスレッドは Windows のプロセスとスレッド。fork は複製、CLONE_VM は共有できない
+#   [proc]      Linux のプロセスとスレッドは Windows のプロセスとスレッド。fork は複製、CLONE_VM の子は親の中のスレッド
 #   [privmap]   ファイルの MAP_PRIVATE は読み込んだコピー。ファイルの終わりより先の SIGBUS や、後からのファイルの変更は見えない
 #   [env]       試験の環境の違い (WSL2 のカーネルの版、CPU の数、時間の測り方)
 
@@ -40,7 +40,6 @@ gvisor ^proc_pid_coredump_test/ # [noconfig] コアダンプは作らない (/pr
 gvisor ^posix_acl_test/ # [noconfig] POSIX ACL は入れていない
 gvisor ^mount_test/MountTest\.Tmpfs # [nommu] tmpfs は ramfs (大きさの制限、fallocate が無い)
 gvisor ^openat2_test/Openat2Test\..*RaceWithMount # [env] マウントと競合させる試験は時間の進み方に依る
-gvisor ^openat2_test/Openat2Test\.(Beneath|InRoot)RaceWithRename # [env] LKL は CPU が1つで、カーネルの中では横取りされないので、パスをたどる途中に rename が割り込まない (EAGAIN が起きない)
 gvisor ^cgroup2_test/Cgroup2Test\.CpusetRejectsImpossibleCpu # [noconfig] cpuset は SMP が要る (GTEST_SKIP)
 gvisor ^pidfd_test/PidfdTest\.PidfdThread # [env] PIDFD_THREAD の 6.15 からの振る舞い (LKL は 6.12。GTEST_SKIP)
 gvisor ^mount_fd_test/(MoveMountTest\.(MoveMountOntoDetached|MoveMountSubmountToFs)|OpenTreeTest\.OpenTreeClone(NonRecursive|Recursive)OnDetached|OpenTreeTest\.OpenTreeCloneAsOverlayLowerdir) # [env] 切り離したマウントへの move_mount、open_tree の複製を overlayfs の下の層にするのは 6.15 から (LKL は 6.12)
@@ -55,6 +54,7 @@ gvisor ^madvise_test/MadviseDontfork # [proc] fork は Windows のプロセス�
 gvisor ^madvise_test/MadviseDontneedTest\.CleansPrivateFileHugePage # [privmap] ファイルの私有の写像の MADV_DONTNEED はファイルの中身に戻らない
 gvisor ^mmap_test/.*(SigBus|SIGBUS)|^mmap_test/MMapFileTest\.MapOffsetBeyondEnd|^write_test/WriteTest\.PartialWriteSIGBUS|^socket_unix(_pair)?_test/.*SendFromMmapBeyondEof # [privmap] ファイルの終わりより先の写像は SIGBUS にならない
 gvisor ^mmap_test/MMapTest\.ExceedLimitData # [nommu] RLIMIT_DATA は数えない
+gvisor ^mmap_test/MMapTest\.ExceedLimitAS # [nommu] RLIMIT_AS はコミットで数えるが、VmSize は ydkproc の予約 (brk の 256MB など) を含むので、「VmSize + いくら」の上限が大きくなる
 gvisor ^dup_test/RlimitTest\.DupLimitedByNROpenSysctl # [nommu] 400 万個の fd の表 (32MB) を取れない (MMU なしの vmalloc は連続した領域で、4MB まで)
 gvisor ^shm_test/ # [nommu] SysV 共有メモリの shmat は ydkd が行い、LKL の shm_nattch は写しているプロセスがあれば 1 (いくつあっても)、shm_atime は最初の shmat だけ
 gvisor ^mount_test/MountTest\.(MMapWithExecProtFailsOnNoExecFile|MProtectWithNoExecProtFailsOnNoExecFile) # [nommu] noexec のマウントの写像の確かめはしない
@@ -62,9 +62,6 @@ gvisor ^partial_bad_buffer_test/ # [nommu] 一部が不正なバッファは、L
 gvisor ^readv_test/ReadvTest\.IovecOutsideTaskAddressRangeInNonemptyArray|^readv_test/ReadvTestNoFixture\.TruncatedAtMax # [nommu] 同上。2GB 近い readv はキャラクタデバイスではスロットの大きさで切れる
 
 # --- gVisor: プロセスとスレッド ---
-gvisor ^wait_test/Waiters/(WaitAnyChildTest\.(CloneSIGCHLD|ForkAndClone)|WaitSpecificChildTest\.(CloneSIGCHLD|CloneNoSIGCHLD|CloneAfterExit|CloneWCLONE|WALL))/ # [proc] CLONE_VM で別のプロセスを作る clone (CLONE_THREAD なし) は無い (ENOSYS)
-gvisor ^wait_test/Waiters/(WaitAnyChildTest\.WaitWNOHANG|WaitSpecificChildTest\.AfterChildExecve/0) # [proc] 上の ForkAndClone などは fork した子を回収せずに終わるので、続けて動かすとその子が見つかる (1ケースずつなら通る)
-gvisor ^processes_test/Processes\.SetsidOrphansSharedSignalHandlers # [proc] 同上 (CLONE_SIGHAND | CLONE_VM)
 gvisor ^32bit_test/|^arch_prctl_test/ArchPrctlTest\.CheckCPUIDFault|^exceptions_test/|^sysret_test/|^fpsig_(mut|nested)_test/ # [proc] 32 ビットのコード、int 0x80、sysret の境界、CPU の例外の細部は Windows の上の ydkproc と違う
 gvisor ^futex_test/.*PIWithOrdinaryWaiter # [proc] futex で待つスレッドは LKL では眠っていない (/proc/<pid>/task/<tid>/stat が S にならない)
 gvisor ^ptrace_test/PtraceTest\.(.*Sysemu.*|ChangeRegSetInOptSyscall|SingleStep) # [proc] PTRACE_SYSEMU とシングルステップは無い
@@ -98,3 +95,8 @@ python ^case/\.test\.test_ssl\.TestPreHandshakeClose\.test_preauth_data_to_tls_(
 go ^test/runtime\.TestPallocDataFindScavengeCandidate/PreserveHugePage # [env] huge page (THP) が無い環境では作られないサブテスト (physHugePageSize が 0)。WSL2 のカーネルには THP がある
 stress ^sockpair$ # [env] AF_UNIX の組を fd の上限 (hard 4096) まで開いて送信のバッファを埋め、1 本で約 420MB の skb を使う。LKL のメモリの既定は 256M で (WSL2 のカーネルは数 GB)、カーネルの OOM killer は ydkproc のプロセスを止められないので ENOBUFS になる (1 本なら mem=1024M で通る)
 stress ^env$ # [env] 環境変数を足し続けて、コミットの守りの残り (約 2GB) まで Windows のコミットを使い切る。Claude Code がメモリ不足とみなして試験を止めるので、結果に SKIP を先に書いて飛ばす
+stress ^physpage$ # [nommu] /proc/self/pagemap が無い (プロセスのページは ydkproc にあり、LKL はその物理番地を知らない)
+stress ^remap$ # [nommu] remap_file_pages は MMU の無いカーネルに無い (ENOSYS)
+stress ^aiol$ # [noconfig] io_setup が無い (AIO の輪はユーザーのメモリに置くので、プロセスのメモリが LKL の外にある形では作れない)
+stress ^(numa|pci|rawdev)$ # [env] NUMA のノード、PCI の sysfs、生のブロックデバイスが無い (SKIP)
+stress ^sctp$ # [noconfig] SCTP は LKL に入れておらず、Winsock にも無い (stress-ng は SKIP にするが、先に終わった本数で PASS にも数える)

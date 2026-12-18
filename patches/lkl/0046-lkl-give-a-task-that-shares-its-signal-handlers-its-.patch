@@ -1,0 +1,99 @@
+From a4ad8536dd1009ed98879b89f0f6496333df6f59 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 16:47:45 +0900
+Subject: [PATCH] lkl: give a task that shares its signal handlers its own on
+ execve
+
+A host task created with CLONE_SIGHAND but without CLONE_THREAD shares
+its signal handlers with another process, as with clone(CLONE_VM |
+CLONE_SIGHAND). On execve() the kernel gives such a task its own copy of
+the handlers (unshare_sighand() in de_thread()) before it resets them to
+SIG_DFL, so the other process keeps its handlers. The execve() of host
+tasks is done by the application (see host_task_exec_creds()), which
+resets the handlers with rt_sigaction(), and unshare(CLONE_SIGHAND)
+refuses a shared table, so the reset also changed the handlers of the
+other process, which was then killed by the next signal it had a handler
+for.
+
+Make LKL_EXEC_CREDS_DONE, which the application calls once the execve()
+can no longer fail and before it resets the handlers, also do what
+unshare_sighand() does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/kernel/exec.c | 38 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/arch/lkl/kernel/exec.c b/arch/lkl/kernel/exec.c
+index b115607d8..0df782a00 100644
+--- a/arch/lkl/kernel/exec.c
++++ b/arch/lkl/kernel/exec.c
+@@ -47,6 +47,7 @@
+ #include <linux/sched/mm.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
++#include <linux/signal.h>
+ #include <linux/syscalls.h>
+ #include <linux/uaccess.h>
+ #include <linux/user_namespace.h>
+@@ -54,6 +55,37 @@
+ #include <linux/mnt_idmapping.h>
+ #include <asm/host_ops.h>
+ 
++/*
++ * as unshare_sighand() in fs/exec.c: a task that shares its signal handlers
++ * with another process (CLONE_SIGHAND without CLONE_THREAD) gets its own copy
++ * before execve() resets them, so that the other process keeps its handlers
++ */
++static int exec_unshare_sighand(struct task_struct *me)
++{
++	struct sighand_struct *oldsighand = me->sighand;
++	struct sighand_struct *newsighand;
++
++	if (refcount_read(&oldsighand->count) == 1)
++		return 0;
++
++	newsighand = kmem_cache_alloc(sighand_cachep, GFP_KERNEL);
++	if (!newsighand)
++		return -ENOMEM;
++
++	refcount_set(&newsighand->count, 1);
++
++	write_lock_irq(&tasklist_lock);
++	spin_lock(&oldsighand->siglock);
++	memcpy(newsighand->action, oldsighand->action,
++	       sizeof(newsighand->action));
++	rcu_assign_pointer(me->sighand, newsighand);
++	spin_unlock(&oldsighand->siglock);
++	write_unlock_irq(&tasklist_lock);
++
++	__cleanup_sighand(oldsighand);
++	return 0;
++}
++
+ /* as bprm_fill_uid() in fs/exec.c */
+ static void fill_uid(struct linux_binprm *bprm, struct file *file)
+ {
+@@ -240,6 +272,9 @@ static struct user_namespace *exec_mm_user_ns(struct user_namespace *ns,
+  * LKL_EXEC_CREDS_DONE drops them once the execve() can no longer fail.
+  * Both also end the program kept by host_task_exec_file(): DONE makes it
+  * the executable file of the process, REVERT closes it and its interpreter.
++ * DONE also gives the calling task its own signal handlers if it shares them
++ * with another process (CLONE_SIGHAND without CLONE_THREAD), as execve()
++ * does before it resets them, so that the application can reset them.
+  *
+  * Returns 1 if the program is to run in secure mode (AT_SECURE: the
+  * credentials changed), 0 if not, or a negative error (the credentials are
+@@ -270,7 +305,8 @@ SYSCALL_DEFINE3(host_task_exec_creds, const char __user *, filename, int, fd,
+ 				abort_creds(old);
+ 			exec_done(file);
+ 			exec_file_put(file);
+-			return 0;
++			/* as begin_new_exec() before the handlers are reset */
++			return exec_unshare_sighand(current);
+ 		}
+ 		exec_file_put(file);
+ 		exec_file_put(ti->exec_interp);
+-- 
+2.53.0
+

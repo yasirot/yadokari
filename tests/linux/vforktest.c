@@ -5,6 +5,7 @@
  * VFORKTEST_HOLD=秒 で終わる前に止まる (外からハンドルの数を見る)。YDK_NOVFORK=1 の ydkd (fork で代わりにする) では
  * ENOENT と親のメモリへの書き込みが NG になる (Linux と違う、前からの形)
  * clone(CLONE_VM|CLONE_VFORK|CLONE_FILES) の子が開いた fd を親が使う (pasta の NS_CALL の形)
+ * CLONE_VM だけの子 (親は待たない): 並んで動く、SIGTERM、execve、8 本同時。CLONE_SIGHAND で処理方法を共有する子
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -46,6 +47,47 @@ static int files_exec_child(void *a)
 	(void)a;
 	execl("/bin/true", "true", (char *)0);
 	_exit(127);
+}
+
+static volatile int vm_go, vm_seen, vm_count;
+static int vm_child(void *a)
+{
+	(void)a;
+	while (!vm_go)
+		;
+	vm_seen = getpid();
+	return 9;
+}
+static int vm_sleeper(void *a)
+{
+	(void)a;
+	for (;;)
+		pause();
+}
+static int vm_adder(void *a)
+{
+	(void)a;
+	for (int i = 0; i < 1000; i++)
+		__atomic_add_fetch(&vm_count, 1, __ATOMIC_SEQ_CST);
+	return 0;
+}
+
+/* CLONE_SIGHAND: 子が入れたハンドラは親にも効く。親が後から入れたハンドラで子もシグナルを受ける */
+static volatile int sh_got_child, sh_ready, sh_parent_set;
+static void h_sh(int s) { (void)s; sh_got_child++; }
+static int sh_installer(void *a)
+{
+	(void)a;
+	signal(SIGURG, h_sh);
+	return 0;
+}
+static int sh_waiter(void *a)
+{
+	(void)a;
+	sh_ready = 1;
+	while (!sh_got_child)
+		pause();
+	return 4;
 }
 
 static volatile int stop;
@@ -215,6 +257,65 @@ int main(int argc, char **argv)
 	      (int)c, st, cfd, ok1);
 	if (cfd >= 0)
 		close(cfd);
+
+	/* CLONE_VM だけ (CLONE_VFORK なし): 親は待たずに続き、子と同じメモリで並んで動く */
+	static char vstk[8][64 * 1024];
+	vm_go = 0;
+	vm_seen = 0;
+	c = clone(vm_child, vstk[0] + sizeof vstk[0], CLONE_VM | SIGCHLD, NULL);
+	vm_go = 1; /* 親が待っていたら子は回り続ける */
+	wc = c > 0 ? waitpid(c, &st, 0) : -1;
+	CHECK(wc == c && WIFEXITED(st) && WEXITSTATUS(st) == 9 && vm_seen == c, "CLONE_VM の子が親と並んで動き、親のメモリに書く (c %d、0x%x、見た pid %d)",
+	      (int)c, st, vm_seen);
+	c = clone(vm_sleeper, vstk[0] + sizeof vstk[0], CLONE_VM | SIGCHLD, NULL);
+	usleep(50000);
+	int kr = c > 0 ? kill(c, SIGTERM) : -1;
+	wc = c > 0 ? waitpid(c, &st, 0) : -1;
+	CHECK(kr == 0 && wc == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM, "CLONE_VM の子に SIGTERM (c %d、0x%x)", (int)c, st);
+	c = clone(files_exec_child, vstk[0] + sizeof vstk[0], CLONE_VM | SIGCHLD, NULL);
+	wc = c > 0 ? waitpid(c, &st, 0) : -1;
+	CHECK(wc == c && WIFEXITED(st) && WEXITSTATUS(st) == 0, "CLONE_VM の子の execve (c %d、0x%x)", (int)c, st);
+	vm_count = 0;
+	pid_t vc[8];
+	int vok = 1;
+	for (int i = 0; i < 8; i++)
+		vc[i] = clone(vm_adder, vstk[i] + sizeof vstk[i], CLONE_VM | SIGCHLD, NULL);
+	for (int i = 0; i < 8; i++)
+		if (vc[i] <= 0 || waitpid(vc[i], &st, 0) != vc[i] || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+			vok = 0;
+	CHECK(vok && vm_count == 8 * 1000, "CLONE_VM の子 8 本が同じ変数に足す (%d)", vm_count);
+
+	/* CLONE_VM | CLONE_SIGHAND (LinuxThreads や gVisor の wait_test の形) */
+	signal(SIGURG, SIG_DFL);
+	sh_got_child = 0;
+	c = clone(sh_installer, vstk[0] + sizeof vstk[0], CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | SIGCHLD, NULL);
+	wc = c > 0 ? waitpid(c, &st, 0) : -1;
+	raise(SIGURG);
+	CHECK(wc == c && sh_got_child == 1, "CLONE_SIGHAND の子が入れたハンドラが親で動く (c %d、%d 回)", (int)c, sh_got_child);
+	signal(SIGUSR2, SIG_DFL);
+	sh_got_child = 0;
+	sh_ready = 0;
+	c = clone(sh_waiter, vstk[0] + sizeof vstk[0], CLONE_VM | CLONE_SIGHAND | SIGCHLD, NULL);
+	while (c > 0 && !sh_ready)
+		usleep(1000);
+	signal(SIGUSR2, h_sh); /* clone の後に入れる: LKL の子のタスクも同じ処理方法を見ていなければ子は死ぬ */
+	kr = c > 0 ? kill(c, SIGUSR2) : -1;
+	wc = c > 0 ? waitpid(c, &st, 0) : -1;
+	CHECK(kr == 0 && wc == c && WIFEXITED(st) && WEXITSTATUS(st) == 4, "親が後から入れたハンドラで CLONE_SIGHAND の子が受ける (c %d、0x%x)",
+	      (int)c, st);
+	signal(SIGUSR2, h_usr2);
+	/* CLONE_SIGHAND の子の execve は、処理方法を自分だけのものにしてから既定に戻す (親のハンドラは残る。LKL のパッチ 0046) */
+	for (int v = 0; v < 2; v++) {
+		signal(SIGURG, h_sh);
+		sh_got_child = 0;
+		c = clone(files_exec_child, vstk[0] + sizeof vstk[0], CLONE_VM | CLONE_SIGHAND | (v ? CLONE_VFORK : 0) | SIGCHLD, NULL);
+		wc = c > 0 ? waitpid(c, &st, 0) : -1;
+		raise(SIGURG);
+		CHECK(wc == c && WIFEXITED(st) && WEXITSTATUS(st) == 0 && sh_got_child == 1,
+		      "CLONE_SIGHAND%s の子が execve しても親のハンドラが残る (c %d、0x%x、%d 回)", v ? " | CLONE_VFORK" : "", (int)c, st,
+		      sh_got_child);
+	}
+	signal(SIGURG, SIG_DFL);
 
 	printf(fails ? "NG %d 件\n" : "全部 OK\n", fails);
 	if (getenv("VFORKTEST_HOLD")) {

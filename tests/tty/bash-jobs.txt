@@ -49,7 +49,7 @@ send jobs\r
 expect Stopped
 send kill -CONT %1; sleep 0.3; jobs\r
 expect Running
-send kill %1\r
+send kill %1; sleep 0.3\r
 expect Terminated
 
 # 後ろのジョブが端末から読むと SIGTTIN で止まる
@@ -57,7 +57,7 @@ send cat &\r
 expect P>
 send sleep 0.5\r
 expect Stopped
-send kill -9 %1\r
+send kill -9 %1; sleep 0.3\r
 expect Killed
 
 # 大きさの変更 (SIGWINCH)

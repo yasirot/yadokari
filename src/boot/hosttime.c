@@ -9,6 +9,7 @@
  *   (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION。timeBeginPeriod なしで 1ms 未満の精度) 1つとそれを待つスレッドにする
  */
 #include <windows.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <x86intrin.h>
 #include <cpuid.h>
@@ -90,6 +91,11 @@ static void sched_clock_init(void)
 	sc_mult = (unsigned long long)(((unsigned __int128)ns << 32) / (t1 - t0));
 	sc_tsc0 = t0;
 	lkl_host_ops.sched_clock = ht_sched_clock_tsc;
+	/* ydkproc の CPU 時間の時計 (vdso.c の cpu_ns。使った CPU のサイクル数を ns にする) にも渡す。この後に作る ydkproc は
+	 * 環境を引き継ぐ */
+	char mult[24];
+	snprintf(mult, sizeof mult, "%llx", sc_mult);
+	SetEnvironmentVariableA("YDK_TSC_MULT", mult);
 }
 
 struct htimer {

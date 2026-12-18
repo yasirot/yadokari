@@ -156,17 +156,52 @@ struct vm_counters {
 		private_usage, private_ws, shared_commit;
 };
 
-/*
- * Windows のプロセスのメモリを、Linux の /proc/<pid>/stat、statm、status の形 (patches/lkl/0034 の struct lkl_task_mem)
- * にする。仮想の大きさは予約を含む (Linux の VmSize も PROT_NONE の写像を含む)。共有の常駐は作業セットのうち
- * プライベートでないもの (DLL、写したファイル、共有の区画)、data はプライベートのコミット
- */
-int win_task_mem(HANDLE proc, struct lkl_task_mem *mem)
+typedef LONG(NTAPI *QueryFn)(HANDLE, int, void *, ULONG, ULONG *);
+
+static QueryFn vm_query(void)
 {
-	typedef LONG(NTAPI *QueryFn)(HANDLE, int, void *, ULONG, ULONG *);
 	static QueryFn query;
 	if (!query)
 		query = (QueryFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+	return query;
+}
+
+/*
+ * 仮想の大きさの基準。Windows はどのプロセスにも予約を置き (この PC の Windows 11 では 4GB と 32MB。cmd.exe にもある)、
+ * ydkproc.exe と DLL の分もあるので、Windows の VirtualSize をそのまま VmSize にすると、bash でも 4.4GB になる。
+ * 「VmSize + いくら」を RLIMIT_AS にするプログラム (gVisor の mmap_test の ExceedLimitAS) は上限が 4GB 大きくなり、
+ * 上限を越える mmap が通っていた。Linux のコードをまだ動かしていない ydkproc (起動し終えて go を待つ予備) の
+ * VirtualSize を基準にして、VmSize と VmPeak から引く。Linux の写像を含まないので、測ったうちの最小を使う
+ * (fork の子もひな形の複製の予備も、Windows の分は同じ)。測るまでは 0 で、引かない
+ */
+static u64 vsize_base;
+
+int win_task_mem_has_base(void)
+{
+	return __atomic_load_n(&vsize_base, __ATOMIC_RELAXED) != 0;
+}
+
+void win_task_mem_base(HANDLE proc)
+{
+	struct vm_counters vm = {0};
+	QueryFn query = vm_query();
+	if (!query || query(proc, 3 /* ProcessVmCounters */, &vm, offsetof(struct vm_counters, private_ws), NULL) < 0 ||
+	    !vm.virtual_size)
+		return;
+	u64 v = vm.virtual_size, cur = __atomic_load_n(&vsize_base, __ATOMIC_RELAXED);
+	while ((!cur || v < cur) &&
+	       !__atomic_compare_exchange_n(&vsize_base, &cur, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+		;
+}
+
+/*
+ * Windows のプロセスのメモリを、Linux の /proc/<pid>/stat、statm、status の形 (patches/lkl/0034 の struct lkl_task_mem)
+ * にする。仮想の大きさは予約を含み (Linux の VmSize も PROT_NONE の写像を含む)、Windows の分 (vsize_base) を引く。
+ * 共有の常駐は作業セットのうちプライベートでないもの (DLL、写したファイル、共有の区画)、data はプライベートのコミット
+ */
+int win_task_mem(HANDLE proc, struct lkl_task_mem *mem)
+{
+	QueryFn query = vm_query();
 	if (!query)
 		return -38; /* ENOSYS */
 	struct vm_counters vm = {0};
@@ -179,8 +214,9 @@ int win_task_mem(HANDLE proc, struct lkl_task_mem *mem)
 	}
 	if (st < 0)
 		return -3; /* ESRCH */
-	mem->vsize = vm.virtual_size;
-	mem->vpeak = vm.peak_virtual;
+	u64 base = __atomic_load_n(&vsize_base, __ATOMIC_RELAXED);
+	mem->vsize = vm.virtual_size > base ? vm.virtual_size - base : 0;
+	mem->vpeak = vm.peak_virtual > base ? vm.peak_virtual - base : 0;
 	mem->rss = vm.ws;
 	mem->hwm = vm.peak_ws;
 	mem->rss_shared = vm.ws > vm.private_ws ? vm.ws - vm.private_ws : 0;

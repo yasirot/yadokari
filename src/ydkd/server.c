@@ -858,9 +858,12 @@ static int task_cputime(int pid, int group, unsigned long long *utime, unsigned 
 	return r;
 }
 
+static void spare_probe_base(void);
+
 static int task_mem(int pid, struct lkl_task_mem *mem)
 {
 	int r = -3; /* ESRCH */
+	spare_probe_base();
 	AcquireSRWLockShared(&slot_lock);
 	for (unsigned i = 0; i < slot_lim; i++) {
 		struct server *t = slot_live_locked(i);
@@ -1589,6 +1592,8 @@ static int use_spare(struct server *s, PROCESS_INFORMATION *pi)
 	if (!ok)
 		return 0;
 	int alive = WaitForSingleObject(spare.proc, 0) == WAIT_TIMEOUT;
+	if (alive && ready)
+		win_task_mem_base(spare.proc); /* 起動し終えて go を待つ予備: VmSize から引く Windows の分 (util.c) */
 	HANDLE cur = GetCurrentProcess(), h[4] = {s->section, s->req, s->resp, s->sig}, d[4] = {0};
 	for (int i = 0; alive && i < 4; i++)
 		alive = DuplicateHandle(cur, h[i], spare.proc, &d[i], 0, TRUE, DUPLICATE_SAME_ACCESS);
@@ -1610,6 +1615,21 @@ static int use_spare(struct server *s, PROCESS_INFORMATION *pi)
 	UnmapViewOfFile(spare.ctl);
 	CloseHandle(spare.ctl_section);
 	return alive;
+}
+
+/* VmSize から引く Windows の分をまだ測っていなければ、起動し終えて go を待つ予備で測る (最初のプロセスは
+ * 予備を使わずに作るので、use_spare で測るまで引けない)。待っている予備が無ければ次に読まれたとき */
+static void spare_probe_base(void)
+{
+	if (win_task_mem_has_base())
+		return;
+	AcquireSRWLockShared(&spare_lock);
+	for (int i = 0; i < spare_n; i++)
+		if (spares[i].ctl->ready) {
+			win_task_mem_base(spares[i].proc);
+			break;
+		}
+	ReleaseSRWLockShared(&spare_lock);
 }
 
 int server_spawn(struct server *s, PROCESS_INFORMATION *pi)
@@ -2693,6 +2713,10 @@ static long long do_fork(struct server *s, unsigned long long cflags)
 								LKL_CLONE_NEWIPC | LKL_CLONE_NEWPID | LKL_CLONE_NEWNET |
 								LKL_CLONE_NEWCGROUP | LKL_CLONE_NEWUSER | LKL_CLONE_FILES |
 								LKL_CLONE_FS));
+	/* CLONE_VM と一緒の CLONE_SIGHAND (親の ydkproc の中で動かす子。thread.c の thread_vfork): LKL のタスクでも処理方法を
+	 * 共有する (親が後から入れたハンドラのシグナルを、LKL が子の既定の動作で終わらせないように) */
+	if ((cflags & (LKL_CLONE_VM | LKL_CLONE_SIGHAND)) == (LKL_CLONE_VM | LKL_CLONE_SIGHAND))
+		hflags |= LKL_CLONE_SIGHAND;
 	long tid = server_start(c, s->tid, hflags, 0);
 	if (tid < 0) {
 		WaitForSingleObject(c->done, INFINITE);
@@ -2714,8 +2738,9 @@ static long long do_fork(struct server *s, unsigned long long cflags)
 	f->resp = (uint64_t)(uintptr_t)d[2];
 	f->sig = (uint64_t)(uintptr_t)d[3];
 	f->tid = c->vtid; /* 子が自分の名前空間で見る tid (子の gettid) */
-	/* vfork なら FORK_DONE で、子を親の ydkproc の中で動かすと知らせてよい (do_fork_done) */
-	c->vfork_ok = (cflags & (LKL_CLONE_VM | LKL_CLONE_VFORK)) == (LKL_CLONE_VM | LKL_CLONE_VFORK);
+	/* vfork か CLONE_VM だけの clone (どちらも親のメモリを使う) なら FORK_DONE で、子を親の ydkproc の中で動かすと
+	 * 知らせてよい (do_fork_done) */
+	c->vfork_ok = (cflags & LKL_CLONE_VM) != 0;
 	s->pending = c;
 	/* ptrace: トレーサーが PTRACE_O_TRACEFORK なら子を付けて、子のサーバースレッドに停止を処理させてから
 	 * (Linux の子は親と関係なく SIGSTOP で止まる。トレーサーは親を続ける前に子の停止を待つことがある)、
@@ -3497,8 +3522,9 @@ static DWORD WINAPI server_thread(void *arg)
 	__atomic_store_n(&s->started, 1, __ATOMIC_RELEASE);
 	SetEvent(s->ready);
 	if (tid < 0) {
-		/* -ERESTARTNOINTR (親にシグナルが保留中) はふつうに起きる。親がシグナルを処理してからやり直す */
-		if (tid != -513)
+		/* -ERESTARTNOINTR (親にシグナルが保留中) はふつうに起きる。親がシグナルを処理してからやり直す。
+		 * -EPERM (ケーパビリティの無いプロセスの名前空間付きの clone。stress-ng の clone) は Linux と同じ結果で、出さない */
+		if (tid != -513 && tid != -1)
 			lkr_log("host_task_clone(%ld, 0x%lx) に失敗しました (%lld)", s->from, s->clone_flags, tid);
 		SetEvent(s->done); /* 呼んだ側 (do_fork など) が待って解放する */
 		return 1;

@@ -75,7 +75,7 @@ int main(void)
 
 	pid_t c = fork();
 	if (c == 0) {
-		execl("/usr/bin/cat", "cat", "/etc/motd", (char *)NULL);
+		execl("/usr/bin/cat", "cat", "/proc/version", (char *)NULL);
 		_exit(127);
 	}
 	int st = 0;

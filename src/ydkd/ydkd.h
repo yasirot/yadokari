@@ -62,7 +62,7 @@ struct server {
 	 * 停止の処理の間はプロセスでなくこれだけを止める。ydkd が FORK_DONE のときに立て (vfork_ok の要求だけ)、execve で
 	 * 新しい ydkproc につないだら下ろす。ydkproc の要求からは立てない
 	 */
-	int vfork_ok;              /* LKP_REQ_FORK の flags が CLONE_VM | CLONE_VFORK だった (子の server に立てる) */
+	int vfork_ok;              /* LKP_REQ_FORK の flags に CLONE_VM があった (vfork か CLONE_VM だけ。子の server に立てる) */
 	int vshared;
 	HANDLE vthread;
 	/*

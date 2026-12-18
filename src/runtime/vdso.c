@@ -10,7 +10,7 @@
  * 時計: LKL の時計は ydkd の hosttime.c が GetSystemTimePreciseAsFileTime から作るので、CLOCK_REALTIME は
  * 同じ関数で求めれば LKL と一致する。CLOCK_MONOTONIC (と BOOTTIME など) は LKL の REALTIME との差が一定
  * (LKL の中で時刻を変えない限り) なので、起動時に LKL から差を1度だけ読む。CPU 時間は LKL では意味が無い
- * (LKL のタスクは syscall の間しか動かない) ので、Windows のプロセスとスレッドの時間を返す。
+ * (LKL のタスクは syscall の間しか動かない) ので、Windows のプロセスとスレッドが使った CPU から作る (cpu_ns)。
  * time() と *_COARSE は LKL に聞く (ファイルの時刻を付ける粗い時計。Windows の粗い時刻とは刻みも位置も違う)。
  * 毎回聞くと 1 回ごとに ydkd との往復になり、time() を回し続けるスレッドは時間のほとんどを ydkproc の中 (LKL を
  * 待つ間) で過ごす (監視スレッドは Linux のコードにいるところでしか割り込まないので、シグナルも届くのが遅れる)。
@@ -19,6 +19,7 @@
  * syscall の後は聞き直すので「ファイルの時刻を見た後の time() >= その時刻」も保つ
  */
 #include <windows.h>
+#include <stdlib.h>
 #include <string.h>
 #include <lkl.h>
 #include "runtime.h"
@@ -126,6 +127,60 @@ void vdso_init(void)
 	mono_ok = 1;
 }
 
+/*
+ * CPU 時間の時計 (ns)。Windows の GetProcessTimes / GetThreadTimes は、クロックの刻み (15.6ms) ごとに、その間に
+ * 動いていたスレッドへまとめて足すので、15.6ms 刻みの値になる (Python の time.process_time で測る test_int が、
+ * 1/64 秒と 1/128 秒を比べて落ちた)。ydkd が TSC の速さを測っていれば (環境変数 YDK_TSC_MULT。boot/hosttime.c)、
+ * 使った CPU のサイクル数 (QueryProcessCycleTime / QueryThreadCycleTime。Windows は TSC で数える) から作る。
+ * 0 なら使えない (Windows の時間のまま)
+ */
+static u64 tsc_mult;
+static int tsc_mult_read;
+
+static u64 cyc_mult(void)
+{
+	if (!__atomic_load_n(&tsc_mult_read, __ATOMIC_ACQUIRE)) {
+		char b[24];
+		DWORD n = GetEnvironmentVariableA("YDK_TSC_MULT", b, sizeof b);
+		u64 m = n && n < sizeof b ? strtoull(b, NULL, 16) : 0;
+		__atomic_store_n(&tsc_mult, m, __ATOMIC_RELAXED);
+		__atomic_store_n(&tsc_mult_read, 1, __ATOMIC_RELEASE);
+	}
+	return __atomic_load_n(&tsc_mult, __ATOMIC_RELAXED);
+}
+
+/* CPU のサイクル数を ns に。TSC の速さが分からなければ 0 (CPU 時間の時計を使う sys.c の clock_nanosleep と POSIX の
+ * タイマー、thread.c の thread_cpu_time も同じ源にそろえる) */
+int cpu_cyc_ns(u64 cyc, u64 *ns)
+{
+	u64 m = cyc_mult();
+	if (!m)
+		return 0;
+	*ns = (u64)((unsigned __int128)cyc * m >> 32);
+	return 1;
+}
+
+/* clk はプロセス (2) かスレッド (3)。求められなければ 1 */
+static int cpu_ns(int clk, i64 *ns)
+{
+	u64 m = cyc_mult();
+	if (!m)
+		return 1;
+	ULONG64 cyc = 0;
+	if (clk == 2) {
+		if (!QueryProcessCycleTime(GetCurrentProcess(), &cyc))
+			return 1;
+	} else {
+		if (!QueryThreadCycleTime(GetCurrentThread(), &cyc))
+			return 1;
+		/* 使い回した Windows のスレッドの前の分を引く */
+		u64 base = lkr_cur ? lkr_cur->base_cyc : 0;
+		cyc = cyc > base ? cyc - base : 0;
+	}
+	*ns = (i64)((unsigned __int128)cyc * m >> 32);
+	return 0;
+}
+
 /* 求められた時計なら 0 を返して *ns に入れる。求められなければ 1 (LKL に聞く) */
 static int local_clock(int clk, i64 *ns)
 {
@@ -149,11 +204,15 @@ static int local_clock(int clk, i64 *ns)
 		*ns = real_ns() - mono_off;
 		return 0;
 	case 2:  /* CLOCK_PROCESS_CPUTIME_ID */
+		if (!cpu_ns(clk, ns))
+			return 0;
 		if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u))
 			return 1;
 		*ns = ft_dur(&k, &u);
 		return 0;
 	case 3: { /* CLOCK_THREAD_CPUTIME_ID (使い回した Windows のスレッドの前の分を引く) */
+		if (!cpu_ns(clk, ns))
+			return 0;
 		u64 tk, tu;
 		if (!thread_times(lkr_cur, GetCurrentThread(), &tk, &tu))
 			return 1;
@@ -209,7 +268,7 @@ __attribute__((noinline)) i64 vdso_clock_getres(i64 clk, i64 res)
 		r = 1;
 		break;
 	case 2: case 3:
-		r = 100;
+		r = cyc_mult() ? 1 : 100; /* cpu_ns */
 		break;
 	case 5: case 6:
 		r = 10000000; /* LKL の HZ = 100 */

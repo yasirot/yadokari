@@ -358,6 +358,7 @@ static void __attribute__((noreturn)) clone_body(struct clone_start *cs)
 		ULONG64 cyc = 0;
 		QueryThreadCycleTime(GetCurrentThread(), &cyc);
 		t->cpu_seen[0] = t->cpu_seen[1] = cyc;
+		t->base_cyc = cyc;
 	}
 	TT(31);
 	lk_thread_attach(t->rpc);
@@ -552,6 +553,10 @@ i64 thread_clone(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls)
  * Linux と違うところ: 子が execve する前に親のプロセスが終わる (exit_group、SIGKILL) か、親のほかのスレッドが execve
  * すると、子も終わる (同じ Windows のプロセスのため)。子が Linux のコードを回り続けている間にシグナルで死んだときは、
  * 次の syscall で終わる (それまで親は待つ)
+ *
+ * CLONE_VFORK の無い CLONE_VM だけの clone (メモリを共有する別のプロセス。stress-ng の clone、LTP の clone など) も
+ * 同じ形で動かす。違うのは親が待たないことだけで、親と子は同じメモリで並んで動く (Linux と同じ)。上の「Linux と違う
+ * ところ」は、親が待たないぶん起きやすい
  */
 int lkr_novfork; /* YDK_NOVFORK (sys_init が読む): fork で代わりにする */
 
@@ -563,11 +568,17 @@ int thread_vfork_ok(u64 flags, u64 newsp)
 	 * ネットワーク) は clone(CLONE_VM|CLONE_VFORK|CLONE_FILES) の子にコンテナの名前空間で netlink のソケットを開かせ、
 	 * 子が書いた fd の値を親が読む。fork で代用すると親のメモリに届かず「Failed to get netlink socket」になった */
 	const u64 ok = 0xff | 0x100 /* CLONE_VM */ | 0x200 /* CLONE_FS */ | 0x400 /* CLONE_FILES */ |
-		       0x4000 /* CLONE_VFORK */ | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID |
-		       CLONE_CHILD_SETTID;
+		       0x800 /* CLONE_SIGHAND */ | 0x4000 /* CLONE_VFORK */ | CLONE_SETTLS | CLONE_PARENT_SETTID |
+		       CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+	/* CLONE_VFORK の無い CLONE_VM だけの子は fork で代われない (メモリを共有しない) ので、ほかの旗もここで受ける:
+	 * 名前空間 (CLONE_NEW*) と CLONE_PARENT は ydkd が host_task_clone に渡す (LKL のタスクの側で効く)。CLONE_SYSVSEM、
+	 * CLONE_IO、CLONE_PTRACE、CLONE_UNTRACED は fork の道 (server.c の do_fork) と同じく何もしない */
+	const u64 vm_only = 0x7e020000 /* CLONE_NEW* */ | 0x8000 /* CLONE_PARENT */ | 0x40000 /* CLONE_SYSVSEM */ |
+			    0x80000000 /* CLONE_IO */ | 0x2000 /* CLONE_PTRACE */ | 0x800000 /* CLONE_UNTRACED */;
+	u64 allow = (flags & 0x4000 /* CLONE_VFORK */) ? ok : ok | vm_only;
 	struct lthread *me = lkr_cur;
 	/* vfork の子がさらに vfork するときと、トレースされているとき (PTRACE_O_TRACEVFORK などの停止) も fork のまま */
-	if (lkr_novfork || !me || me->vfork || !me->ctx || (flags & ~ok) || lk_ptrace_flags())
+	if (lkr_novfork || !me || me->vfork || !me->ctx || (flags & ~allow) || lk_ptrace_flags())
 		return 0;
 	/*
 	 * 子が親と同じスタックで続く (newsp が 0。glibc の vfork()、gcc のドライバ、Go) ときは、親の CONTEXT が処理用の
@@ -577,6 +588,16 @@ int thread_vfork_ok(u64 flags, u64 newsp)
 	if (!newsp && !(me->kstack && (u8 *)me->ctx >= me->kstack && (u8 *)me->ctx < me->kstack + KSTACK_SIZE))
 		return 0;
 	return 1;
+}
+
+int thread_vkid_pid(long pid)
+{
+	int r = 0;
+	AcquireSRWLockShared(&list_lock);
+	for (struct lthread *t = vkids; t && !r; t = t->vnext)
+		r = t->vk_pid == pid && !t->dying;
+	ReleaseSRWLockShared(&list_lock);
+	return r;
 }
 
 static void worker_put_back(struct worker *w)
@@ -616,13 +637,18 @@ i64 thread_vfork(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, int clear_si
 		w->kstack = NULL;
 	struct lthread *t = thread_alloc_ks(ks);
 	struct clone_start *cs = _aligned_malloc(sizeof *cs, 16);
-	HANDLE done = CreateEventA(NULL, TRUE, FALSE, NULL);
-	void *act = sig_actions_copy();
+	/* CLONE_VFORK の無い CLONE_VM だけの子では、親は待たない (done は作らない) */
+	int wait = (flags & 0x4000 /* CLONE_VFORK */) != 0;
+	HANDLE done = wait ? CreateEventA(NULL, TRUE, FALSE, NULL) : NULL;
+	/* CLONE_SIGHAND: 処理方法は親と共有 (コピーを持たず、プロセスの表を使う。LKL のタスクも ydkd が共有にする) */
+	int share_act = (flags & 0x800 /* CLONE_SIGHAND */) != 0;
+	void *act = share_act ? NULL : sig_actions_copy();
 	HANDLE h = NULL;
 	DWORD wtid = w ? w->tid : 0;
-	if (t && cs && done && act && !w)
+	int ok = t && cs && (done || !wait) && (act || share_act);
+	if (ok && !w)
 		h = CreateThread(NULL, 64 << 10, clone_thread, cs, CREATE_SUSPENDED, &wtid);
-	i64 r = (t && cs && done && act && (w || h)) ? 0 : -EAGAIN_;
+	i64 r = (ok && (w || h)) ? 0 : -EAGAIN_;
 	if (r == 0) {
 		t->rpc = rpc;
 		t->tid = tid;
@@ -693,6 +719,7 @@ i64 thread_vfork(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, int clear_si
 		free(act);
 		return r;
 	}
+	t->vk_pid = (long)r; /* 親から見える pid (子の名前空間の tid とは CLONE_NEWPID で違う) */
 	AcquireSRWLockExclusive(&list_lock);
 	t->vnext = vkids;
 	vkids = t;
@@ -703,7 +730,8 @@ i64 thread_vfork(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, int clear_si
 		uc_copy((void *)ptid, &v, 4); /* 子が動く前に (Linux の copy_process と同じ) */
 	}
 	if (lkr_verbose)
-		lkr_log("vfork: 子 %lld (tid %ld) を同じプロセスのスレッドで動かします", (long long)r, tid);
+		lkr_log("%s: 子 %lld (tid %ld) を同じプロセスのスレッドで動かします", wait ? "vfork" : "clone(CLONE_VM)",
+			(long long)r, tid);
 	if (w) {
 		__atomic_store_n(&w->cs, cs, __ATOMIC_SEQ_CST);
 		if (__atomic_load_n(&w->sleeping, __ATOMIC_SEQ_CST))
@@ -712,6 +740,8 @@ i64 thread_vfork(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, int clear_si
 		ResumeThread(h);
 		CloseHandle(h);
 	}
+	if (!wait)
+		return r;
 	/* 親は子が execve するか終わるまで待つ (Linux では vfork の中で眠る) */
 	lk_native_wait(1);
 	WaitForSingleObject(done, INFINITE);
@@ -752,7 +782,8 @@ static void __attribute__((noreturn)) vfork_end_on_own_stack(struct lthread *t, 
 	sig_actions_free(t);
 	lkr_cur = NULL;
 	mem_stack_teb_restore(t);
-	SetEvent(done); /* 親が続く (done は親が閉じる。もう触らない) */
+	if (done)
+		SetEvent(done); /* 親が続く (done は親が閉じる。もう触らない)。CLONE_VM だけの子は親が待っていない */
 	struct worker *w = cur_worker;
 	if (w) {
 		trap_reset_thread();
@@ -874,7 +905,9 @@ int thread_stack_hit(u64 lo, u64 hi)
 	int r = 0;
 	AcquireSRWLockShared(&list_lock);
 	for (struct lthread *t = threads; t && !r; t = t->next)
-		r = (t->sys_rsp >= lo && t->sys_rsp < hi) || (t->stk_top && t->stk_lo < hi && lo < t->stk_top);
+		r = (t->sys_rsp >= lo && t->sys_rsp < hi) || (t->stk_top && t->stk_lo < hi && lo < t->stk_top) ||
+		    /* シグナルの代わりのスタック (sigaltstack。2 は SS_DISABLE) */
+		    (!(t->altstack.flags & 2) && t->altstack.size && t->altstack.sp < hi && lo < t->altstack.sp + t->altstack.size);
 	ReleaseSRWLockShared(&list_lock);
 	return r;
 }
@@ -975,13 +1008,21 @@ int thread_post_info(long tid, int s, const u8 *info)
 	return r ? 0 : -1;
 }
 
+/* スレッドの CPU 時間 (100ns)。CLOCK_THREAD_CPUTIME_ID (vdso.c の cpu_ns) と同じく、TSC の速さが分かれば CPU の
+ * サイクル数から。スレッドが無ければ ~0 */
 u64 thread_cpu_time(long tid)
 {
 	u64 r = ~0ull, kk, uu;
 	AcquireSRWLockShared(&list_lock);
 	for (struct lthread *t = threads; t; t = t->next)
-		if (t->tid == tid && !t->dying && t->handle && thread_times(t, t->handle, &kk, &uu))
-			r = kk + uu;
+		if (t->tid == tid && !t->dying && t->handle) {
+			ULONG64 cyc = 0;
+			u64 ns;
+			if (QueryThreadCycleTime(t->handle, &cyc) && cpu_cyc_ns(cyc > t->base_cyc ? cyc - t->base_cyc : 0, &ns))
+				r = ns / 100;
+			else if (thread_times(t, t->handle, &kk, &uu))
+				r = kk + uu;
+		}
 	ReleaseSRWLockShared(&list_lock);
 	return r;
 }

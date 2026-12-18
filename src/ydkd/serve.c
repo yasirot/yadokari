@@ -73,6 +73,11 @@ struct opts {
 	 * patches/lkl/0038)。既定は返す。--no-memory-return か ydk.conf の memory-return = false で -1 (返さない)。
 	 * --memory-return は 1 */
 	int memory_return;
+	/* --fork-share か ydk.conf の fork-share = true: 2 回目からの fork の前に、私有のメモリを子と書き込み時コピーで
+	 * 共有するビューに置き換え、子ごとの Windows のコミットを減らす (runtime/sys.c の cow_prepare_fork)。既定は使わない
+	 * (-1)。プログラムが自分で作ったスタック (コルーチンなど) が置き換えた所にあると、子も親も消えるため。環境変数
+	 * YDK_FORK_SHARE で ydkproc に渡す */
+	int fork_share;
 	/* --file-cache か ydk.conf の file-cache (Windows のディレクトリ): 読むだけの MAP_PRIVATE に写すファイルの写しを
 	 * そこのファイルに置く (ydkd/shm.c。触ったページだけが常駐し、Windows が捨てて読み直せる)。分けたときは使わない */
 	const char *file_cache;
@@ -143,6 +148,10 @@ static int parse(int argc, char **argv, int ai, struct opts *o)
 			o->memory_return = 1;
 		else if (!strcmp(argv[ai], "--no-memory-return"))
 			o->memory_return = -1;
+		else if (!strcmp(argv[ai], "--fork-share"))
+			o->fork_share = 1;
+		else if (!strcmp(argv[ai], "--no-fork-share"))
+			o->fork_share = -1;
 		else if (!strcmp(argv[ai], "--file-cache") && ai + 1 < argc)
 			o->file_cache = argv[++ai];
 		else if (!strcmp(argv[ai], "--system") && ai + 1 < argc)
@@ -209,6 +218,8 @@ static void merge_conf(struct opts *o)
 		o->cpus = cpus;
 	if (!o->memory_return)
 		o->memory_return = ydkconf_bool(s, "memory-return", 1) ? 1 : -1;
+	if (!o->fork_share)
+		o->fork_share = ydkconf_bool(s, "fork-share", 0) ? 1 : -1;
 	if (!o->file_cache && ydkconf_path(s, "file-cache", fcache, sizeof fcache, 0))
 		o->file_cache = fcache;
 	if (!o->memory_min && ydkconf_get(s, "memory-min", memmin, sizeof memmin) && memmin[0])
@@ -457,6 +468,8 @@ static int apply(const struct opts *o)
 	}
 	boot_set_memory_mb(minmb, maxmb);
 	boot_set_memory_return(o->memory_return > 0);
+	/* この後に作る ydkproc が引き継ぐ (分けたときは ydkproc を作る broker でも apply を呼ぶ) */
+	SetEnvironmentVariableA("YDK_FORK_SHARE", o->fork_share > 0 ? "1" : NULL);
 	if (o->cpus) {
 		char *end;
 		unsigned long n = strtoul(o->cpus, &end, 10);
@@ -638,6 +651,8 @@ static int split_serve(struct opts *o)
 		ARG("--memory"), ARG(o->memory);
 	if (o->memory_return)
 		ARG(o->memory_return > 0 ? "--memory-return" : "--no-memory-return");
+	if (o->fork_share)
+		ARG(o->fork_share > 0 ? "--fork-share" : "--no-fork-share");
 	if (o->cpus)
 		ARG("--cpus"), ARG(o->cpus);
 	for (int i = 0; i < o->nenvs; i++)
@@ -877,7 +892,7 @@ int serve_command(int argc, char **argv)
 			fprintf(stderr, "使い方: ydkd serve [-v|-vv] [--name 名前] [--boot コマンド] [--log ファイル] [--net] [--no-gpu] [--native-gpu] [--kvm] [--interop [--no-interop-path]] [--no-open] "
 					"[--no-sandbox] [--split | --no-split] [--system system.img | --no-system] [--no-audio] [--env 名前=値]... "
 					"[--disk イメージ:マウント先[:ro]]... [--pipe 名前=unixソケット]... [--memory-min 大きさ] [--memory-max 大きさ] "
-					"[--memory-return | --no-memory-return] [--cpus 数] [--file-cache ディレクトリ] [--upper ディスク [--upper-direct パス...] | --no-upper] [rootfs.img]\n"
+					"[--memory-return | --no-memory-return] [--fork-share | --no-fork-share] [--cpus 数] [--file-cache ディレクトリ] [--upper ディスク [--upper-direct パス...] | --no-upper] [rootfs.img]\n"
 					"  (指定しなかったものは %s の [名前] から)\n", ydkconf_file());
 			return 2;
 		}

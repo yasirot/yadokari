@@ -409,6 +409,9 @@ void win_meminfo(u64 *total, u64 *avail, u64 *swap_total, u64 *swap_free);
 /* Windows のプロセス proc のメモリ (util.c。ydkd と ydkrun が LKL の task_mem に答える)。0 か負のエラー */
 struct lkl_task_mem;
 int win_task_mem(HANDLE proc, struct lkl_task_mem *mem);
+/* Linux のコードをまだ動かしていないプロセスの VirtualSize を、VmSize から引く Windows の分として覚える (最小を使う) */
+void win_task_mem_base(HANDLE proc);
+int win_task_mem_has_base(void); /* win_task_mem_base でもう測ったか */
 /* start.c: 最初のスレッドに積んだ auxv のコピー (/proc/self/auxv) */
 extern u64 lkr_auxv[64];
 extern size_t lkr_auxv_len;
@@ -477,6 +480,7 @@ void mem_stack_enter(struct lthread *t);
 /* fork の子と書き込み時コピーで共有する私有のメモリ (sys.c の cow) */
 int mem_cow_fault(u64 addr, u64 kind);
 DWORD mem_cow_prot(u64 a);
+void mem_cow_stack(u64 lo, u64 hi);
 int thread_stack_hit(u64 lo, u64 hi); /* thread.c */
 extern int lkr_stk_stop;
 #define mem_stack_check(t, rsp)                                                                                         \
@@ -606,6 +610,7 @@ struct lthread {
 	u64 cpu_seen[2];          /* thread_post_local が前に見た CPU のサイクル数 (ITIMER_VIRTUAL、PROF ごと) */
 	u64 cpu_report_at;        /* CPU 時間を LKL に前に知らせた時刻 (GetTickCount64。sys.c) */
 	u64 base_k, base_u;       /* 始めたときの Windows のスレッドの CPU 時間 (100ns。スレッドを使い回すので引く。thread_times) */
+	u64 base_cyc;             /* 同じく CPU のサイクル数 (CLOCK_THREAD_CPUTIME_ID。vdso.c の cpu_ns) */
 	u64 exit_cpu[2];          /* 終わるスレッドのユーザーとカーネルの CPU 時間 (100ns。exit の要求に載せる。sys_thread_exit_cputime) */
 	volatile int released;    /* 終わった後、Windows のスレッドが exit_stack を離れた (使い回すとき。reap が解放してよい) */
 	u64 clear_child_tid;      /* set_tid_address / CLONE_CHILD_CLEARTID */
@@ -655,6 +660,7 @@ struct lthread {
 	 */
 	int vfork;
 	int vfork_files;           /* vfork の子が CLONE_FILES で fd の表を親と共有している */
+	long vk_pid;               /* 親の中で動かしている子の、親から見える pid (thread_vkid_pid) */
 	volatile int vfork_ending; /* 片付けに入った (スロットの dead を見ても入れ子にしない) */
 	HANDLE vfork_done;         /* 子が execve か終わったら鳴らす (親が持つ)。clone(CLONE_THREAD|CLONE_VFORK) のスレッドも */
 	struct lthread *vnext;     /* vfork の子の一覧 (fork の子がそのスロットを外すため) */
@@ -701,6 +707,7 @@ i64 thread_clone(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls);
 void thread_exit(int code) __attribute__((noreturn));
 /*
  * vfork (CLONE_VM | CLONE_VFORK) の子を、このプロセスの中の新しいスレッドで動かし、子が execve か終わるまで待つ。
+ * CLONE_VFORK の無い CLONE_VM だけの子も同じく動かし、こちらは待たない。
  * lkr_cur->ctx (親の CONTEXT) が要る。子の pid か負のエラー。clear_sighand は clone3 の CLONE_CLEAR_SIGHAND。
  * 使えないとき (ydkrun、トレースされている、YDK_NOVFORK) は thread_vfork_ok が 0 で、呼ぶ側は fork にする
  */
@@ -709,6 +716,8 @@ extern int lkr_novfork;
 /* futex.c: FUTEX_WAIT で眠る前に回る長さ (TSC のサイクル。環境変数 YDK_FUTEX_SPIN) */
 extern u64 lkr_futex_spin;
 i64 thread_vfork(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, int clear_sighand);
+/* pid (親から見える pid) が、このプロセスの中で動かしている CLONE_VM / vfork の子 (thread_vfork) か */
+int thread_vkid_pid(long pid);
 /* vfork の子のスレッドを終える (how 0: exit / exit_group、1: execve が成功した)。親を起こす */
 void thread_vfork_end(int code, int how) __attribute__((noreturn));
 /* fork の子で呼ぶ (呼んだスレッドだけが残る) */
@@ -766,6 +775,7 @@ void thread_post_local(int s, int cpu);
 int thread_post_info(long tid, int s, const u8 *info);
 /* thread.c: スレッドが使った CPU 時間 (100ns。ユーザー + カーネル)。スレッドが無ければ ~0 */
 u64 thread_cpu_time(long tid);
+int cpu_cyc_ns(u64 cyc, u64 *ns); /* vdso.c: CPU のサイクル数を ns に (TSC の速さが分からなければ 0) */
 /* 非同期の配送のための監視スレッドを起こす / 止める */
 void sig_monitor_start(struct lthread *t);
 void sig_monitor_stop(struct lthread *t);

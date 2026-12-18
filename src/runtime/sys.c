@@ -902,7 +902,10 @@ int mem_lazy_fault(u64 addr, u64 kind)
 			if (r == 0) {
 				if (h) {
 					if (!ph_demand_map(h, lo, foff, flen, prot)) {
+						DWORD e = GetLastError();
 						ReleaseSRWLockExclusive(dl);
+						lkr_log("オンデマンド読み込みのページを写せません (番地 0x%llx、err %lu)。SIGSEGV になります",
+							(unsigned long long)lo, e);
 						return 0;
 					}
 				} else if (prot != PAGE_READONLY) {
@@ -2014,6 +2017,10 @@ static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 	if (PAGE_UP(len) < len)
 		return E(ENOMEM);
 	len = PAGE_UP(len);
+	/* MAP_FIXED のない希望はページの境界に切り下げる (x86-64 の arch_get_unmapped_area_topdown の addr &= PAGE_MASK)。
+	 * 下の hint_alloc_unaligned は 64KB 境界でない希望をそのまま返すので、ページの端数があると munmap が EINVAL になる */
+	if (!(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
+		addr &= ~(u64)(PAGE_SZ - 1);
 	if ((flags & MAP_ANONYMOUS) && (flags & 3) == 3)
 		return E(EINVAL); /* 匿名の MAP_SHARED_VALIDATE (MAP_PRIVATE | MAP_SHARED) */
 	if (as_exceeds(len))
@@ -3028,9 +3035,11 @@ static i64 do_utimes(i64 dirfd, u64 path, u64 times, int timeval)
 	return L4(__lkl__NR_utimensat, dirfd, path, (i64)tp, 0);
 }
 
-/* mincore: 確保済みのページは常駐 (1) とする。確保されていないページがあれば ENOMEM (Linux と同じ) */
+/* mincore: 確保済みのページは常駐 (1) とする。確保されていないページがあれば ENOMEM (Linux と同じ)。vec に書けなければ
+ * EFAULT (直接書いていたので、stress-ng の mincore が vec に NULL を渡す試しで SIGSEGV になっていた) */
 static i64 do_mincore(u64 addr, u64 len, u8 *vec)
 {
+	u8 buf[512];
 	if (addr & (PAGE_SZ - 1))
 		return E(EINVAL);
 	if (PAGE_UP(len) < len || addr + PAGE_UP(len) < addr)
@@ -3048,7 +3057,15 @@ static i64 do_mincore(u64 addr, u64 len, u8 *vec)
 		u64 rend = (u64)mi.BaseAddress + mi.RegionSize;
 		if (rend > end)
 			rend = end;
-		memset(vec + (p - addr) / PAGE_SZ, mi.State == MEM_COMMIT, (rend - p) / PAGE_SZ);
+		for (u64 q = p; q < rend;) {
+			u64 n = (rend - q) / PAGE_SZ;
+			if (n > sizeof buf)
+				n = sizeof buf;
+			memset(buf, mi.State == MEM_COMMIT, n);
+			if (put_bytes((u64)vec + (q - addr) / PAGE_SZ, buf, n) < 0)
+				return E(EFAULT);
+			q += n * PAGE_SZ;
+		}
 		p = rend;
 	}
 	return 0;
@@ -3459,7 +3476,8 @@ i64 sys_getpid(void)
  * tid) だけを ydkproc で行う。Android の ART は暗黙の null チェックの SIGSEGV のハンドラで、ArtMethod を読むのに
  * SafeCopy (process_vm_readv(getpid(), ...)) を使い、読めないと生成コードではないとみなして debuggerd に渡していた
  * (system_server が NullPointerException ではなく SIGSEGV で落ちた)。読み書きできない所で止め、それまでの長さを返す
- * (1 バイトも無ければ EFAULT)。ほかのプロセス (debuggerd の crash_dump が落ちたプロセスを読むなど) は ENOSYS のまま
+ * (1 バイトも無ければ EFAULT)。ほかのプロセス (debuggerd の crash_dump が落ちたプロセスを読むなど) は ENOSYS のまま。
+ * 親の中で動かしている CLONE_VM / vfork の子と、その親どうしは同じメモリなので、自分と同じに扱う
  */
 struct uiovec {
 	u64 base, len;
@@ -3497,7 +3515,10 @@ static i64 do_process_vm(int write, i64 pid, u64 liov, u64 nl, u64 riov, u64 nr,
 		return E(EINVAL);
 	if (nl > 1024 || nr > 1024)
 		return E(EINVAL);
-	if ((int)pid != sys_getpid() && (int)pid != lkr_cur->tid)
+	/* 同じ Windows のプロセスの中のもの (自分、親の中で動かしている CLONE_VM / vfork の子、自分がその子なら親) は
+	 * メモリが同じなので、自分と同じくコピーする (stress-ng の vm-rw は CLONE_VM の子と親で読み書きし合う) */
+	if ((int)pid != sys_getpid() && (int)pid != lkr_cur->tid && !(pid_cache && (int)pid == (int)pid_cache) &&
+	    !thread_vkid_pid((long)pid))
 		return E(ENOSYS);
 	if (!nl || !nr)
 		return 0;
@@ -3586,8 +3607,10 @@ void sys_report_cputime(int whole)
 /*
  * clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID)。プロセスの CPU 時間は ydkproc (Windows) の側で進み、LKL のタスクの
  * 時計は進まないので、LKL に渡すと終わらない。Windows のプロセスの CPU 時間を見ながら、LKL の CLOCK_MONOTONIC で
- * 10ms ずつ眠る (シグナルで中断できる)
+ * 10ms ずつ眠る (シグナルで中断できる)。CPU 時間は clock_gettime と同じ源 (proc_cpu_ns)
  */
+static u64 proc_cpu_ns(void);
+
 static i64 do_cpu_nanosleep(i64 flags, i64 ureq, i64 urem)
 {
 	i64 ts[2];
@@ -3595,11 +3618,10 @@ static i64 do_cpu_nanosleep(i64 flags, i64 ureq, i64 urem)
 		return E(EFAULT);
 	if (ts[0] < 0 || (u64)ts[1] >= 1000000000ull)
 		return E(EINVAL);
-	FILETIME c, e, k, u;
 	/* ns にすると u64 を越える長さは、越えない最大にする (あふれると短い待ちになっていた) */
 	u64 want = (u64)ts[0] > UINT64_MAX / 1000000000ull - 1 ? UINT64_MAX / 2 : (u64)ts[0] * 1000000000ull + (u64)ts[1],
 	    now;
-#define PROC_CPU_NS() (GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u) ? (ft100(u) + ft100(k)) * 100 : 0)
+#define PROC_CPU_NS() proc_cpu_ns() /* clock_gettime(CLOCK_PROCESS_CPUTIME_ID) と同じ源 */
 	u64 target = (flags & 1 /* TIMER_ABSTIME */) ? want : PROC_CPU_NS() + want;
 	while ((now = PROC_CPU_NS()) < target) {
 		u64 left = target - now;
@@ -3764,10 +3786,21 @@ static u64 cpu_now(int which)
 	return which == 1 ? ft100(u) : ft100(u) + ft100(k);
 }
 
-/* POSIX の CPU 時間のタイマーの時計 (100ns)。スレッドが無くなっていれば ~0 */
+/* CLOCK_PROCESS_CPUTIME_ID (vdso.c の cpu_ns) と同じ源のプロセスの CPU 時間 (ns)。TSC の速さが分からなければ
+ * Windows の時間 */
+static u64 proc_cpu_ns(void)
+{
+	ULONG64 cyc = 0;
+	u64 ns;
+	if (QueryProcessCycleTime(GetCurrentProcess(), &cyc) && cpu_cyc_ns(cyc, &ns))
+		return ns;
+	return cpu_now(2) * 100;
+}
+
+/* POSIX の CPU 時間のタイマーの時計 (100ns。clock_gettime の時計と同じ源)。スレッドが無くなっていれば ~0 */
 static u64 cputmr_now(const struct cputmr *m)
 {
-	return m->clock_tid ? thread_cpu_time(m->clock_tid) : cpu_now(2);
+	return m->clock_tid ? thread_cpu_time(m->clock_tid) : proc_cpu_ns() / 100;
 }
 
 static DWORD WINAPI cpu_timer_main(void *arg)
@@ -4089,23 +4122,41 @@ static i64 do_timer_delete(i64 id)
 /*
  * LKL に無いスケジューラの syscall (sched_setscheduler、sched_getparam、sched_setattr など)。Linux のスレッドは
  * Windows のスレッドとして動き、LKL のスケジューラは関わらないので、SCHED_OTHER / BATCH / IDLE (優先度 0) を
- * 受け付けて覚えておく (このプロセスから設定したものだけ。nice は setpriority)。実時間の方針は EPERM
- * (RLIMIT_RTPRIO が 0 の Linux と同じ)。タスクの有無は LKL の sched_getscheduler で確かめる
+ * 受け付けて覚えておく (このプロセスから設定したものだけ。nice は setpriority)。実時間の方針 (SCHED_FIFO / RR) も、
+ * Linux と同じ権限 (CAP_SYS_NICE か RLIMIT_RTPRIO の範囲) なら受け付けて方針と優先度を覚える (WSL2 の root は
+ * 設定できる。stress-ng の prio-inv)。Windows のスレッドの優先度は変えない (実時間で回り続けるスレッドが Windows
+ * ごと止めないように。ほかのスレッドより先に動く保証は無い)。覚えた方針は execve の後には残らない (新しい ydkproc に
+ * なるため。Linux では残る)。タスクの有無は LKL の sched_getscheduler で確かめる。
+ * SCHED_DEADLINE (sched_setattr だけ) も同じく、CAP_SYS_NICE があり、値が Linux の __checkparam_dl の確かめを通れば
+ * 受け付けて runtime、deadline、period を覚える (帯域の受け入れの確かめはしない。Linux は CPU の 95% を越えると EBUSY)
  */
 static struct {
 	long pid;
-	int policy;
+	int policy, prio;
+	u64 dl[3]; /* SCHED_DEADLINE の runtime、deadline、period (ns) */
 } sched_tab[32];
 
-static int sched_policy_of(long pid, int lkl_policy)
+static int sched_find(long pid)
 {
 	for (int i = 0; i < 32; i++)
 		if (sched_tab[i].pid == pid)
-			return sched_tab[i].policy;
-	return lkl_policy;
+			return i;
+	return -1;
 }
 
-static void sched_remember(long pid, int policy)
+static int sched_policy_of(long pid, int lkl_policy)
+{
+	int i = sched_find(pid);
+	return i < 0 ? lkl_policy : sched_tab[i].policy;
+}
+
+static int sched_prio_of(long pid)
+{
+	int i = sched_find(pid);
+	return i < 0 ? 0 : sched_tab[i].prio;
+}
+
+static void sched_remember(long pid, int policy, int prio, const u64 *dl)
 {
 	int k = -1;
 	for (int i = 0; i < 32 && k < 0; i++)
@@ -4115,6 +4166,9 @@ static void sched_remember(long pid, int policy)
 		k = (int)(pid % 32);
 	sched_tab[k].pid = pid;
 	sched_tab[k].policy = policy;
+	sched_tab[k].prio = prio;
+	for (int j = 0; j < 3; j++)
+		sched_tab[k].dl[j] = dl ? dl[j] : 0;
 }
 
 #define SCHED_ATTR_SIZE 56
@@ -4138,14 +4192,14 @@ static i64 do_sched(u64 nr, i64 pid, i64 b, i64 d3, i64 d4)
 	case X_sched_getscheduler:
 		return cur;
 	case X_sched_getparam: {
-		int prio = 0;
+		int prio = sched_prio_of(key);
 		return put_bytes(b, &prio, 4) < 0 ? E(EFAULT) : 0;
 	}
 	case X_sched_getattr: {
 		if (!b || d3 < 48 || d3 > 4096 || d4)
 			return E(EINVAL);
 		u8 at[SCHED_ATTR_SIZE] = {0};
-		u32 size = (u64)d3 < sizeof at ? (u32)d3 : (u32)sizeof at, pol = (u32)cur;
+		u32 size = (u64)d3 < sizeof at ? (u32)d3 : (u32)sizeof at, pol = (u32)cur, rtprio = (u32)sched_prio_of(key);
 		int nice = 0;
 		i64 pr = L2(__lkl__NR_getpriority, 0 /* PRIO_PROCESS */, pid);
 		if (pr >= 0)
@@ -4153,10 +4207,15 @@ static i64 do_sched(u64 nr, i64 pid, i64 b, i64 d3, i64 d4)
 		memcpy(at, &size, 4);
 		memcpy(at + 4, &pol, 4);
 		memcpy(at + 16, &nice, 4);
+		memcpy(at + 20, &rtprio, 4); /* sched_priority */
+		int k = sched_find(key);
+		if (cur == 6 /* SCHED_DEADLINE */ && k >= 0)
+			memcpy(at + 24, sched_tab[k].dl, 24); /* sched_runtime、sched_deadline、sched_period */
 		return put_bytes(b, at, size) < 0 ? E(EFAULT) : 0;
 	}
 	}
 	int policy = cur, prio = 0, nice = 0, set_nice = 0;
+	u64 dl[3] = {0, 0, 0};
 	if (nr == X_sched_setattr) {
 		if (d3)
 			return E(EINVAL); /* flags は 0 */
@@ -4185,6 +4244,7 @@ static i64 do_sched(u64 nr, i64 pid, i64 b, i64 d3, i64 d4)
 		memcpy(&fl, at + 8, 8);
 		memcpy(&nice, at + 16, 4);
 		memcpy(&prio, at + 20, 4);
+		memcpy(dl, at + 24, 24);
 		if (fl & ~0x7full)
 			return E(EINVAL);
 		set_nice = 1;
@@ -4217,13 +4277,46 @@ static i64 do_sched(u64 nr, i64 pid, i64 b, i64 d3, i64 d4)
 			if (r < 0)
 				return r;
 		}
-		sched_remember(key, policy);
+		sched_remember(key, policy, 0, NULL);
 		return 0;
 	case 1: /* SCHED_FIFO */
-	case 2: /* SCHED_RR */
+	case 2: /* SCHED_RR */ {
 		if (prio < 1 || prio > 99)
 			return E(EINVAL);
-		return E(1); /* EPERM */
+		/* 権限: CAP_SYS_NICE が無ければ RLIMIT_RTPRIO まで (Linux の __sched_setscheduler の user_check) */
+		u32 hdr[2] = {0x20080522 /* _LINUX_CAPABILITY_VERSION_3 */, 0}, cap[6];
+		if (!(L2(__lkl__NR_capget, hdr, cap) == 0 && (cap[0] & (1u << 23 /* CAP_SYS_NICE */)))) {
+			u64 rl[2] = {0, 0};
+			if (L4(__lkl__NR_prlimit64, 0, 14 /* RLIMIT_RTPRIO */, 0, rl) < 0 || (u64)prio > rl[0])
+				return E(1); /* EPERM */
+		}
+		/* ほかのユーザーのプロセス (上と同じく setpriority で確かめる) */
+		r = L2(__lkl__NR_getpriority, 0 /* PRIO_PROCESS */, pid);
+		if (r >= 0 && (r = L3(__lkl__NR_setpriority, 0, pid, 20 - r)) == E(EPERM))
+			return r;
+		sched_remember(key, policy, prio, NULL);
+		return 0;
+	}
+	case 6: { /* SCHED_DEADLINE: sched_setattr だけ (sched_setscheduler では EINVAL。Linux と同じ) */
+		if (nr != X_sched_setattr || prio != 0)
+			return E(EINVAL);
+		/* Linux の __checkparam_dl: period が 0 なら deadline。deadline は 0 でなく、runtime は 2^10 ns 以上、
+		 * runtime <= deadline <= period、どれも 2^63 未満。period は sched_rt の既定の範囲 (100µs〜約 4.2 秒) */
+		u64 rt = dl[0], dd = dl[1], per = dl[2] ? dl[2] : dl[1];
+		if (!dd || rt < 1024 || rt > dd || dd > per || ((dd | per) >> 63) || per < 100000ull ||
+		    per > 4194304000ull)
+			return E(EINVAL);
+		/* 権限: CAP_SYS_NICE が要る (RLIMIT_RTPRIO では足りない。Linux の user_check) */
+		u32 hdr[2] = {0x20080522 /* _LINUX_CAPABILITY_VERSION_3 */, 0}, cap[6];
+		if (!(L2(__lkl__NR_capget, hdr, cap) == 0 && (cap[0] & (1u << 23 /* CAP_SYS_NICE */))))
+			return E(1); /* EPERM */
+		r = L2(__lkl__NR_getpriority, 0 /* PRIO_PROCESS */, pid);
+		if (r >= 0 && (r = L3(__lkl__NR_setpriority, 0, pid, 20 - r)) == E(EPERM))
+			return r;
+		u64 v[3] = {rt, dd, per};
+		sched_remember(key, policy, 0, v);
+		return 0;
+	}
 	}
 	return E(EINVAL);
 }
@@ -4320,12 +4413,12 @@ int sys_needs_ctx(u64 nr, const i64 *args)
 	if (nr == 58)
 		return 1;
 	if (nr == 56)
-		return (args[0] & CLONE_THREAD) || args[1] || (args[0] & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK);
-	if (nr == 435) { /* clone3: 新しいスタック (struct clone_args の stack) があるか vfork なら */
+		return (args[0] & CLONE_THREAD) || args[1] || (args[0] & CLONE_VM);
+	if (nr == 435) { /* clone3: 新しいスタック (struct clone_args の stack) があるか、CLONE_VM (vfork など) なら */
 		u64 st = 0, fl = 0;
 		if (!args[0] || (u64)args[1] < 48)
 			return 0;
-		if (uc_copy(&fl, (void *)args[0], 8) == 0 && (fl & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK))
+		if (uc_copy(&fl, (void *)args[0], 8) == 0 && (fl & CLONE_VM))
 			return 1;
 		return uc_copy(&st, (u8 *)args[0] + 40, 8) == 0 && st;
 	}
@@ -4340,6 +4433,8 @@ int sys_needs_ctx(u64 nr, const i64 *args)
  *   thread_vfork)。使えないとき (ほかの flags、トレース中、YDK_NOVFORK) は fork で代用し、子は新しいスタック
  *   (newsp が 0 なら親と同じ番地のスタック。メモリはコピーなので壊さない) で続ける。そのときは親のメモリを共有
  *   しないので、子が execve に失敗したときのエラーは親に伝わらない (子が 127 で終わる)
+ * - CLONE_VM だけ (CLONE_VFORK なし): vfork と同じく子をこのプロセスの中のスレッドで動かし、親は待たない。使えない
+ *   ときは ENOSYS (fork ではメモリを共有できない)
  * CLONE_PARENT、終了シグナル、CLONE_NEW* (名前空間)、CLONE_FILES、CLONE_FS は ydkd が host_task_clone に渡す
  * (fd の表と root、作業ディレクトリは LKL の中にあるので、プロセスの間でも共有できる。server.c の do_fork)。
  * xflags は clone3 の 32 ビットより上の flags を 32 ビット下げたもの (XF_*)
@@ -4364,7 +4459,11 @@ int sys_needs_ctx(u64 nr, const i64 *args)
  *   REMOVE) は先に私有に戻す (cow_privatize)。カーネルモードで書く Windows の API に渡す前 (mem_commit_range) は
  *   その範囲を書き込み時コピーにする。D3DKMT を使うプロセス (mem_lazy_off) は全部私有に戻す
  * - 0 のページは区画に写さない (触らないページを常駐させない)
- * - YDK_NOCOW=1 で使わない
+ * - 既定は使わない。ydk.conf の fork-share = true (環境変数 YDK_FORK_SHARE=1。ydkd/serve.c) のときだけ。読むだけに
+ *   した所に rsp があると、書いたときの例外の記録を Windows がスタックに積めず、VEH を通らずにプロセスごと終わる。
+ *   ydkproc が知っているスタック (スレッドのスタック、sigaltstack) は除き、シグナルのハンドラのスタックは書ける形に
+ *   する (mem_cow_stack) が、プログラムが自分で作ったスタック (makecontext / swapcontext のコルーチンなど) は
+ *   分からない
  */
 struct iv {
 	u64 lo, hi;
@@ -4600,12 +4699,9 @@ static void cow_unmap(u64 lo, u64 hi)
 	ReleaseSRWLockExclusive(&cow_lock);
 }
 
-/* カーネルモードで書く Windows の API に渡す前: 範囲の置き換えた読み書きのページを書き込み時コピーにする */
-static void cow_writable(u64 lo, u64 hi)
+/* 範囲の置き換えた読み書きのページを書き込み時コピーにする (cow_lock を持って) */
+static void cow_writable_locked(u64 lo, u64 hi)
 {
-	if (!__atomic_load_n(&ncow, __ATOMIC_RELAXED) || lo >= hi)
-		return;
-	AcquireSRWLockShared(&cow_lock);
 	for (int i = cow_index(lo); i < ncow && cows[i].lo < hi; i++)
 		if (cows[i].lprot == PAGE_READWRITE) {
 			u64 a0 = cows[i].lo > lo ? cows[i].lo : PAGE_DOWN(lo), b0 = cows[i].hi < hi ? cows[i].hi : PAGE_UP(hi);
@@ -4614,6 +4710,29 @@ static void cow_writable(u64 lo, u64 hi)
 				VirtualProtect((void *)a, e - a, PAGE_WRITECOPY, &old);
 			}
 		}
+}
+
+/* カーネルモードで書く Windows の API に渡す前: 範囲の置き換えた読み書きのページを書き込み時コピーにする */
+static void cow_writable(u64 lo, u64 hi)
+{
+	if (!__atomic_load_n(&ncow, __ATOMIC_RELAXED) || lo >= hi)
+		return;
+	AcquireSRWLockShared(&cow_lock);
+	cow_writable_locked(lo, hi);
+	ReleaseSRWLockShared(&cow_lock);
+}
+
+/*
+ * シグナルのハンドラを、スタックの [lo, hi) の上で動かす前 (signal.c): 置き換えた読み書きのページを書き込み時コピーにする。
+ * 読むだけのページに rsp があると、書いたときの例外の記録を Windows がそのスタックに積めず、VEH を通らずにプロセスごと
+ * 終わる (0xc0000005)。stress-ng はどの stressor でも mmap したメモリを sigaltstack にしていて、fork の後の子が
+ * 終わりのシグナルのハンドラで消えていた。VEH の中から呼ぶので、ロックが取れなければ何もしない
+ */
+void mem_cow_stack(u64 lo, u64 hi)
+{
+	if (!__atomic_load_n(&ncow, __ATOMIC_RELAXED) || lo >= hi || !TryAcquireSRWLockShared(&cow_lock))
+		return;
+	cow_writable_locked(lo, hi);
 	ReleaseSRWLockShared(&cow_lock);
 }
 
@@ -4689,7 +4808,7 @@ static void cow_prepare_fork(void)
 {
 	static int off = -1;
 	if (off < 0)
-		off = getenv("YDK_NOCOW") != NULL;
+		off = !(getenv("YDK_FORK_SHARE") && getenv("YDK_FORK_SHARE")[0] == '1');
 	if (off || !lazy_on || ++cow_forks < 2 || trap_debugged())
 		return;
 	u64 sab = cur_stack_alloc();
@@ -4766,17 +4885,29 @@ static i64 do_clone(u64 flags, u64 newsp, u64 ptid, u64 ctid, u64 tls, u64 xflag
 	if (flags & CLONE_THREAD) {
 		if (!(flags & CLONE_VM))
 			return E(EINVAL);
+		/* 親の中で動かしている CLONE_VM / vfork の子のスレッドは、ydkproc では親のスレッドの組に入ってしまう (getpid が
+		 * 親の pid になり、exit_group で親ごと終わる)。子のスレッドの組を別に持つ作りは無いので断る */
+		if (lkr_cur->vfork) {
+			lkr_log("親の中で動かしている子 (pid %ld) のスレッドの作成には対応していません", lkr_cur->tid);
+			return E(ENOSYS);
+		}
 		return thread_clone(flags, newsp, ptid, ctid, tls);
 	}
-	if ((flags & CLONE_VM) && !(flags & CLONE_VFORK)) {
-		lkr_log("未対応の clone (flags 0x%llx, newsp 0x%llx)", (unsigned long long)flags,
-			(unsigned long long)newsp);
-		return E(ENOSYS);
-	}
+	if ((xflags & XF_CLEAR_SIGHAND) && (flags & 0x800 /* CLONE_SIGHAND */))
+		return E(EINVAL); /* 共有する処理方法は戻せない (Linux の clone3 と同じ) */
 	if (newsp && !lkr_cur->ctx)
 		return E(EINVAL); /* 速い経路から来ない (sys_needs_ctx) */
 	if ((flags & CLONE_SETTLS) && tls >= (1ull << 47))
 		return E(1); /* EPERM: 非正規の番地の TLS (Linux の do_arch_prctl_64 と同じ) */
+	if ((flags & CLONE_VM) && !(flags & CLONE_VFORK)) {
+		/* CLONE_VM だけ (メモリを共有する別のプロセス): vfork の子と同じく、このプロセスの中のスレッドで動かす。
+		 * 親は待たない (thread.c の thread_vfork)。fork では代わりにならない (メモリを共有しない) */
+		if (!(xflags & XF_INTO_CGROUP) && thread_vfork_ok(flags, newsp))
+			return thread_vfork(flags, newsp, ptid, ctid, tls, (xflags & XF_CLEAR_SIGHAND) != 0);
+		lkr_log("未対応の clone (flags 0x%llx, newsp 0x%llx)", (unsigned long long)flags,
+			(unsigned long long)newsp);
+		return E(ENOSYS);
+	}
 	/* CLONE_INTO_CGROUP は親が子を作った後で cgroup に入れるので、子が先に execve を済ませる形にはしない */
 	if ((flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK) && !(xflags & XF_INTO_CGROUP) &&
 	    thread_vfork_ok(flags, newsp))
@@ -5359,6 +5490,10 @@ static i64 sys_call1(u64 nr, const i64 *args)
 			return E(EINVAL);
 		if (a == 21 || a == 22) /* PR_GET_SECCOMP、PR_SET_SECCOMP (seccomp.c) */
 			return sc_prctl(a, b, d3);
+		if (a == 40) { /* PR_GET_TID_ADDRESS: set_tid_address / CLONE_CHILD_CLEARTID の番地 (ydkproc が持つ。stress-ng の pthread) */
+			u64 v = lkr_cur ? lkr_cur->clear_child_tid : 0;
+			return put_bytes(b, &v, 8) < 0 ? E(EFAULT) : 0;
+		}
 		if (a == 35) { /* PR_SET_MM */
 			/* 写像の配置は ydkproc にあって変えられない。Linux と同じ順に引数と CAP_SYS_RESOURCE を確かめ、
 			 * 通れば EINVAL (LKL のホストのタスクには mm が無いので LKL には渡さない) */
@@ -5410,6 +5545,8 @@ static i64 sys_call1(u64 nr, const i64 *args)
 	case X_add_key:
 	case X_request_key:
 		/* 鍵の管理は使わない (runc などは ENOSYS を許す) */
+		return E(ENOSYS);
+	case 154: /* modify_ldt: Windows の x64 にはプロセスの LDT が無い。CONFIG_MODIFY_LDT_SYSCALL の無い Linux と同じ */
 		return E(ENOSYS);
 
 	/* スレッド・プロセス */

@@ -299,7 +299,7 @@ static void *f_fork(void *arg)
 		pthread_t th;
 		if (pthread_create(&th, NULL, f_basic, (void *)5) == 0)
 			pthread_join(th, NULL);
-		execl("/bin/busybox", "busybox", "true", (char *)NULL);
+		execl("/bin/sh", "sh", "-c", "exit 0", (char *)NULL);
 		_exit(99);
 	}
 	int st = 0;
@@ -380,7 +380,7 @@ static void t_exit(void)
 		pthread_create(&th, NULL, f_spin, NULL);
 		pthread_create(&th, NULL, f_cond_wait, NULL);
 		usleep(20000);
-		execl("/bin/busybox", "busybox", "sh", "-c", "exit 4", (char *)NULL);
+		execl("/bin/sh", "sh", "-c", "exit 4", (char *)NULL);
 		_exit(99);
 	}
 	waitpid(c, &st, 0);
@@ -392,8 +392,8 @@ extern char **environ;
 static void t_spawn(void)
 {
 	pid_t c = 0;
-	char *av[] = {"busybox", "sh", "-c", "exit 6", NULL};
-	int r = posix_spawn(&c, "/bin/busybox", NULL, NULL, av, environ);
+	char *av[] = {"sh", "-c", "exit 6", NULL};
+	int r = posix_spawn(&c, "/bin/sh", NULL, NULL, av, environ);
 	int st = 0;
 	if (r == 0)
 		waitpid(c, &st, 0);
