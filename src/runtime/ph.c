@@ -134,11 +134,54 @@ struct va_ext { /* MEM_EXTENDED_PARAMETER (Type は下位 8 ビット) */
 	void *ptr;
 };
 
+/*
+ * 下限 (MEM_ADDRESS_REQUIREMENTS) を渡すと、Windows はプロセスの割り当てを全部たどって空きを探すらしく、mmap 1 回が
+ * そのプロセスの写像の数に比例して遅くなった (写像 2 万個で匿名 120µs、ファイル 350µs。ふつうの予備では 1〜2µs と 40µs。
+ * 写像を何千も持つ翻訳エンジンで、複製の予備に載った回だけ 1 回の翻訳が 2.5 秒から 13 秒になった。探し始めを前に置いた
+ * 所にずらしても変わらなかった)。そこで番地はこちらで決めて、そのまま指定する。前に置いた所の終わり (aslr_next) から、
+ * 埋まっていれば VirtualQuery で次の空きへ飛ぶ。aslr_next は上がる一方なので、解いた分も含めた合計が ASLR_SPAN を超えたら
+ * 下限に戻して、解いた後の穴を使い直す (戻った後は、生きている割り当てを 1 つずつ飛ばして穴を探し、次はその後ろから
+ * 続ける)。一回りしても見つからなければ、前の下限を渡す形に任せ、置かれた所の後ろから続ける。ほかのスレッドと同時に
+ * 動くと、選んだ番地を先に取られて指定が失敗するが、次の空きへ進むだけ。呼ぶ側は proc にいつも自分を渡す
+ */
+#define ASLR_SPAN (16ull << 40)
+static u64 aslr_next;
+
 static void *va_alloc_lo(HANDLE proc, u64 len, ULONG type, ULONG prot)
 {
+	u64 a = __atomic_load_n(&aslr_next, __ATOMIC_RELAXED), need = (len + 0xffff) & ~0xffffull;
+	if (a < lkr_aslr_lo || a - lkr_aslr_lo > ASLR_SPAN)
+		a = lkr_aslr_lo;
+	u64 start = a;
+	int wrapped = 0;
+	for (;;) {
+		MEMORY_BASIC_INFORMATION mi;
+		if (!VirtualQueryEx(proc, (void *)a, &mi, sizeof mi))
+			break;
+		u64 end = (u64)mi.BaseAddress + mi.RegionSize;
+		if (mi.State == MEM_FREE && end - a >= need) {
+			void *p = p_VirtualAlloc2(proc, (void *)a, len, type, prot, NULL, 0);
+			if (p) {
+				__atomic_store_n(&aslr_next, a + need, __ATOMIC_RELAXED);
+				return p;
+			}
+		}
+		a = (end + 0xffff) & ~0xffffull; /* 次の割り当ての後ろへ */
+		if (a - lkr_aslr_lo > ASLR_SPAN) {
+			if (wrapped)
+				break;
+			wrapped = 1;
+			a = lkr_aslr_lo;
+		}
+		if (wrapped && a >= start)
+			break; /* 一回りした */
+	}
 	struct va_req r = {(void *)lkr_aslr_lo, NULL, 0};
 	struct va_ext e = {1 /* MemExtendedParameterAddressRequirements */, &r};
-	return p_VirtualAlloc2(proc, NULL, len, type, prot, &e, 1);
+	void *p = p_VirtualAlloc2(proc, NULL, len, type, prot, &e, 1);
+	if (p)
+		__atomic_store_n(&aslr_next, ((u64)p + need), __ATOMIC_RELAXED);
+	return p;
 }
 
 /* VirtualAlloc(NULL, ...) の代わり (Linux から見える確保) */

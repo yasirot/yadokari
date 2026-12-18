@@ -383,9 +383,12 @@ flowchart LR
 - hostfs のシンボリックリンクは、WSL と同じ再解析ポイント（LX_SYMLINK）で表す。Windows のシンボリックリンクと
   ジャンクションも読める
 - `/proc/self/maps` は LKL のタスクに mm が無いので、ydkproc が open を横取りして、自分のマップから作る（`procmaps.c`）
-- LKL のページキャッシュは LKL のメモリ（既定 256M、ydk.conf の `memory-min`。捨てられないもので足りなくなると
-  `memory-max` まで増える）に入る。入りきらないファイルは、読むたびに
-  イメージから読み直す
+- LKL のページキャッシュは LKL のメモリ（起動の時は ydk.conf の `memory-min`、既定 1G）に入る。捨てられないもので
+  足りなくなったときと、ページキャッシュでメモリが埋まったときに `memory-max` まで増える（パッチ 0027、0045）。
+  入りきらないファイルは、読むたびにイメージから読み直す。ydkd は、暇な状態が 1 分続くと 30 秒ごとにキャッシュの 1/4 を、
+  Windows のメモリが足りなくなるとすぐ半分を捨て（cgroup v2 の根の `memory.reclaim`。古いものから）、空いたページの
+  物理メモリを Windows に返す（パッチ 0038。ydk.conf の `memory-return`、既定は true）。コミットは返さない。捨てた
+  ファイルは、イメージの Windows のキャッシュ（スタンバイ）に残っていれば、そこから読み直す
 
 ### ネットワーク（hostsock）
 

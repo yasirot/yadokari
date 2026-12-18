@@ -485,13 +485,15 @@ static void memory_defaults(void)
 		if (memory_max_mb < memory_min_mb)
 			memory_max_mb = memory_min_mb;
 	}
+	/* 256M ではカーネル、slab、GUI の共有メモリだけで足りなくなり、起動の途中で確保の失敗も出た */
 	if (!memory_min_mb)
-		memory_min_mb = memory_max_mb < 256 ? memory_max_mb : 256;
+		memory_min_mb = memory_max_mb < 1024 ? memory_max_mb : 1024;
 }
 
 /*
  * LKL のメモリは上限 (mem=) の大きさを予約だけして、カーネルが使う所をコミットさせる (パッチ 0027 の mem_commit)。
- * 最初は mem_min= の分で、捨てられないもの (memfd、tmpfs、slab) で足りなくなると 64MB ずつ足す。返しはしない。
+ * 最初は mem_min= の分で、捨てられないもの (memfd、tmpfs、slab) で足りなくなると 64MB ずつ、ページキャッシュでメモリが
+ * 埋まると 256MB ずつ足す (パッチ 0045)。コミットは返さない (memory-return は物理メモリだけ返す。mem_trim_thread)。
  * 予約の先頭はバディの最大の塊 (4MB) にそろえる
  */
 static void *mem_reserved;
@@ -525,8 +527,8 @@ static int mem_commit(void *addr, unsigned long long size)
 /*
  * LKL が空いたと知らせたページ (free page reporting。パッチ 0038 の mem_discard) の物理メモリを Windows に返す。
  * コミットは残すので、カーネルがまた使うときは触るだけでよい (中身は 0 か前のまま)。コミットを外すと、使い直すときに
- * 確保し直す道がカーネルに要る。ページキャッシュは返したページもまた埋めるので、区画に写したファイルは写した後で
- * LKL のキャッシュから落とす (ydkd/shm.c の read_file)
+ * 確保し直す道がカーネルに要る。ページキャッシュは返したページもまた埋めるので、冷えたキャッシュは mem_trim_thread が
+ * 捨てる
  */
 static int memory_return;
 
@@ -552,6 +554,86 @@ static void mem_discard(void *addr, unsigned long long size)
 	 * 失敗を返すが、外れる) */
 	if (VirtualAlloc(addr, (SIZE_T)size, MEM_RESET, PAGE_READWRITE))
 		VirtualUnlock(addr, (SIZE_T)size);
+}
+
+/*
+ * memory-return: ページキャッシュは空いたページを埋めたまま残るので、冷えたものを捨てて、空いたページを Windows に返す
+ * (mem_discard)。捨てるのは cgroup v2 の根の memory.reclaim (書いた量を、古いものから回収する)。TRIM_PERIOD_MS ごとに見て
+ * - Windows のメモリが足りない (LowMemoryResourceNotification): キャッシュの半分
+ * - LKL が暇 (コンテキストスイッチが TRIM_PERIOD_MS で TRIM_IDLE_CTXT 回未満。暇なときは 750〜870 回、翻訳エンジンの
+ *   1 回の翻訳では 2 万 2 千回) が TRIM_IDLE_AFTER 回続いた後: TRIM_IDLE_EVERY 回ごとにキャッシュの 1/4
+ * を捨てる。TRIM_KEEP_MB は残す。捨てたファイルを読み直すときは、イメージの Windows のキャッシュ (スタンバイ) から来る
+ * ので、ディスクから読むより速い (2GB で LKL に残っているとき 0.4 秒、捨てた後 0.7〜0.9 秒、USB の HDD から 19 秒)
+ */
+#define TRIM_PERIOD_MS 5000
+#define TRIM_IDLE_CTXT 2500
+#define TRIM_IDLE_AFTER 12 /* 1 分 */
+#define TRIM_IDLE_EVERY 6  /* 30 秒 */
+#define TRIM_KEEP_MB 64
+static volatile int trim_stop;
+
+/* LKL のファイル path の中で、key で始まる行の次の数 (無ければ -1) */
+static long long lkl_file_num(const char *path, const char *key)
+{
+	static char buf[65536];
+	long long fd = L(__lkl__NR_openat, LKL_AT_FDCWD, path, LKL_O_RDONLY | LKL_O_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	long long n = 0, k;
+	while (n < (long long)sizeof buf - 1 && (k = L(__lkl__NR_read, fd, buf + n, sizeof buf - 1 - n, 0)) > 0)
+		n += k;
+	L(__lkl__NR_close, fd, 0, 0, 0);
+	buf[n > 0 ? n : 0] = 0;
+	size_t kl = strlen(key);
+	for (char *p = buf; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL)
+		if (!strncmp(p, key, kl))
+			return strtoll(p + kl, NULL, 10);
+	return -1;
+}
+
+static DWORD WINAPI mem_trim_thread(void *arg)
+{
+	(void)arg;
+	HANDLE low = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+	long long prev = -1;
+	int idle = 0, warned = 0;
+	while (!trim_stop) {
+		Sleep(TRIM_PERIOD_MS);
+		if (trim_stop)
+			break;
+		long long ctxt = lkl_file_num("/proc/stat", "ctxt ");
+		idle = prev >= 0 && ctxt >= 0 && ctxt - prev < TRIM_IDLE_CTXT ? idle + 1 : 0;
+		prev = ctxt;
+		BOOL lowmem = FALSE;
+		if (low)
+			QueryMemoryResourceNotification(low, &lowmem);
+		long long cached = lkl_file_num("/proc/meminfo", "Cached:"); /* kB */
+		if (cached < 0)
+			continue;
+		long long mb = cached >> 10, drop = 0;
+		if (lowmem)
+			drop = mb / 2;
+		else if (idle >= TRIM_IDLE_AFTER && (idle - TRIM_IDLE_AFTER) % TRIM_IDLE_EVERY == 0)
+			drop = mb / 4;
+		if (drop > mb - TRIM_KEEP_MB)
+			drop = mb - TRIM_KEEP_MB;
+		if (drop < 16)
+			continue;
+		char s[32];
+		int sl = snprintf(s, sizeof s, "%lldM", drop);
+		long long fd = L(__lkl__NR_openat, LKL_AT_FDCWD, "/sys/fs/cgroup/memory.reclaim", LKL_O_WRONLY | LKL_O_CLOEXEC, 0);
+		long long r = fd < 0 ? fd : L(__lkl__NR_write, fd, s, sl, 0);
+		if (fd >= 0)
+			L(__lkl__NR_close, fd, 0, 0, 0);
+		/* -EAGAIN (11) は頼んだ量まで回収できなかっただけ */
+		if (r < 0 && r != -11 && !warned++)
+			lkr_log("LKL のキャッシュを捨てられません (memory.reclaim、%lld)", r);
+		if (lowmem)
+			lkr_log("Windows のメモリが足りないので、LKL のキャッシュを %lld MB 捨てました", drop);
+	}
+	if (low)
+		CloseHandle(low);
+	return 0;
 }
 
 /* rootfs を読み取り専用で使う (boot_set_root_ro)。root_rw は / が読み書きの ext4 (boot_unmount_disks で片付ける) */
@@ -959,6 +1041,7 @@ static void unmount_rw(const char *what, const char *mnt, int can_umount)
 
 void boot_unmount_disks(void)
 {
+	trim_stop = 1;
 	L(__lkl__NR_sync, 0, 0, 0, 0);
 	for (int i = nextra - 1; i >= 0; i--)
 		if (extra[i].mounted && !extra[i].ro)
@@ -1266,6 +1349,11 @@ int boot_kernel(const char *imgpath, int verbose)
 	r = L(__lkl__NR_mount, "cgroup2", "/sys/fs/cgroup", "cgroup2", 0);
 	if (r < 0)
 		lkr_log("cgroup2 をマウントできません (%lld)", r);
+	else if (memory_return) {
+		HANDLE t = CreateThread(NULL, 0, mem_trim_thread, NULL, 0, NULL);
+		if (t)
+			CloseHandle(t);
+	}
 	/* LKL には devtmpfs が無いので、/dev を tmpfs にして基本のデバイスファイルを作る */
 	if (L(__lkl__NR_mount, "devtmpfs", "/dev", "devtmpfs", 0) < 0 &&
 	    L(__lkl__NR_mount, "tmpfs", "/dev", "tmpfs", 0) == 0) {

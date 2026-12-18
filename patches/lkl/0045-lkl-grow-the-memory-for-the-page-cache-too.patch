@@ -1,0 +1,84 @@
+From 2656bc74c05140fb28f63dbff01a2cdde48c2269 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:56:57 +0900
+Subject: [PATCH] lkl: grow the memory for the page cache too
+
+The memory that is committed on demand (mem_min= up to mem=) grew only
+when what cannot be reclaimed left too little available: the page cache
+counted as available, so it stayed within mem_min=. A program that reads
+a working set of files bigger than that each run (a translation engine
+reading 1.5 GB of models and dictionaries on each request) then read it
+all from the disk again each time, with kswapd and the block layer busy.
+
+When the free memory is below half of the floor and the page cache holds
+more than half of the memory, the kernel is about to reclaim the cache:
+grow by 256 MB instead, and look again sooner while it does. The host
+still refuses to commit when it has little memory left.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/mm/bootmem.c | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/arch/lkl/mm/bootmem.c b/arch/lkl/mm/bootmem.c
+index 86a6d1ec7..34ea69341 100644
+--- a/arch/lkl/mm/bootmem.c
++++ b/arch/lkl/mm/bootmem.c
+@@ -22,9 +22,8 @@ void *empty_zero_page;
+  * page_alloc only reserves the address range of mem=, and the kernel asks the
+  * host to commit the parts it uses: the first mem_min= bytes at boot, the rest
+  * in LKL_GROW_CHUNK steps when the memory that cannot be reclaimed (ramfs and
+- * memfd files, slab, kernel stacks) leaves too little available. The page
+- * cache counts as available, so reading and writing files does not make the
+- * memory grow. Until it is committed, the rest of the range stays reserved in
++ * memfd files, slab, kernel stacks) leaves too little available, or when
++ * the page cache fills the memory (LKL_GROW_CACHE_STEP). Until it is committed, the rest of the range stays reserved in
+  * memblock; growing hands it to the page allocator as free_initmem() does.
+  * The memory map of the whole range (about 1.6% of mem=) is allocated at
+  * boot, so it is committed on top of mem_min=.
+@@ -36,6 +35,16 @@ void *empty_zero_page;
+ #define LKL_GROW_PERIOD_SHORT	(HZ / 10)
+ /* after the host has failed to commit, do not ask again for this long */
+ #define LKL_GROW_BACKOFF	(10 * HZ)
++/*
++ * The page cache grows the memory too: when the free memory is below half of
++ * lkl_mem_floor() and the page cache holds more than half of the memory, the
++ * kernel is about to reclaim the cache to make room, so grow by
++ * LKL_GROW_CACHE_STEP instead, up to mem=. Otherwise a working set of files
++ * bigger than mem_min=, such as models of a few GB that each run of a program
++ * reads again, was read from the disk again each time. The host refuses to
++ * commit when it has little memory left.
++ */
++#define LKL_GROW_CACHE_STEP	(256UL << 20)
+ 
+ static unsigned long mem_min;
+ static unsigned long online_end;	/* the memory below is committed */
+@@ -174,8 +183,16 @@ static unsigned long lkl_mem_floor(void)
+ static void lkl_mem_grow_fn(struct work_struct *work);
+ static DECLARE_DEFERRABLE_WORK(lkl_mem_grow_work, lkl_mem_grow_fn);
+ 
++/* the page cache fills the memory: see LKL_GROW_CACHE_STEP */
++static bool lkl_mem_cache_full(void)
++{
++	return global_zone_page_state(NR_FREE_PAGES) < lkl_mem_floor() / 2 &&
++	       global_node_page_state(NR_FILE_PAGES) > totalram_pages() / 2;
++}
++
+ static void lkl_mem_grow_fn(struct work_struct *work)
+ {
++	bool cache = lkl_mem_cache_full() && lkl_mem_grow(LKL_GROW_CACHE_STEP);
+ 	long avail;
+ 
+ 	while ((avail = si_mem_available()) < (long)lkl_mem_floor() &&
+@@ -183,7 +200,7 @@ static void lkl_mem_grow_fn(struct work_struct *work)
+ 		;
+ 	if (READ_ONCE(online_end) < memory_end)
+ 		queue_delayed_work(system_wq, &lkl_mem_grow_work,
+-				   avail < 2 * (long)lkl_mem_floor() ?
++				   cache || avail < 2 * (long)lkl_mem_floor() ?
+ 				   LKL_GROW_PERIOD_SHORT : LKL_GROW_PERIOD);
+ }
+ 
+-- 
+2.53.0
+

@@ -1992,10 +1992,9 @@ static long long file_section(long long fd, u64 need, int w, int ro, int direct,
 					fpath = _strdup(target);
 			}
 		}
-		/* memory-return: 読んだ分は区画にあるので、LKL のページキャッシュから落とす (二重に持たない。空いたページは
-		 * Windows に返る。boot.c の mem_discard)。汚れたページと ramfs (memfd) のページは落ちない */
-		if (!demand && boot_memory_return() && fsize > from)
-			S6(__lkl__NR_fadvise64, fd, (long long)from, (long long)(fsize - from), 4 /* POSIX_FADV_DONTNEED */, 0, 0);
+		/* 読んだ分を LKL のページキャッシュから落とすことはしない。前は memory-return のときに落としていた (二重に
+		 * 持たないため) が、区画は FCACHE_MS で消えるので、次に写すときにディスクから読み直していた (翻訳エンジンで
+		 * 毎回 55MB、1 回 0.6 秒)。LKL のメモリを返すのは、冷えたキャッシュから捨てる仕組み (boot.c) に任せる */
 
 		AcquireSRWLockExclusive(&fsec_lock);
 		if (fch) {
