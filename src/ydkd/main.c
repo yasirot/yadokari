@@ -166,6 +166,17 @@ int main(int argc, char **argv)
 	tt_init("ydkd");
 	lkr_console_utf8();
 	lkr_no_throttle();
+	/* /proc/cpuinfo の cpu MHz (ydkproc の procmaps.c)。閉じ込めた ydkproc はレジストリの ~MHz を読めないので、ここで読んで
+	 * 環境変数で渡す (ydkproc は ydkd の環境を受け継ぐ。Linux のプログラムからは変えられない) */
+	{
+		DWORD mhz = 0, sz = sizeof mhz;
+		char v[16];
+		if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz",
+				 RRF_RT_REG_DWORD, NULL, &mhz, &sz) == ERROR_SUCCESS && mhz) {
+			snprintf(v, sizeof v, "%lu", (unsigned long)mhz);
+			SetEnvironmentVariableA("YDK_CPU_MHZ", v);
+		}
+	}
 	/* 常駐 (ydkd serve) と Windows のサービス (serve.c) */
 	if (argc > 1 && (!strcmp(argv[1], "serve") || !strncmp(argv[1], "service", 7)))
 		return serve_command(argc, argv);

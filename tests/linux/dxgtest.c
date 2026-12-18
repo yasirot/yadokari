@@ -7,6 +7,7 @@
  * 写した部分があるので、このファイルも同じライセンスにする (NOTICE.md)。
  */
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -134,23 +135,57 @@ static int run(void)
 	return fails != 0;
 }
 
-/* dxgtest fork: fork した子 (exec しない) で試す。yadokari では fork の子は起動の間のなりすましを通らない */
-int main(int argc, char **argv)
+static void *run_thread(void *arg)
 {
-	if (argc < 2 || strcmp(argv[1], "fork"))
-		return run();
+	(void)arg;
+	return (void *)(intptr_t)run();
+}
+
+/* 子を fork して (exec しない)、子で run() を 1 回、新しいスレッドで 1 回動かす。depth が 2 なら孫でも */
+static int in_child(int depth)
+{
 	fflush(stdout);
 	pid_t pid = fork();
 	if (pid < 0) {
 		perror("fork");
 		return 1;
 	}
-	if (pid == 0)
-		_exit(run());
+	if (pid == 0) {
+		fails = 0;
+		printf("--- %s\n", depth == 2 ? "子" : "孫か最後の子");
+		int r = run();
+		pthread_t t;
+		void *tr = (void *)1;
+		if (pthread_create(&t, NULL, run_thread, NULL) == 0)
+			pthread_join(t, &tr);
+		r |= tr != NULL;
+		if (depth > 1)
+			r |= in_child(depth - 1);
+		_exit(r);
+	}
 	int st = 0;
 	if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st)) {
 		printf("FAIL fork の子が終わらない (status 0x%x)\n", st);
 		return 1;
 	}
 	return WEXITSTATUS(st);
+}
+
+/*
+ * dxgtest fork: 親は /dev/dxg を使わず、fork した子と孫 (exec しない) で試す。yadokari では fork の子は起動の間の
+ * なりすましを通らない
+ * dxgtest fork2: 親が先に使ってから、子と孫で試し、親でもう一度試す (Windows の側の GUI のスレッドの状態が子に写る)
+ */
+int main(int argc, char **argv)
+{
+	if (argc < 2 || strncmp(argv[1], "fork", 4))
+		return run();
+	int used = !strcmp(argv[1], "fork2"), r = 0;
+	if (used)
+		r |= run();
+	r |= in_child(2);
+	if (used)
+		r |= run();
+	printf("%s: dxgtest %s\n", r ? "FAIL" : "ok", argv[1]);
+	return r;
 }

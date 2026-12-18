@@ -640,6 +640,7 @@ static void split_release(u64 lo, u64 hi)
 #define SEG_FILE_MAX (256ull << 20)  /* これより大きなファイルは、写す長さがファイルの 1/4 以上のときだけ (seg_view) */
 #define LAZY_CHUNK (256ull << 10)
 #define DEMAND_CHUNK (4ull << 10)
+#define DEMAND_WIN (64ull << 10) /* オンデマンド読み込みの区画を 1 回の例外で読ませて写す範囲 (mem_lazy_fault) */
 
 static struct lazy {
 	u64 lo, hi;
@@ -867,14 +868,16 @@ int mem_lazy_fault(u64 addr, u64 kind)
 	int i = lazy_index(addr);
 	if (i < nlazy && lazy[i].lo <= addr) {
 		if (lazy[i].gid) {
-			/* オンデマンド読み込みのファイル区画: ydkd に 4 KiB チャンクを完全に読ませてから、
-			 * placeholder を MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) で原子的に公開する */
+			/* オンデマンド読み込みのファイル区画: 触ったページを含む DEMAND_WIN の範囲を ydkd に読ませてから、
+			 * placeholder を MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) で原子的に公開する。前は 4 KiB ずつで、続けて触ると
+			 * 1 ページごとに例外、ydkd との往復、写しを繰り返していた (29MB を全部触って 1 回目 269ms、写し直すと 56ms) */
 			DWORD prot = lazy[i].prot;
 			if (!prot_allows(prot, kind)) {
 				lazy_unlock();
 				return 0;
 			}
-			u64 lo = addr & ~(DEMAND_CHUNK - 1), hi = lo + DEMAND_CHUNK, pg = PAGE_DOWN(addr);
+			u64 wlo = addr & ~(DEMAND_WIN - 1);
+			u64 lo = wlo, hi = lo + DEMAND_WIN, pg = PAGE_DOWN(addr);
 			if (lo < lazy[i].lo)
 				lo = lazy[i].lo;
 			if (hi > lazy[i].hi)
@@ -884,7 +887,8 @@ int mem_lazy_fault(u64 addr, u64 kind)
 			u64 flen = hi - lo;
 			HANDLE h = lazy[i].h;
 			lazy_unlock();
-			SRWLOCK *dl = &demand_locks[(lo >> 12) & 63];
+			/* 同じ範囲を写すもの (mem_commit_range も) は同じロック */
+			SRWLOCK *dl = &demand_locks[(wlo >> 16) & 63];
 			AcquireSRWLockExclusive(dl);
 			MEMORY_BASIC_INFORMATION mi;
 			if (VirtualQuery((void *)pg, &mi, sizeof mi) && mi.State == MEM_COMMIT) {
@@ -901,11 +905,33 @@ int mem_lazy_fault(u64 addr, u64 kind)
 			i64 r = lk_shm_fault(gid, foff, flen);
 			if (r == 0) {
 				if (h) {
-					if (!ph_demand_map(h, lo, foff, flen, prot)) {
-						DWORD e = GetLastError();
+					/* 範囲のうち placeholder のまま (まだ写していない) 続きを 1 つずつまとめて写す。ほかの範囲は、先に
+					 * 写したページ (区画の先頭、mem_commit_range) */
+					int ok = 0;
+					DWORD e = 0;
+					for (u64 p = lo; p < hi;) {
+						MEMORY_BASIC_INFORMATION m2;
+						if (!VirtualQuery((void *)p, &m2, sizeof m2))
+							break;
+						u64 re = (u64)m2.BaseAddress + m2.RegionSize;
+						if (re > hi)
+							re = hi;
+						int here = p <= pg && pg < re;
+						if (m2.State == MEM_RESERVE) {
+							if (ph_demand_map(h, p, foff + (p - lo), re - p, prot))
+								ok |= here;
+							else if (here)
+								/* まとめて写せなければ、触ったページだけでも */
+								ok = ph_demand_map(h, pg, foff + (pg - lo), PAGE_SZ, prot), e = GetLastError();
+						} else if (here) {
+							ok = 1;
+						}
+						p = re;
+					}
+					if (!ok) {
 						ReleaseSRWLockExclusive(dl);
 						lkr_log("オンデマンド読み込みのページを写せません (番地 0x%llx、err %lu)。SIGSEGV になります",
-							(unsigned long long)lo, e);
+							(unsigned long long)pg, e);
 						return 0;
 					}
 				} else if (prot != PAGE_READONLY) {
@@ -1102,7 +1128,7 @@ void mem_commit_range(u64 addr, u64 len)
 			if (lk_shm_fault(gid, foff, b - a) == 0 && h && prot != PAGE_NOACCESS) {
 				for (u64 pg = a; pg < b; pg += DEMAND_CHUNK) {
 					u64 clen = b - pg < DEMAND_CHUNK ? b - pg : DEMAND_CHUNK;
-					SRWLOCK *dl = &demand_locks[(pg >> 12) & 63];
+					SRWLOCK *dl = &demand_locks[(pg >> 16) & 63]; /* mem_lazy_fault と同じく DEMAND_WIN ごと */
 					AcquireSRWLockExclusive(dl);
 					MEMORY_BASIC_INFORMATION mi;
 					if (VirtualQuery((void *)pg, &mi, sizeof mi) && mi.State == MEM_RESERVE)
@@ -1984,6 +2010,50 @@ static i64 seg_view(u64 addr, u64 len, i64 prot, i64 fd, i64 off, u64 fsize)
 	return (i64)addr;
 }
 
+/*
+ * 予約の途中への MAP_SHARED | MAP_FIXED (匿名、memfd、ファイル): 共有の区画のビューにする (shm.c の shm_mmap_split)。
+ * JIT やデータベースは大きな範囲を PROT_NONE で予約してから、その中に共有の写像を置く。前は、置く先の割り当て全体を
+ * 外せないと ENOMEM になっていた。範囲が 1 つの私有の割り当ての中で、その割り当てが途中を置き換えられる形
+ * (ph_reserve_split の予約) のときだけ。割り当て全体をちょうど覆い 64KB 境界から始まるなら、今まで通りの道 (割り当てを
+ * 外して写す) に任せる。前に同じ所に置いた共有のビューは、置き直す前に外す (MAP_FIXED は前の写像を置き換える)。
+ * 何もしなかったら -ENOSYS (呼んだ側が今まで通りの道に回す)
+ */
+static i64 seg_shared(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
+{
+	if (!split_on() || ph_overlaps(addr, len))
+		return E(ENOSYS);
+	shm_split_release(addr, len);
+	MEMORY_BASIC_INFORMATION mi;
+	if (!VirtualQuery((void *)addr, &mi, sizeof mi) || mi.State == MEM_FREE || mi.Type != MEM_PRIVATE ||
+	    (u64)mi.AllocationBase == exe_alloc)
+		return E(ENOSYS);
+	u64 ab = (u64)mi.AllocationBase;
+	for (u64 p = (u64)mi.BaseAddress + mi.RegionSize; p < addr + len; p = (u64)mi.BaseAddress + mi.RegionSize)
+		if (!VirtualQuery((void *)p, &mi, sizeof mi) || mi.State == MEM_FREE || (u64)mi.AllocationBase != ab)
+			return E(ENOSYS);
+	u64 aend = ab;
+	while (VirtualQuery((void *)aend, &mi, sizeof mi) && (u64)mi.AllocationBase == ab && mi.State != MEM_FREE)
+		aend += mi.RegionSize;
+	if (ab == addr && aend <= addr + len && !(addr & 0xffff))
+		return E(ENOSYS);
+	int lazy = 0;
+	i64 r = shm_mmap_split(addr, len, win_prot(prot), flags, fd, off, &lazy);
+	if (r == E(ENOSYS))
+		return r;
+	/* 割り当てを分けた (ビューを置けなくても分かれたまま。do_munmap が 1 つの割り当てとして扱う)。範囲の前の中身は
+	 * 無くなった (遅延の範囲だった所も) */
+	split_note(ab, aend);
+	mem_lazy_forget(addr, len);
+	elf_forget(addr, len);
+	if (r < 0)
+		return r;
+	if (lazy)
+		mem_lazy_view(addr, addr + len, win_prot(prot), 0);
+	holes_remove(addr, addr + len);
+	maps_forget(addr, len);
+	return r;
+}
+
 static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off);
 static i64 do_munmap(u64 addr, u64 len);
 static void cow_privatize(u64 lo, u64 hi);
@@ -2142,8 +2212,23 @@ static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 	}
 	/* 読むだけのファイルの MAP_PRIVATE のビュー (shm.c) の上に MAP_FIXED で置くなら、先に私有のメモリに替える
 	 * (ビューは途中を置き換えられない。私有のメモリなら下の今まで通りの道で上書きできる) */
-	if ((flags & MAP_FIXED) && (flags & 3) == MAP_PRIVATE)
+	if ((flags & MAP_FIXED) && (flags & 3) == MAP_PRIVATE) {
 		shm_priv_privatize(addr, addr + len, 1);
+		/* 共有の写像 (shm.c) の上に私有の写像を置くなら、すっかり覆われるビューを先に外す (Linux の MAP_FIXED は前の写像を
+		 * 外す。予約の途中に置いたビューは私有の予約に戻る)。前は外さずに、下の道がビューの上をコミットして 0 で埋め、
+		 * 共有の区画 (memfd やファイル) の中身を 0 にしていた。JIT は書ける写像を PROT_NONE の MAP_FIXED で外す */
+		int mapped = 0;
+		MEMORY_BASIC_INFORMATION mi;
+		for (u64 q = addr; q < addr + len && !mapped && VirtualQuery((void *)q, &mi, sizeof mi);
+		     q = (u64)mi.BaseAddress + mi.RegionSize)
+			mapped = mi.State != MEM_FREE && mi.Type == MEM_MAPPED;
+		if (mapped && shm_munmap(addr, len)) {
+			lazy_lock();
+			lazy_set(addr, addr + len, 0);
+			lazy_unlock();
+			maps_forget(addr, len);
+		}
+	}
 	/* placeholder の予約の途中 (ph.c)。共有の写像は shm.c が置き、ファイルの私有の写像は下で置く。私有の確保の
 	 * 内側 (ld.so がライブラリに重ねる bss など) は、ふつうの確保と同じ道で重ねる */
 	int in_ph = (flags & MAP_FIXED) && (flags & 3) == MAP_PRIVATE && ph_overlaps(addr, len) &&
@@ -2160,7 +2245,12 @@ static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 	}
 	if ((flags & 3) == MAP_SHARED || (flags & 3) == 3 /* MAP_SHARED_VALIDATE */) {
 		/* プロセスをまたいで共有するもの (shm.c)。ydkrun では私有の写像で代用する */
-		i64 r = shm_mmap(addr, len, win_prot(prot), flags, fd, off);
+		i64 r = E(ENOSYS);
+		/* 予約の途中への MAP_FIXED (seg_shared) */
+		if ((flags & MAP_FIXED) && (flags & MAP_ANONYMOUS || (u64)off < PAGE_UP(fsize)))
+			r = seg_shared(addr, len, prot, flags, fd, off);
+		if (r == E(ENOSYS))
+			r = shm_mmap(addr, len, win_prot(prot), flags, fd, off);
 		if (r >= 0 && nowrite)
 			shm_set_nowrite((u64)r, len);
 		if (r != E(ENOSYS) && !(r == E(ENOMEM) && !(flags & MAP_ANONYMOUS) && (u64)off >= PAGE_UP(fsize)))

@@ -1568,10 +1568,10 @@ static void CALLBACK spare_quiet(void *arg, BOOLEAN fired)
  * 複製に失敗するなどのときは CreateProcess の予備に戻る。複製した子は番地の決まり方もひな形と同じなので、Linux から
  * 見える確保の番地は子でランダムに決め直す (src/runtime/ph.c の ASLR)。
  * 複製で作るのは、CreateProcess の予備が追いつかない間だけ (起動し終えた予備が無いまま exec された。起動直後を除く。
- * 最後にそうなってから TMPL_HOLD_MS)。1 本ずつ fork して exec するとき (シェルのスクリプト) は CreateProcess で間に合い、
- * 複製で作ると遅くなった (/bin/true を 800 回が 6.5〜7.3 秒から 8.6〜10.5 秒。予備はどちらも起動し終えていたので、待った
- * のは予備ではない。理由は分かっていない)。並列の後に 30 秒続けていたときは、その間の 1 本ずつが同じく遅くなった。
+ * 最後にそうなってから TMPL_HOLD_MS)。2026-12-14 には 1 本ずつの fork + exec が複製で遅くなったのでこの形にしたが、12-17 に
+ * 測り直すと複製は遅くならず、いつも複製 (2) がどの形でもいちばん速いか同じだった (internal/history/perf-log.md)。
  * native_gpu と kvm は fork の子で Windows の DLL を読む用意が要る (src/runtime/dxg.c) ので、ひな形を使わない。
+ * 複製した ydkproc で /dev/dxg を使えるようにするのは src/runtime/dxg.c の dxg_clone_child。
  * YDK_SPARE_CLONE=0 で使わない、2 でいつも使う (比べるため)
  */
 #define TMPL_MAX ((SPARE_CAP + 1) / 2)
@@ -2718,6 +2718,11 @@ static long long do_execve(struct server *s, uint32_t seq, long long len, int di
 	HANDLE oreq = renewed ? prev.req : s->req, oresp = renewed ? prev.resp : s->resp;
 	osh->ret = 0;
 	__atomic_store_n(&osh->exec_ack, 0, __ATOMIC_SEQ_CST);
+	/* 古い ydkproc は exec_ack の前に robust list をたどり、ほかのプロセスと共有の futex の起こす先をここに書く
+	 * (ydkproc の rpc.c の lk_execveat、thread.c の thread_robust_exec)。前の SIGKILL の頼みの印も消しておく */
+	__atomic_store_n(&osh->robust_req, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&osh->robust_n, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&osh->robust_done, 0, __ATOMIC_SEQ_CST);
 	lkp_post(&osh->resp_seq, seq, &osh->cli_waiting, oresp);
 	/* 古い ydkproc が応答を読んでから新しいほうを動かす (同じスロットを同時に触らないように)。古いほうは
 	 * exec_ack を立てて req を鳴らし、自分を終わらせる。プロセスの後始末 (数 ms) は待たない */
@@ -2730,6 +2735,17 @@ static long long do_execve(struct server *s, uint32_t seq, long long len, int di
 			continue;
 		break;
 	}
+	uint64_t rwake[LKP_ROBUST_WAKE][2];
+	unsigned rn = 0;
+	if (__atomic_load_n(&osh->robust_done, __ATOMIC_ACQUIRE)) {
+		rn = __atomic_load_n(&osh->robust_n, __ATOMIC_ACQUIRE);
+		if (rn > LKP_ROBUST_WAKE)
+			rn = LKP_ROBUST_WAKE;
+		memcpy(rwake, osh->robust_wake, rn * sizeof rwake[0]);
+	}
+	/* 新しい ydkproc が同じスロットを使うので戻す (使い回すスロットの memset は execve では通らない) */
+	__atomic_store_n(&osh->robust_n, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&osh->robust_done, 0, __ATOMIC_SEQ_CST);
 	/* exec_ack を立てても終わらずに居残らないように、いつも終わらせる。vfork の子のときは親のプロセスなので残す
 	 * (親は子のスロットのハンドルを fork のときから持てるので、残っても新しく渡すものは無い。権限が上がる execve なら
 	 * スロットは作り直してある) */
@@ -2738,6 +2754,10 @@ static long long do_execve(struct server *s, uint32_t seq, long long len, int di
 		dying_add(old); /* 終わりきるまで umount の前に待つ (server_wait_exited) */
 	} else {
 		CloseHandle(old);
+	}
+	for (unsigned i = 0; i < rn; i++) {
+		long long fa[5] = {LK_FX_WAKE, (long long)rwake[i][0], (long long)rwake[i][1], (long long)~0u, 1};
+		futex_request(s, fa);
 	}
 	if (renewed)
 		slot_close(&prev);
@@ -3200,15 +3220,59 @@ int sig_pending_now(void)
  * ydkproc を終わらせる。vfork の子を親の ydkproc の中で動かしているとき (vshared) は、プロセスは親のものなので終わらせず、
  * スロットの dead を立てて、そのスレッドを応答の待ちから起こす (ydkproc の rpc.c が dead を見て、子のスレッドだけを終える)
  */
-static void stop_ydkproc(struct server *s, UINT code)
+static void stop_ydkproc_robust(struct server *s, UINT code, int robust)
 {
 	if (s->vshared) {
 		__atomic_store_n(&s->sh->dead, 1, __ATOMIC_SEQ_CST);
 		SetEvent(s->resp);
 		SetEvent(s->sig);
-	} else if (s->proc) {
+	} else if (s->proc && !robust) {
 		TerminateProcess(s->proc, code);
+	} else if (s->proc) {
+		/*
+		 * 終わらせる前に、ydkproc の監視スレッドに robust list をたどらせる (lkp.h の robust_req)。Linux は SIGKILL でも
+		 * 死んだスレッドの robust list をたどり、持っていたミューテックスに FUTEX_OWNER_DIED を立てて待っているものを
+		 * 起こす (ほかのプロセスの pthread_mutex_lock が EOWNERDEAD で戻る)。前は終わらせるだけで、プロセスをまたぐ
+		 * robust ミューテックスを待つ側が止まったままになった。ydkproc が答えなくても (止まっている、壊れている) 200ms で
+		 * 終わらせる。起こす futex の番号と位置は、ydkproc が LKP_REQ_FUTEX でも渡せるものと同じ
+		 */
+		struct lkp_slot *sh = s->sh;
+		__atomic_store_n(&sh->robust_done, 0, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&sh->robust_req, 1, __ATOMIC_SEQ_CST);
+		SetEvent(s->sig);
+		/* ふつうは数十 µs で答えるので、初めは譲りながら回る (1ms の待ちは Windows の時計の刻みの 15.6ms になりうる) */
+		int done = 0;
+		ULONGLONG t0 = GetTickCount64();
+		for (int i = 0; GetTickCount64() - t0 < 200; i++) {
+			if ((done = __atomic_load_n(&sh->robust_done, __ATOMIC_ACQUIRE)))
+				break;
+			if (WaitForSingleObject(s->proc, i < 5000 ? 0 : 1) == WAIT_OBJECT_0)
+				break; /* もう終わった (同じプロセスの別のスレッドのサーバーが先に終わらせた、など) */
+			if (i < 5000)
+				SwitchToThread();
+		}
+		/* 終わったのを見て抜けたときも、その前に返していたかもしれない (スロットは ydkd にも写っている) */
+		if (!done)
+			done = __atomic_load_n(&sh->robust_done, __ATOMIC_ACQUIRE);
+		uint64_t wake[LKP_ROBUST_WAKE][2];
+		unsigned n = 0;
+		if (done) {
+			n = __atomic_load_n(&sh->robust_n, __ATOMIC_ACQUIRE);
+			if (n > LKP_ROBUST_WAKE)
+				n = LKP_ROBUST_WAKE;
+			memcpy(wake, sh->robust_wake, n * sizeof wake[0]);
+		}
+		TerminateProcess(s->proc, code);
+		for (unsigned i = 0; i < n; i++) {
+			long long a[5] = {LK_FX_WAKE, (long long)wake[i][0], (long long)wake[i][1], (long long)~0u, 1};
+			futex_request(s, a);
+		}
 	}
+}
+
+static void stop_ydkproc(struct server *s, UINT code)
+{
+	stop_ydkproc_robust(s, code, 1);
 }
 
 /* LKL のタスクがシグナルで終わった (host_task_get_signal の中で)。このスレッドはもうホストタスクを
@@ -3850,8 +3914,9 @@ static DWORD WINAPI server_thread(void *arg)
 	if (s->proc && !s->wait)
 		attach(s, s->proc);
 	if (s->dead) {
-		/* 止まっている間にシグナルで終わった */
-		stop_ydkproc(s, 128 + 9);
+		/* 止まっている間にシグナルで終わった。このスレッドはまだ動き出しておらず、監視スレッドがいないので robust list を
+		 * たどらせない (同じプロセスのほかのスレッドのサーバーがたどらせる) */
+		stop_ydkproc_robust(s, 128 + 9, 0);
 		goto out;
 	}
 	if (!s->proc) {

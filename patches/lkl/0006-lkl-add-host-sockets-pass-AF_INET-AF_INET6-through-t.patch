@@ -41,7 +41,10 @@ or a TUN device, cannot be reached through the host. A TCP or UDP socket
 that has not been bound, connected, listened on or sent from through the
 host is replaced with a socket of the kernel's TCP/IP stack when it
 connects to an IPv4 address that the kernel routes to one of its
-interfaces directly (no gateway, not the loopback), when it binds to or
+interfaces directly (no gateway, not the loopback) or through a gateway
+on a virtual interface (one without a parent device, like a TUN device
+of a VPN; the route is looked up with the socket's mark, bound
+interface and owner, so policy routing is followed), when it binds to or
 connects to one of the kernel's own addresses (an address assigned to an
 interface of the kernel other than the loopback; the host's own
 addresses may be on the kernel's loopback, so that AI_ADDRCONFIG finds
@@ -79,10 +82,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  arch/lkl/include/uapi/asm/host_ops.h |   73 ++
  arch/lkl/kernel/Makefile             |    1 +
- arch/lkl/kernel/hostsock.c           | 1187 ++++++++++++++++++++++++++
+ arch/lkl/kernel/hostsock.c           | 1204 ++++++++++++++++++++++++++
  net/ipv4/af_inet.c                   |    2 +-
  net/ipv6/af_inet6.c                  |    2 +-
- 5 files changed, 1263 insertions(+), 2 deletions(-)
+ 5 files changed, 1280 insertions(+), 2 deletions(-)
  create mode 100644 arch/lkl/kernel/hostsock.c
 
 diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
@@ -194,10 +197,10 @@ index 80a557a92..92a8c4a5e 100644
 +obj-$(CONFIG_NET) += hostsock.o
 diff --git a/arch/lkl/kernel/hostsock.c b/arch/lkl/kernel/hostsock.c
 new file mode 100644
-index 000000000..9b8c18f97
+index 000000000..6c2ddfc78
 --- /dev/null
 +++ b/arch/lkl/kernel/hostsock.c
-@@ -0,0 +1,1187 @@
+@@ -0,0 +1,1204 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Host sockets: pass AF_INET / AF_INET6 sockets through to the host.
@@ -578,15 +581,27 @@ index 000000000..9b8c18f97
 +
 +/*
 + * Whether an IPv4 destination is on a network of the kernel itself: one of
-+ * the kernel's own addresses (hs_kernel_addr()), or an address that the kernel
++ * the kernel's own addresses (hs_kernel_addr()), an address that the kernel
 + * routes to an interface directly, without a gateway, and the interface is not
-+ * the loopback. These are the bridges of containers (e.g. Docker's docker0)
++ * the loopback, or an address that the kernel routes through a gateway on a
++ * virtual interface (one without a parent device: TUN, WireGuard, a bridge,
++ * veth). The first two are the bridges of containers (e.g. Docker's docker0)
 + * and TUN devices, which exist only inside the kernel: the host cannot reach
-+ * them. Everything else (the loopback, the networks behind the default route,
-+ * no route at all) stays with the host.
++ * them. The third is a VPN that routes networks, or everything (OpenVPN's
++ * 0.0.0.0/1 and 128.0.0.0/1), through the gateway at the other end of its
++ * tunnel. A gateway on an interface with a device behind it (the host's
++ * network given to the kernel, e.g. a virtio-net device) leads where the host
++ * also reaches, so the default route of such an interface stays with the host.
++ * The route is looked up as for the socket (its mark, bound interface and
++ * owner), so that policy routing that sends the tunnel's own packets (marked)
++ * out of the tunnel is followed. Everything else (the loopback, no route at
++ * all) stays with the host.
 + */
 +static bool hs_kernel_dest(struct sock *sk, struct sockaddr *addr, int len)
 +{
++	struct net *net = sock_net(sk);
++	struct net_device *dev;
++	struct flowi4 fl4;
 +	struct rtable *rt;
 +	bool local;
 +	__be32 dst;
@@ -594,13 +609,18 @@ index 000000000..9b8c18f97
 +	dst = hs_inet_addr(sk, addr, len);
 +	if (!dst)
 +		return false;
-+	if (hs_kernel_addr(sock_net(sk), dst))
++	if (hs_kernel_addr(net, dst))
 +		return true;
-+	rt = ip_route_output(sock_net(sk), dst, 0, 0, 0, RT_SCOPE_UNIVERSE);
++	flowi4_init_output(&fl4, READ_ONCE(sk->sk_bound_dev_if),
++			   READ_ONCE(sk->sk_mark), 0, RT_SCOPE_UNIVERSE,
++			   sk->sk_protocol, 0, dst, 0, 0, 0,
++			   sock_net_uid(net, sk));
++	rt = ip_route_output_key(net, &fl4);
 +	if (IS_ERR(rt))
 +		return false;
-+	local = rt->rt_type == RTN_UNICAST && !rt->rt_uses_gateway &&
-+		!(rt->dst.dev->flags & IFF_LOOPBACK);
++	dev = rt->dst.dev;
++	local = rt->rt_type == RTN_UNICAST && !(dev->flags & IFF_LOOPBACK) &&
++		(!rt->rt_uses_gateway || !dev->dev.parent);
 +	ip_rt_put(rt);
 +	return local;
 +}

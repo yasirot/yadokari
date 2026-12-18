@@ -99,10 +99,24 @@ struct lkp_slot {
 		uint8_t info[128];      /* siginfo (x86-64 と LKL で同じ形) */
 	} sigq[16];
 
+	/* ydkd が ydkproc を外から終わらせる前 (SIGKILL など。server.c の stop_ydkproc) に、プロセスの全部のスレッドの
+	 * robust list (set_robust_list) をたどらせる。ydkd が robust_done を 0、robust_req を 1 にして sig を鳴らすと、
+	 * このスロットの監視スレッドがほかのスレッドを止めてからたどり、持っていた futex に FUTEX_OWNER_DIED を立てる。
+	 * 待っているものがいた共有の写像の上の futex (区画の番号と位置) を robust_wake に robust_n 個書いて robust_done を
+	 * 1 にする。ydkd は ydkproc を終わらせてから、それを自分の待ち行列から起こす (起こすのは ydkd でなければならない。
+	 * 死んだタスクのスロットには応答が来ないので、ydkproc は LKP_REQ_FUTEX を出せない)。たどるのはプロセスで 1 回で、
+	 * ほかのスロットの監視スレッドはそれが終わるのを待って 0 個を返す (runtime/thread.c の thread_robust_kill)。
+	 * committed より前に置く (使い回すスロットは頭を committed の手前まで 0 に戻す。server.c の do_clone_thread) */
+	_Alignas(64) uint32_t robust_req;
+	uint32_t robust_done;
+	uint32_t robust_n;
+	uint64_t robust_wake[48][2];
+
 	/* コミットした 64KB の区切り (ビット i が [i * 64KB, (i + 1) * 64KB))。ydkd と ydkproc のどちらも、コミットしてから
 	 * ビットを立てる (lkp_slot_commit)。区切り 0 (この頭を含む) は ydkd が作るときにコミットする */
 	_Alignas(64) uint32_t committed;
 };
+#define LKP_ROBUST_WAKE 48
 _Static_assert(sizeof(struct lkp_slot) <= LKP_HDR_SIZE, "スロットの先頭に収まる");
 #define LKP_SIGQ 16
 

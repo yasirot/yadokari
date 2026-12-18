@@ -1,0 +1,375 @@
+From 0dd3af35393915dbaada09482bfa423e23e140a7 Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:20:00 +0900
+Subject: [PATCH] lkl: hostfs: read large blocks directly, readahead, keep
+ directories
+
+1. Add hostfs_read_iter(): large sequential reads (>= 64 KiB into a user
+   buffer) flush the dirty pages in the range and read straight from the
+   host into the caller's buffer, avoiding page cache thrashing and an
+   extra copy on multi-GB files.
+2. Add hostfs_readahead() (up to 512 KiB per host read_file()) for the
+   smaller, page-cached reads.
+3. Keep the dentries of directories, so that a path walk does not ask the
+   host about every directory on the way. A directory on the way is
+   trusted for half a second; the last component is always looked up on
+   the host, by its full path, so files that the host creates, removes or
+   renames show up at once. An expired directory is compared with the one
+   on the host and stays valid unless it is gone: d_invalidate() would
+   detach the mounts below it, and overlayfs on top of hostfs would return
+   -ESTALE. Directories no longer keep a host handle open, which would
+   keep the host from renaming the directories above them.
+---
+ fs/hostfs/hostfs_kern.c | 256 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 255 insertions(+), 1 deletion(-)
+
+diff --git a/fs/hostfs/hostfs_kern.c b/fs/hostfs/hostfs_kern.c
+index 5bbf9deb4..4c5f1d71c 100644
+--- a/fs/hostfs/hostfs_kern.c
++++ b/fs/hostfs/hostfs_kern.c
+@@ -19,6 +19,11 @@
+ #include <linux/fs_context.h>
+ #include <linux/fs_parser.h>
+ #include <linux/namei.h>
++#ifdef CONFIG_LKL
++#include <linux/backing-dev.h>
++#include <linux/timekeeping.h>
++#include <linux/uio.h>
++#endif
+ #include "hostfs.h"
+ #ifdef CONFIG_UML
+ #include <init.h>
+@@ -391,11 +396,55 @@ static int hostfs_fsync(struct file *file, loff_t start, loff_t end,
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_LKL
++static ssize_t hostfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
++{
++	size_t count = iov_iter_count(to);
++
++	if (iter_is_ubuf(to) && count >= (64 << 10) &&
++	    !(iocb->ki_flags & IOCB_NOWAIT)) {
++		struct file *file = iocb->ki_filp;
++		int fd = FILE_HOSTFS_I(file)->fd;
++
++		if (fd >= 0) {
++			loff_t pos = iocb->ki_pos;
++			char *dst = (char __force *)iter_iov_addr(to);
++			size_t done = 0;
++			int err;
++
++			err = filemap_write_and_wait_range(file->f_mapping, pos,
++							   pos + count - 1);
++			if (err)
++				return err;
++			while (done < count) {
++				int want = (int)min_t(size_t, count - done, 16 << 20);
++				int r = read_file(fd, &pos, dst + done, want);
++
++				if (r < 0)
++					return done ? (ssize_t)done : (ssize_t)r;
++				if (r == 0)
++					break;
++				done += (size_t)r;
++			}
++			iocb->ki_pos = pos;
++			iov_iter_advance(to, done);
++			file_accessed(file);
++			return done;
++		}
++	}
++	return generic_file_read_iter(iocb, to);
++}
++#endif
++
+ static const struct file_operations hostfs_file_fops = {
+ 	.llseek		= generic_file_llseek,
+ 	.splice_read	= filemap_splice_read,
+ 	.splice_write	= iter_file_splice_write,
++#ifdef CONFIG_LKL
++	.read_iter	= hostfs_read_iter,
++#else
+ 	.read_iter	= generic_file_read_iter,
++#endif
+ 	.write_iter	= generic_file_write_iter,
+ 	.mmap		= generic_file_mmap,
+ 	.open		= hostfs_open,
+@@ -432,12 +481,39 @@ int hostfs_map_file(struct file *file, unsigned long long *section)
+ }
+ #endif
+ 
++#ifdef CONFIG_LKL
++/*
++ * Only ask the host whether the directory can be opened: readdir opens it
++ * again by name. The dentries of directories are kept (hostfs_d_delete()), and
++ * an open handle would keep the host from renaming the directories above.
++ */
++static int hostfs_dir_open(struct inode *ino, struct file *file)
++{
++	char *name = dentry_name(file_dentry(file));
++	int fd;
++
++	if (name == NULL)
++		return -ENOMEM;
++	fd = open_file(name, 1, 0, append);
++	__putname(name);
++	if (fd < 0)
++		return fd;
++	close_file(&fd);
++	return 0;
++}
++#endif
++
+ static const struct file_operations hostfs_dir_fops = {
+ 	.llseek		= generic_file_llseek,
+ 	.iterate_shared	= hostfs_readdir,
+ 	.read		= generic_read_dir,
++#ifdef CONFIG_LKL
++	.open		= hostfs_dir_open,
++	.fsync		= noop_fsync,
++#else
+ 	.open		= hostfs_open,
+ 	.fsync		= hostfs_fsync,
++#endif
+ };
+ 
+ static int hostfs_writepage(struct page *page, struct writeback_control *wbc)
+@@ -494,6 +570,91 @@ static int hostfs_read_folio(struct file *file, struct folio *folio)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_LKL
++#define HOSTFS_RA_MAX_PAGES 128 /* 512 KiB per host read */
++
++static void hostfs_readahead(struct readahead_control *rac)
++{
++	struct file *file = rac->file;
++	int fd = FILE_HOSTFS_I(file)->fd;
++	unsigned int nr = readahead_count(rac);
++	unsigned int max_pages = min_t(unsigned int, nr, HOSTFS_RA_MAX_PAGES);
++	size_t buf_sz = 0;
++	char *buf = NULL;
++	struct folio *folios[HOSTFS_RA_MAX_PAGES];
++
++	if (nr <= 1) {
++		struct folio *folio;
++		while ((folio = readahead_folio(rac)) != NULL)
++			hostfs_read_folio(file, folio);
++		return;
++	}
++
++	while (max_pages >= 8) {
++		buf_sz = (size_t)max_pages << PAGE_SHIFT;
++		buf = kmalloc(buf_sz, GFP_KERNEL | __GFP_NOWARN);
++		if (buf)
++			break;
++		max_pages >>= 1;
++	}
++	if (!buf) {
++		struct folio *folio;
++		while ((folio = readahead_folio(rac)) != NULL)
++			hostfs_read_folio(file, folio);
++		return;
++	}
++
++	for (;;) {
++		unsigned int nf = 0, i;
++		size_t total = 0, got = 0;
++		loff_t pos;
++		int err = 0;
++
++		while (nf < max_pages && total + PAGE_SIZE <= buf_sz) {
++			struct folio *folio = readahead_folio(rac);
++			if (!folio)
++				break;
++			folios[nf++] = folio;
++			total += folio_size(folio);
++		}
++		if (!nf)
++			break;
++		pos = folio_pos(folios[0]);
++
++		while (got < total) {
++			int r = read_file(fd, &pos, buf + got, total - got);
++			if (r < 0) {
++				err = r;
++				break;
++			}
++			if (r == 0)
++				break;
++			got += (size_t)r;
++		}
++
++		for (i = 0, total = 0; i < nf; i++) {
++			struct folio *folio = folios[i];
++			size_t flen = folio_size(folio);
++			if (err < 0) {
++				folio_end_read(folio, false);
++			} else {
++				char *dst = kmap_local_folio(folio, 0);
++				size_t copy = total < got ? min(flen, got - total) : 0;
++				if (copy)
++					memcpy(dst, buf + total, copy);
++				if (copy < flen)
++					memset(dst + copy, 0, flen - copy);
++				kunmap_local(dst);
++				folio_end_read(folio, true);
++			}
++			total += flen;
++		}
++	}
++
++	kfree(buf);
++}
++#endif
++
+ static int hostfs_write_begin(struct file *file, struct address_space *mapping,
+ 			      loff_t pos, unsigned len,
+ 			      struct folio **foliop, void **fsdata)
+@@ -538,6 +699,9 @@ static int hostfs_write_end(struct file *file, struct address_space *mapping,
+ static const struct address_space_operations hostfs_aops = {
+ 	.writepage 	= hostfs_writepage,
+ 	.read_folio	= hostfs_read_folio,
++#ifdef CONFIG_LKL
++	.readahead	= hostfs_readahead,
++#endif
+ 	.dirty_folio	= filemap_dirty_folio,
+ 	.write_begin	= hostfs_write_begin,
+ 	.write_end	= hostfs_write_end,
+@@ -559,6 +723,9 @@ static int hostfs_inode_update(struct inode *ino, const struct hostfs_stat *st)
+ 	inode_set_ctime(ino, st->ctime.tv_sec, st->ctime.tv_nsec);
+ 	ino->i_size = st->size;
+ 	ino->i_blocks = st->blocks;
++	/* the inodes of directories live on, see hostfs_d_delete() */
++	if (IS_ENABLED(CONFIG_LKL) && S_ISDIR(ino->i_mode) && S_ISDIR(st->mode))
++		ino->i_mode = st->mode;
+ 	return 0;
+ }
+ 
+@@ -683,22 +850,102 @@ static int hostfs_create(struct mnt_idmap *idmap, struct inode *dir,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_LKL
++/*
++ * The dentries of directories are kept after their last use, so that a path
++ * walk does not ask the host about every directory on the way. This is safe
++ * because each operation gives the host the full path: what it says about the
++ * last component is right even if a directory above it is gone. So trust a
++ * directory on the way for a while, and always ask about the last component.
++ * Everything else is dropped on the last dput() (negative dentries too: the
++ * host may create the file) and valid while in use, like with
++ * simple_dentry_operations.
++ */
++#define HOSTFS_DIR_TTL 512 /* in units of hostfs_now(), about 1 ms */
++
++/* not jiffies: they lag behind when the CPU was idle */
++static unsigned long hostfs_now(void)
++{
++	return (unsigned long)(ktime_get_ns() >> 20);
++}
++
++static int hostfs_d_delete(const struct dentry *dentry)
++{
++	return !d_is_dir(dentry);
++}
++
++/*
++ * Return 0 only when the directory is gone: d_invalidate() detaches the mounts
++ * below it, and overlayfs turns 0 into -ESTALE.
++ */
++static int hostfs_d_revalidate(struct dentry *dentry, unsigned int flags)
++{
++	struct inode *inode = d_inode_rcu(dentry);
++	struct hostfs_stat st;
++	unsigned long now;
++	char *name;
++	int err;
++
++	if (!inode || !S_ISDIR(inode->i_mode))
++		return 1;
++	now = hostfs_now();
++	if ((flags & LOOKUP_PARENT) &&
++	    now - READ_ONCE(dentry->d_time) < HOSTFS_DIR_TTL)
++		return 1;
++	if (flags & LOOKUP_RCU)
++		return -ECHILD;
++
++	name = dentry_name(dentry);
++	if (name == NULL)
++		return -ENOMEM;
++	err = stat_file(name, &st, -1);
++	__putname(name);
++	if (err == -ENOENT || err == -ENOTDIR)
++		return 0;
++	/* no device: the host could not tell which file it is */
++	if (err || (!st.dev.maj && !st.dev.min))
++		return 1;
++	if (!S_ISDIR(st.mode) || st.ino != inode->i_ino ||
++	    MKDEV(st.dev.maj, st.dev.min) != HOSTFS_I(inode)->dev)
++		return 0;
++	spin_lock(&inode->i_lock);
++	hostfs_inode_update(inode, &st);
++	spin_unlock(&inode->i_lock);
++	WRITE_ONCE(dentry->d_time, now);
++	return 1;
++}
++
++static const struct dentry_operations hostfs_dentry_ops = {
++	.d_delete	= hostfs_d_delete,
++	.d_revalidate	= hostfs_d_revalidate,
++};
++#endif
++
+ static struct dentry *hostfs_lookup(struct inode *ino, struct dentry *dentry,
+ 				    unsigned int flags)
+ {
+ 	struct inode *inode = NULL;
++	struct dentry *res;
++	unsigned long now = 0;
+ 	char *name;
+ 
+ 	name = dentry_name(dentry);
+ 	if (name == NULL)
+ 		return ERR_PTR(-ENOMEM);
+ 
++#ifdef CONFIG_LKL
++	now = hostfs_now();
++#endif
+ 	inode = hostfs_iget(ino->i_sb, name);
+ 	__putname(name);
+ 	if (inode == ERR_PTR(-ENOENT))
+ 		inode = NULL;
+ 
+-	return d_splice_alias(inode, dentry);
++	WRITE_ONCE(dentry->d_time, now);
++	res = d_splice_alias(inode, dentry);
++	if (!IS_ERR_OR_NULL(res))
++		WRITE_ONCE(res->d_time, now);
++	return res;
+ }
+ 
+ static int hostfs_link(struct dentry *to, struct inode *ino,
+@@ -993,11 +1240,18 @@ static int hostfs_fill_super(struct super_block *sb, struct fs_context *fc)
+ 	sb->s_blocksize_bits = 10;
+ 	sb->s_magic = HOSTFS_SUPER_MAGIC;
+ 	sb->s_op = &hostfs_sbops;
++#ifdef CONFIG_LKL
++	sb->s_d_op = &hostfs_dentry_ops;
++#else
+ 	sb->s_d_op = &simple_dentry_operations;
++#endif
+ 	sb->s_maxbytes = MAX_LFS_FILESIZE;
+ 	err = super_setup_bdi(sb);
+ 	if (err)
+ 		return err;
++#ifdef CONFIG_LKL
++	sb->s_bdi->ra_pages = HOSTFS_RA_MAX_PAGES;
++#endif
+ 
+ 	root_inode = hostfs_iget(sb, fsi->host_root_path);
+ 	if (IS_ERR(root_inode))
+-- 
+2.53.0
+

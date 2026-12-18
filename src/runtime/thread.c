@@ -22,6 +22,7 @@
 #include <string.h>
 #include <lkl.h>
 #include "runtime.h"
+#include "../lkp.h"
 #include "../tt.h"
 
 #define EINVAL_ 22
@@ -1035,6 +1036,66 @@ void thread_robust_exit_all(void)
 	ReleaseSRWLockShared(&list_lock);
 }
 
+/*
+ * ydkd がこのプロセスを外から終わらせる前 (SIGKILL など。lkp.h の robust_req)。監視スレッドから呼ぶ。Linux はスレッドが
+ * 死んでから robust list をたどるので、待っている側が FUTEX_OWNER_DIED を見たときに持ち主はもう動いていない。同じに
+ * するため、Linux のスレッドを全部止めてからたどる (ydkd がこの後すぐ終わらせるので、止めたまま戻さない)
+ */
+static volatile LONG kill_state; /* 0: まだ、1: たどっている、2: たどり終えた (プロセスで 1 回) */
+
+void thread_robust_kill(void)
+{
+	u64 wake[LKP_ROBUST_WAKE][2];
+	int n = 0;
+	/* 複数のスレッドのタスクが死ぬと、ydkd のそれぞれのサーバーが頼み、監視スレッドが同時にここに来る。2 つ目からは、
+	 * 1 つ目がたどり終えて自分のスロットに返すまで待ってから 0 個を返す (先に返すと、ydkd がそれを見てすぐ終わらせ、
+	 * たどっている途中で切られる) */
+	if (InterlockedCompareExchange(&kill_state, 1, 0) != 0) {
+		while (__atomic_load_n(&kill_state, __ATOMIC_ACQUIRE) != 2)
+			Sleep(1);
+		lk_kill_robust_done((const u64 (*)[2])wake, 0);
+		return;
+	}
+	AcquireSRWLockShared(&list_lock);
+	for (struct lthread *t = threads; t; t = t->next)
+		if (t->handle && SuspendThread(t->handle) != (DWORD)-1) {
+			CONTEXT c = {.ContextFlags = CONTEXT_CONTROL};
+			GetThreadContext(t->handle, &c); /* 止まりきるのを待つ (SuspendThread は止めに行くだけ) */
+		}
+	for (struct lthread *t = threads; t; t = t->next)
+		futex_robust_kill(t, wake, &n, LKP_ROBUST_WAKE);
+	ReleaseSRWLockShared(&list_lock);
+	lk_kill_robust_done((const u64 (*)[2])wake, n);
+	__atomic_store_n(&kill_state, 2, __ATOMIC_RELEASE);
+}
+
+/*
+ * execve が成功した後 (ydkd が新しい ydkproc を作り、戻れない地点を越えた後)。Linux は exec するスレッドの robust list
+ * (exec_mm_release) と、de_thread で終わるほかのスレッドの robust list をたどる。このプロセスはこの後終わるので、
+ * ほかのスレッドを止めてから全部をたどる。もう ydkd に頼めない (古いスロットは応答を返したところ) ので、ほかのプロセスと
+ * 共有の futex は起こす先をスロットに書き (lk_kill_robust_done)、ydkd が新しい ydkproc を動かす前に起こす。SIGKILL などで
+ * 先にたどり始めていたら (kill_state) そちらに任せる
+ */
+void thread_robust_exec(void)
+{
+	u64 wake[LKP_ROBUST_WAKE][2];
+	int n = 0;
+	if (InterlockedCompareExchange(&kill_state, 1, 0) != 0)
+		return;
+	struct lthread *me = lkr_cur;
+	AcquireSRWLockShared(&list_lock);
+	for (struct lthread *t = threads; t; t = t->next)
+		if (t != me && t->handle && SuspendThread(t->handle) != (DWORD)-1) {
+			CONTEXT c = {.ContextFlags = CONTEXT_CONTROL};
+			GetThreadContext(t->handle, &c);
+		}
+	for (struct lthread *t = threads; t; t = t->next)
+		futex_robust_kill(t, wake, &n, LKP_ROBUST_WAKE);
+	ReleaseSRWLockShared(&list_lock);
+	lk_kill_robust_done((const u64 (*)[2])wake, n);
+	__atomic_store_n(&kill_state, 2, __ATOMIC_RELEASE);
+}
+
 void thread_exit(int code)
 {
 	TT(40);
@@ -1077,6 +1138,7 @@ void thread_after_fork(void)
 	/* 取っておいた lthread の一覧のロック: 下の thread_free が使うので最初に作り直す (複製は thread_fork_lock で一覧の
 	 * 書き換えの外で行い、子でも放してあるが、念のため。取っておいたものは子のメモリにもあるので、そのまま使える) */
 	InitializeSRWLock(&lt_lock);
+	kill_state = 0; /* 親が終わらされる途中で複製されても、子は子でたどる */
 	struct lthread *me = lkr_cur;
 	/* ほかのスレッドは子には無い。親のスロットを指している通信路を外す */
 	for (struct lthread *t = threads, *n; t; t = n) {

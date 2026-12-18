@@ -150,7 +150,9 @@ run normal && echo "normal=通った" || echo "normal=断った"
 		Start-Sleep 1
 		$ydkd = (Get-CimInstance Win32_Process -Filter "Name='ydkd.exe'" | Where-Object CommandLine -match "--name $Name( |$)").ProcessId
 		$procs = Get-CimInstance Win32_Process -Filter "Name='ydkproc.exe'"
-		$pulse = ($procs | Where-Object { $_.ParentProcessId -eq $ydkd -and $_.CommandLine -match 'pulseaudio' } | Select-Object -First 1).ProcessId
+		# ydkd が起動したものと、予備のひな形 (server.c の tmpl_*) の複製。複製の親はひな形
+		$parents = @($ydkd) + @($procs | Where-Object { $_.ParentProcessId -eq $ydkd -and $_.CommandLine -match ' template ' } | ForEach-Object ProcessId)
+		$pulse = ($procs | Where-Object { $_.ParentProcessId -in $parents -and $_.CommandLine -match 'pulseaudio' } | Select-Object -First 1).ProcessId
 		$fork = ($procs | Where-Object { $_.CommandLine -match [regex]::Escape($mark) } | Select-Object -First 1).ProcessId
 		if (-not $ydkd -or -not $pulse -or -not $fork) { throw "ydkd ($ydkd)、pulseaudio ($pulse)、fork の子 ($fork) が見つからない" }
 		$ftid = (Get-Process -Id $fork).Threads[0].Id

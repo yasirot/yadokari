@@ -319,10 +319,14 @@ struct fd_retired {
 static struct fd_retired *fd_retired;
 
 /*
- * 読むだけのハンドルの短いキャッシュ (最大 32 個・TTL 250ms)。同じファイルを短時間に何度も
+ * 読むだけのハンドルの短いキャッシュ (最大 64 個・TTL 250ms)。同じファイルを短時間に何度も
  * open/stat/close する作業 (辞書やヘッダの繰り返し読み込み) で、CreateFileW / GetFinalPathNameByHandleW /
  * CloseHandle を省く。check_handle を通った正規パス (非シンボリックリンク・非メタデータ) だけを入れ、
  * 書き込み・削除・名前変更・属性変更・規則追加の前にはすべて閉じて空にする。
+ * - パスは大文字と小文字まで同じものだけを当てる。区別するフォルダ (fsutil の setCaseSensitiveInfo) では Name と name が
+ *   別のファイルで、区別せずに比べると別のファイルの中身を返す
+ * - 期限の切れたハンドルはタイマー (ro_expire) で閉じる。持ったままだと、Windows のプログラムはそのファイルを排他で開けず、
+ *   上のフォルダの名前も変えられない
  */
 #define RO_CACHE_MAX 64
 #define RO_CACHE_PATH_MAX 1024
@@ -343,14 +347,53 @@ static unsigned long long ro_seq;
 static int ro_count;
 static volatile int ro_cached;
 static SRWLOCK ro_lock = SRWLOCK_INIT;
+static PTP_TIMER ro_timer; /* ro_lock で守る。ro_timer_on: 仕掛けてある */
+static int ro_timer_on;
+
+static int ro_path_eq(const struct ro_ent *e, const WCHAR *wp, size_t plen)
+{
+	return e->plen == plen && !memcmp(e->path, wp, plen * sizeof(WCHAR));
+}
+
+/* ro_timer を ms ミリ秒後に仕掛ける。ro_lock を持って呼ぶ */
+static void ro_timer_arm(int ms)
+{
+	ULARGE_INTEGER due;
+	due.QuadPart = (ULONGLONG)(-(LONGLONG)ms * 10000);
+	FILETIME ft = {due.LowPart, due.HighPart};
+	SetThreadpoolTimer(ro_timer, &ft, 0, 0);
+	ro_timer_on = 1;
+}
+
+/* 期限の切れたハンドルを閉じる (スレッドプールのタイマー)。残っていればまた仕掛け、空なら次の ro_cache_put まで動かない */
+static void CALLBACK ro_expire(PTP_CALLBACK_INSTANCE inst, void *arg, PTP_TIMER timer)
+{
+	AcquireSRWLockExclusive(&ro_lock);
+	ULONGLONG now = GetTickCount64();
+	for (int i = 0; i < RO_CACHE_MAX; i++) {
+		struct ro_ent *e = &ro_cache[i];
+		if (e->h && now - e->tick > RO_CACHE_TTL_MS) {
+			CloseHandle(e->h);
+			e->h = NULL;
+			e->plen = 0;
+			e->has_st = 0;
+			ro_count--;
+		}
+	}
+	__atomic_store_n(&ro_cached, ro_count, __ATOMIC_RELEASE);
+	ro_timer_on = 0;
+	if (ro_count)
+		ro_timer_arm(RO_CACHE_TTL_MS / 2);
+	ReleaseSRWLockExclusive(&ro_lock);
+}
 
 static int stat_handle(HANDLE h, struct lkl_hostfs_stat *st, int meta);
 static void apply_owner(struct lkl_hostfs_stat *st, int owner);
 
 /*
- * 2 つのキャッシュ (上の読むだけのハンドルと、下のディレクトリ一覧) の世代。書き換える操作は、始める前 (cache_change_begin)
- * と終えた後 (cache_change_end) に進め、その間は cache_busy を立てる。キャッシュに入れる側は、元の情報を読む前に世代を
- * 覚え (cache_gen_now)、入れるときにキャッシュのロックの下で変わっていないかを見る (cache_still)。LKL の CPU が複数だと、
+ * 上のキャッシュの世代。書き換える操作は、始める前 (cache_change_begin) と終えた後 (cache_change_end) に進め、その間は
+ * cache_busy を立てる。キャッシュに入れる側は、元の情報を読む前に世代を覚え (cache_gen_now)、入れるときにキャッシュの
+ * ロックの下で変わっていないかを見る (cache_still)。LKL の CPU が複数だと、
  * ほかの CPU が書き換える前に読んだ古い情報を、書き換えの後にキャッシュに入れ直しうる。読むだけの fd を閉じるときに戻す stat
  * も、開いた後に別の fd で書いていれば古いので入れない
  */
@@ -368,235 +411,9 @@ static int cache_still(unsigned long g)
 }
 
 /*
- * ディレクトリ一覧の短い負キャッシュ (最大 32 ディレクトリ・各最大 128 項目・TTL 250ms)。
- * 同じディレクトリ内の存在しないファイルへの繰り返し open/stat (ENOENT 探索) で
- * GetFileInformationByName を毎回呼ばずに済ませる。存在しない名前だけ -ENOENT を返し、
- * 存在する名前や 8.3 短縮名・メタデータ下は従来どおり h_stat_win を通す。名前空間を変更する
- * 操作と規則変更の前には空にする。
- */
-#define DIR_CACHE_MAX 32
-#define DIR_CACHE_MAX_ENTS 128
-#define DIR_CACHE_PATH_MAX 1024
-#define DIR_CACHE_TTL_MS 250
-
-struct dir_name {
-	unsigned hash;
-	WCHAR *s;
-	int len;
-};
-
-struct dir_ent {
-	WCHAR dir[DIR_CACHE_PATH_MAX];
-	size_t dlen;
-	struct dir_name *names;
-	int n;
-	ULONGLONG tick;
-	unsigned long long seq;
-};
-static struct dir_ent dir_cache[DIR_CACHE_MAX];
-static unsigned long long dir_seq;
-static int dir_count;
-static volatile int dir_cached;
-static SRWLOCK dir_lock = SRWLOCK_INIT;
-
-static unsigned wname_hash(const WCHAR *s, int len)
-{
-	unsigned h = 2166136261u;
-	for (int i = 0; i < len; i++) {
-		WCHAR c = s[i];
-		if (c >= L'A' && c <= L'Z')
-			c += 32;
-		h = (h ^ (unsigned)c) * 16777619u;
-	}
-	return h;
-}
-
-static void dir_ent_clear(struct dir_ent *e)
-{
-	if (e->names) {
-		for (int i = 0; i < e->n; i++)
-			free(e->names[i].s);
-		free(e->names);
-		e->names = NULL;
-	}
-	e->n = 0;
-	e->dlen = 0;
-}
-
-/*
- * 入っていなければロックを取らない。入れる側は、先に数 (dir_cached / ro_cached) を立ててから cache_still を見るので、
+ * 入っていなければロックを取らない。入れる側は、先に数 (ro_cached) を立ててから cache_still を見るので、
  * cache_change_begin が世代を進めた後にここで 0 を読めば、入れる側は必ず世代の変化を見て入れるのをやめる
  */
-static void dir_cache_flush(void)
-{
-	if (!__atomic_load_n(&dir_cached, __ATOMIC_SEQ_CST))
-		return;
-	AcquireSRWLockExclusive(&dir_lock);
-	for (int i = 0; i < DIR_CACHE_MAX; i++)
-		dir_ent_clear(&dir_cache[i]);
-	dir_count = 0;
-	__atomic_store_n(&dir_cached, 0, __ATOMIC_RELEASE);
-	ReleaseSRWLockExclusive(&dir_lock);
-}
-
-static int split_parent_name(const WCHAR *w, size_t wlen, size_t *dlen_out, const WCHAR **name_out, int *nlen_out)
-{
-	if (wlen <= 7)
-		return 0;
-	const WCHAR *sl = wcsrchr(w, L'\\');
-	if (!sl || sl <= w + 6)
-		return 0;
-	size_t dlen = (size_t)(sl - w);
-	const WCHAR *name = sl + 1;
-	size_t nlen = wlen - dlen - 1;
-	if (dlen >= DIR_CACHE_PATH_MAX || nlen == 0 || nlen > 260)
-		return 0;
-	if ((name[0] == L'.' && (nlen == 1 || (nlen == 2 && name[1] == L'.'))) || wcschr(name, L'~'))
-		return 0;
-	*dlen_out = dlen;
-	*name_out = name;
-	*nlen_out = (int)nlen;
-	return 1;
-}
-
-static int dir_cache_is_absent(const WCHAR *w, size_t wlen)
-{
-	if (!__atomic_load_n(&dir_cached, __ATOMIC_ACQUIRE))
-		return 0;
-	size_t dlen;
-	const WCHAR *name;
-	int nlen;
-	if (!split_parent_name(w, wlen, &dlen, &name, &nlen))
-		return 0;
-	unsigned nh = wname_hash(name, nlen);
-	int absent = 0;
-	AcquireSRWLockExclusive(&dir_lock);
-	ULONGLONG now = GetTickCount64();
-	for (int i = 0; i < DIR_CACHE_MAX; i++) {
-		struct dir_ent *e = &dir_cache[i];
-		if (!e->dlen)
-			continue;
-		if (now - e->tick > DIR_CACHE_TTL_MS) {
-			dir_ent_clear(e);
-			dir_count--;
-			continue;
-		}
-		if (e->dlen == dlen && CompareStringOrdinal(e->dir, (int)dlen, w, (int)dlen, TRUE) == CSTR_EQUAL) {
-			int found = 0;
-			for (int j = 0; j < e->n; j++) {
-				if (e->names[j].hash == nh && e->names[j].len == nlen &&
-				    CompareStringOrdinal(e->names[j].s, nlen, name, nlen, TRUE) == CSTR_EQUAL) {
-					found = 1;
-					break;
-				}
-			}
-			e->seq = ++dir_seq;
-			absent = !found;
-			break;
-		}
-	}
-	__atomic_store_n(&dir_cached, dir_count, __ATOMIC_RELEASE);
-	ReleaseSRWLockExclusive(&dir_lock);
-	return absent;
-}
-
-static void dir_cache_populate(const WCHAR *w, size_t wlen)
-{
-	size_t dlen;
-	const WCHAR *name;
-	int nlen;
-	if (!split_parent_name(w, wlen, &dlen, &name, &nlen) || dlen + 3 >= DIR_CACHE_PATH_MAX)
-		return;
-	unsigned long gen = cache_gen_now();
-	WCHAR pat[DIR_CACHE_PATH_MAX];
-	memcpy(pat, w, dlen * sizeof(WCHAR));
-	pat[dlen] = L'\\';
-	pat[dlen + 1] = L'*';
-	pat[dlen + 2] = 0;
-	WIN32_FIND_DATAW fd_;
-	HANDLE fh = FindFirstFileExW(pat, FindExInfoBasic, &fd_, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
-	if (fh == INVALID_HANDLE_VALUE)
-		return;
-	struct dir_name *names = malloc(DIR_CACHE_MAX_ENTS * sizeof *names);
-	if (!names) {
-		FindClose(fh);
-		return;
-	}
-	int n = 0, ok = 1;
-	do {
-		const WCHAR *fn = fd_.cFileName;
-		if (fn[0] == L'.' && (fn[1] == 0 || (fn[1] == L'.' && fn[2] == 0)))
-			continue;
-		if (n == DIR_CACHE_MAX_ENTS) {
-			ok = 0;
-			break;
-		}
-		int fl = (int)wcslen(fn);
-		WCHAR *cp = malloc((fl + 1) * sizeof(WCHAR));
-		if (!cp) {
-			ok = 0;
-			break;
-		}
-		memcpy(cp, fn, (fl + 1) * sizeof(WCHAR));
-		names[n].hash = wname_hash(cp, fl);
-		names[n].s = cp;
-		names[n].len = fl;
-		n++;
-	} while (FindNextFileW(fh, &fd_));
-	DWORD le = GetLastError();
-	FindClose(fh);
-	if (!ok || le != ERROR_NO_MORE_FILES) {
-		for (int i = 0; i < n; i++)
-			free(names[i].s);
-		free(names);
-		return;
-	}
-	AcquireSRWLockExclusive(&dir_lock);
-	__atomic_store_n(&dir_cached, dir_count + 1, __ATOMIC_SEQ_CST); /* 上の dir_cache_flush */
-	if (!cache_still(gen)) {
-		__atomic_store_n(&dir_cached, dir_count, __ATOMIC_RELEASE);
-		ReleaseSRWLockExclusive(&dir_lock);
-		for (int i = 0; i < n; i++)
-			free(names[i].s);
-		free(names);
-		return;
-	}
-	ULONGLONG now = GetTickCount64();
-	int slot = -1, oldest = 0;
-	for (int i = 0; i < DIR_CACHE_MAX; i++) {
-		struct dir_ent *e = &dir_cache[i];
-		if (e->dlen && now - e->tick > DIR_CACHE_TTL_MS) {
-			dir_ent_clear(e);
-			dir_count--;
-		}
-		if (e->dlen == dlen && CompareStringOrdinal(e->dir, (int)dlen, w, (int)dlen, TRUE) == CSTR_EQUAL) {
-			slot = i;
-			break;
-		}
-		if (!e->dlen && slot < 0)
-			slot = i;
-		if (e->dlen && (!dir_cache[oldest].dlen || e->seq < dir_cache[oldest].seq))
-			oldest = i;
-	}
-	if (slot < 0)
-		slot = oldest;
-	struct dir_ent *dst = &dir_cache[slot];
-	if (dst->dlen) {
-		dir_ent_clear(dst);
-		dir_count--;
-	}
-	memcpy(dst->dir, w, dlen * sizeof(WCHAR));
-	dst->dir[dlen] = 0;
-	dst->dlen = dlen;
-	dst->names = names;
-	dst->n = n;
-	dst->tick = now;
-	dst->seq = ++dir_seq;
-	dir_count++;
-	__atomic_store_n(&dir_cached, dir_count, __ATOMIC_RELEASE);
-	ReleaseSRWLockExclusive(&dir_lock);
-}
-
 static void ro_cache_flush(void)
 {
 	if (!__atomic_load_n(&ro_cached, __ATOMIC_SEQ_CST))
@@ -615,14 +432,12 @@ static void ro_cache_flush(void)
 	ReleaseSRWLockExclusive(&ro_lock);
 }
 
-/* 書き換える操作の前後 (上の cache_gen)。dir: ディレクトリ一覧も (名前を増やしたり減らしたりする操作) */
-static void cache_change_begin(int dir)
+/* 書き換える操作の前後 (上の cache_gen) */
+static void cache_change_begin(void)
 {
 	__atomic_add_fetch(&cache_busy, 1, __ATOMIC_SEQ_CST);
 	__atomic_add_fetch(&cache_gen, 1, __ATOMIC_SEQ_CST);
 	ro_cache_flush();
-	if (dir)
-		dir_cache_flush();
 }
 
 static void cache_change_end(void)
@@ -650,7 +465,7 @@ static HANDLE ro_cache_take(const WCHAR *wp, size_t plen, int *owner, struct lkl
 			ro_count--;
 			continue;
 		}
-		if (!hit && e->plen == plen && CompareStringOrdinal(e->path, (int)plen, wp, (int)plen, TRUE) == CSTR_EQUAL) {
+		if (!hit && ro_path_eq(e, wp, plen)) {
 			hit = e->h;
 			*owner = e->owner;
 			if (st_out && has_st_out) {
@@ -677,8 +492,10 @@ static void ro_cache_put(const WCHAR *wp, size_t plen, HANDLE h, int owner, cons
 		return;
 	}
 	AcquireSRWLockExclusive(&ro_lock);
-	__atomic_store_n(&ro_cached, ro_count + 1, __ATOMIC_SEQ_CST); /* dir_cache_flush の上 */
-	if (!cache_still(gen)) {
+	if (!ro_timer)
+		ro_timer = CreateThreadpoolTimer(ro_expire, NULL, NULL);
+	__atomic_store_n(&ro_cached, ro_count + 1, __ATOMIC_SEQ_CST); /* ro_cache_flush の上 */
+	if (!ro_timer || !cache_still(gen)) {
 		__atomic_store_n(&ro_cached, ro_count, __ATOMIC_RELEASE);
 		ReleaseSRWLockExclusive(&ro_lock);
 		CloseHandle(h);
@@ -696,7 +513,7 @@ static void ro_cache_put(const WCHAR *wp, size_t plen, HANDLE h, int owner, cons
 			e->has_st = 0;
 			ro_count--;
 		}
-		if (e->h && e->plen == plen && CompareStringOrdinal(e->path, (int)plen, wp, (int)plen, TRUE) == CSTR_EQUAL) {
+		if (e->h && ro_path_eq(e, wp, plen)) {
 			slot = i;
 			break;
 		}
@@ -722,6 +539,8 @@ static void ro_cache_put(const WCHAR *wp, size_t plen, HANDLE h, int owner, cons
 	dst->tick = now;
 	dst->seq = ++ro_seq;
 	ro_count++;
+	if (!ro_timer_on)
+		ro_timer_arm(RO_CACHE_TTL_MS + 20);
 	__atomic_store_n(&ro_cached, ro_count, __ATOMIC_RELEASE);
 	ReleaseSRWLockExclusive(&ro_lock);
 }
@@ -745,7 +564,7 @@ static int ro_cache_stat(const WCHAR *wp, size_t plen, struct lkl_hostfs_stat *s
 			ro_count--;
 			continue;
 		}
-		if (e->plen == plen && CompareStringOrdinal(e->path, (int)plen, wp, (int)plen, TRUE) == CSTR_EQUAL) {
+		if (ro_path_eq(e, wp, plen)) {
 			if (!e->has_st) {
 				if (stat_handle(e->h, &e->st, 0) == 0) {
 					apply_owner(&e->st, e->owner);
@@ -1200,7 +1019,7 @@ void hostfs_rule_w(const WCHAR *win, int pol, int owner, int partial)
 		nhrules++;
 	}
 	ReleaseSRWLockExclusive(&hrule_lock);
-	cache_change_begin(1);
+	cache_change_begin();
 	cache_change_end();
 }
 
@@ -1238,7 +1057,7 @@ int hostfs_share(const char *win, int ro)
 	shares[nshares].ro = ro;
 	nshares++;
 	ReleaseSRWLockExclusive(&hrule_lock);
-	cache_change_begin(1);
+	cache_change_begin();
 	cache_change_end();
 	return 0;
 }
@@ -1734,11 +1553,8 @@ static int h_stat_path(const char *path, struct lkl_hostfs_stat *st)
 	size_t wlen = wcslen(w);
 	if (!meta && ro_cache_stat(w, wlen, st))
 		return 0;
-	if (!meta && dir_cache_is_absent(w, wlen))
-		return -LX_ENOENT;
+	/* 「無い」は使い回さない: Windows が作ったファイルがすぐ見えるように、名前を引くたびに聞く */
 	r = h_stat_win(w, st, meta);
-	if (r == -LX_ENOENT && !meta)
-		dir_cache_populate(w, wlen);
 	if (!r && !meta)
 		apply_owner(st, owner);
 	return r;
@@ -1810,7 +1626,7 @@ static int h_open(const char *path, int r, int w, int append)
 		return -LX_EACCES;
 	if (w) {
 		/* 書くために開くのは書き換えの始まり (書くのは h_write)。ここで消すのは、写したハンドルを使い回させないため */
-		cache_change_begin(0);
+		cache_change_begin();
 		cache_change_end();
 	}
 	size_t plen = wcslen(wp);
@@ -1881,7 +1697,7 @@ static int h_create_1(const char *path, int mode)
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_create(const char *path, int mode)
 {
-	cache_change_begin(1);
+	cache_change_begin();
 	int r = h_create_1(path, mode);
 	cache_change_end();
 	return r;
@@ -2030,7 +1846,7 @@ static int h_write_1(int fd, unsigned long long *off, const char *buf, int len)
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_write(int fd, unsigned long long *off, const char *buf, int len)
 {
-	cache_change_begin(0);
+	cache_change_begin();
 	int r = h_write_1(fd, off, buf, len);
 	cache_change_end();
 	return r;
@@ -2313,7 +2129,7 @@ static int h_setattr_1(const char *path, struct lkl_hostfs_iattr *a, int fd)
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_setattr(const char *path, struct lkl_hostfs_iattr *a, int fd)
 {
-	cache_change_begin(0);
+	cache_change_begin();
 	int r = h_setattr_1(path, a, fd);
 	cache_change_end();
 	return r;
@@ -2364,7 +2180,7 @@ static int h_symlink_1(const char *path, const char *target)
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_symlink(const char *path, const char *target)
 {
-	cache_change_begin(1);
+	cache_change_begin();
 	int r = h_symlink_1(path, target);
 	cache_change_end();
 	return r;
@@ -2460,7 +2276,7 @@ static int h_unlink_1(const char *path)
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_unlink(const char *path)
 {
-	cache_change_begin(1);
+	cache_change_begin();
 	int r = h_unlink_1(path);
 	cache_change_end();
 	return r;
@@ -2478,7 +2294,7 @@ static int h_rmdir_1(const char *path)
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_rmdir(const char *path)
 {
-	cache_change_begin(1);
+	cache_change_begin();
 	int r = h_rmdir_1(path);
 	cache_change_end();
 	return r;
@@ -2506,7 +2322,7 @@ static int h_mkdir_1(const char *path, int mode)
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_mkdir(const char *path, int mode)
 {
-	cache_change_begin(1);
+	cache_change_begin();
 	int r = h_mkdir_1(path, mode);
 	cache_change_end();
 	return r;
@@ -2536,7 +2352,7 @@ static int h_mknod_1(const char *path, int mode, unsigned int major, unsigned in
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_mknod(const char *path, int mode, unsigned int major, unsigned int minor)
 {
-	cache_change_begin(1);
+	cache_change_begin();
 	int r = h_mknod_1(path, mode, major, minor);
 	cache_change_end();
 	return r;
@@ -2562,7 +2378,7 @@ static int h_link_1(const char *existing, const char *path)
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_link(const char *existing, const char *path)
 {
-	cache_change_begin(1);
+	cache_change_begin();
 	int r = h_link_1(existing, path);
 	cache_change_end();
 	return r;
@@ -2627,7 +2443,7 @@ static int h_rename_1(const char *from, const char *to, unsigned int flags)
 /* キャッシュの世代を前後で進める (cache_change_begin) */
 static int h_rename(const char *from, const char *to, unsigned int flags)
 {
-	cache_change_begin(1);
+	cache_change_begin();
 	int r = h_rename_1(from, to, flags);
 	cache_change_end();
 	return r;

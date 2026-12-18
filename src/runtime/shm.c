@@ -13,7 +13,8 @@
  *   ydkd が LKL に attach を数えさせるので、shmdt と munmap で外したら知らせる (lk_shm_detached)
  *
  * Windows の写像は 64KB 境界からしか置けないので、ファイルの位置が 64KB の倍数でなければ手前から写し、
- * 途中の番地を返す。MAP_FIXED は空いている範囲か、丸ごと外せる範囲か、placeholder の予約の中 (ph.c) だけ。
+ * 途中の番地を返す。MAP_FIXED は空いている範囲か、丸ごと外せる範囲か、placeholder の予約の中 (ph.c) か、PROT_NONE の
+ * 写像の予約 (ph_reserve_split) の途中 (shm_mmap_split。ここは 4KB 境界でよい) だけ。
  *
  * 共有の写像の上の futex (FUTEX_PRIVATE_FLAG なし) は、区画の番号と位置を鍵にして ydkd で待つ
  * (futex.c)。
@@ -52,9 +53,11 @@ struct shmap {
 	/* 共有の写像で、後から書けるようにできない (Linux の VM_MAYWRITE が無い。読むだけの fd か、書き込みを封印した
 	 * memfd。sys.c の do_mmap が shm_set_nowrite で立て、do_mprotect が shm_nowrite で見る) */
 	int nowrite;
-	/* SHM_PRIV で、私有の予約の途中を placeholder に戻して置いたビュー (shm_mmap_private_split)。base は addr と同じで、
-	 * 64KB 境界とは限らない。外すときと私有のメモリに替えるときは、範囲を私有の予約に戻す (ph_unsplit_view) */
+	/* 私有の予約の途中を placeholder に戻して置いたビュー (SHM_PRIV は shm_mmap_private_split、共有の写像は
+	 * shm_mmap_split)。base は addr と同じで、64KB 境界とは限らない。外すときと私有のメモリに替えるときは、範囲を私有の
+	 * 予約に戻す (ph_unsplit_view)。戻す長さは置いたときの長さ phlen (mremap で縮めても len だけが変わる) */
 	int phv;
+	u64 phlen;
 	/* same_view で途中を実行できるようにした範囲 (ART の JIT のコード。jit.c が同じ区画の書けるビューと組にする) */
 	u64 xlo, xhi;
 	/* 予約だけで作った区画 (ydkd/shm.c の new_section の lazy) のビュー。範囲は遅延の範囲 (sys.c の mem_lazy_view) で、
@@ -65,6 +68,12 @@ struct shmap {
 	int dph;   /* lazy == 2 で placeholder 予約 + 4 KiB 単位 MapViewOfFile3 を使ったビュー */
 	int hnext; /* map_ht ハッシュ鎖 (addr での O(1) 検索) */
 };
+
+/* 予約の途中に置いたビューを私有の予約に戻す長さ */
+static u64 ph_len(const struct shmap *m)
+{
+	return m->phlen ? m->phlen : m->len;
+}
 
 /* 実行できる範囲 [xlo, xhi) を持つビュー x と、同じ区画の書けるビュー w が区画の同じ位置を写していれば、jit.c に組を
  * 知らせる (lock の下) */
@@ -199,7 +208,11 @@ static int make_room(u64 p, u64 len)
 {
 	for (int i = 0; i < nmaps; i++)
 		if (maps[i].base == p) {
-			UnmapViewOfFile((void *)p);
+			/* 予約の途中に置いたビューは私有の予約に戻す (その割り当てが範囲の中なら下で解放する) */
+			if (maps[i].phv)
+				ph_unsplit_view(p, ph_len(&maps[i]));
+			else
+				UnmapViewOfFile((void *)p);
 			jit_forget(maps[i].addr, maps[i].len);
 			elf_forget(maps[i].addr, maps[i].len);
 			forget(i);
@@ -582,11 +595,123 @@ i64 shm_mmap_private_split(u64 addr, u64 len, DWORD wprot, i64 fd, i64 off)
 	}
 	int idx = nmaps++;
 	maps[idx] = (struct shmap){.addr = addr, .len = len, .base = addr, .gid = gid, .goff = (u64)off,
-				   .kind = SHM_PRIV, .h = h, .fsize = fsize, .phv = 1};
+				   .kind = SHM_PRIV, .h = h, .fsize = fsize, .phv = 1, .phlen = len};
 	npriv++;
 	map_ht_add(idx);
 	ReleaseSRWLockExclusive(&lock);
 	return (i64)addr;
+}
+
+/*
+ * MAP_SHARED | MAP_FIXED を、私有の割り当て (sys.c が PROT_NONE の写像に作る ph_reserve_split の予約) の途中の
+ * [addr, addr+len) に置く (sys.c の seg_shared)。JIT やデータベースは大きな範囲を PROT_NONE で予約してから、その中に
+ * memfd やファイルを MAP_SHARED | MAP_FIXED で写す (同じ memfd を書ける写像と実行できる写像の 2 か所に写す JIT など)。
+ * ふつうのビューは予約の途中に置けず ENOMEM になっていた。shm_mmap_private_split と同じく、その範囲だけを placeholder に
+ * 戻して (ph_split) 区画のビューに置き換える。placeholder のビューは番地もファイルの位置も 4KB 境界でよい。何も変えずに
+ * 断ったら -ENOSYS (呼んだ側がふつうの道に回す)、戻したが置けなかったらほかの負 (範囲は私有の予約に戻る)
+ */
+i64 shm_mmap_split(u64 addr, u64 len, DWORD wprot, i64 flags, i64 fd, i64 off, int *lazy_out)
+{
+	int anon = (flags & MAP_ANONYMOUS_) != 0;
+	*lazy_out = 0;
+	if (((anon ? 0 : (u64)off) | addr | len) & (PAGE_SZ - 1))
+		return E(ENOSYS_);
+	HANDLE h;
+	u64 gid, size;
+	i64 r = anon ? lk_shm_get(LK_SHM_ANON, (i64)len, 0, &h, &gid, &size)
+		     : lk_shm_get(writable(wprot) ? LK_SHM_FILE_W : LK_SHM_FILE, fd, off + (i64)len, &h, &gid, &size);
+	if (r < 0)
+		return E(ENOSYS_); /* EACCES など: ふつうの道が同じに断る */
+	int lazy = (int)lk_shm_lazy();
+	int nowrite = anon ? 0 : (int)lk_shm_nowrite();
+	u64 goff = anon ? 0 : (u64)off;
+	/* 区画がファイルの終わりより短い (最後のページの途中で終わる Windows のファイルの区画など) か、触ったときに読む区画
+	 * (MAP_FIXED には LK_SHM_DIRECT を付けないので来ないはず) なら、ふつうの道に任せる */
+	if (goff + len > size || lazy == 2) {
+		CloseHandle(h);
+		return E(ENOSYS_);
+	}
+	AcquireSRWLockExclusive(&lock);
+	int split = nmaps < MAX_MAPS && maps_room(nmaps) && ph_split(addr, len);
+	int ro = 0;
+	void *p = split ? ph_split_view_rw(h, addr, goff, len, &ro) : NULL;
+	DWORD old;
+	if (p && ro && writable(wprot)) {
+		/* 書く写像を頼んだのに書けない (ふつうの道と同じく EACCES) */
+		ph_unsplit_view(addr, len);
+		ReleaseSRWLockExclusive(&lock);
+		CloseHandle(h);
+		return E(EACCES_);
+	}
+	if (p && !lazy && !VirtualProtect(p, len, wprot, &old)) {
+		ph_unsplit_view(addr, len);
+		p = NULL;
+	}
+	if (!p) {
+		ReleaseSRWLockExclusive(&lock);
+		CloseHandle(h);
+		return split ? E(ENOMEM_) : E(ENOSYS_);
+	}
+	int kind = anon ? LK_SHM_ANON : LK_SHM_FILE;
+	HANDLE keep = (kind != LK_SHM_ANON && (gid >> 60) != 4 /* GID_HFILE */) ? h : NULL;
+	if (!keep)
+		CloseHandle(h);
+	int idx = nmaps++;
+	maps[idx] = (struct shmap){.addr = addr, .len = len, .base = addr, .gid = gid, .goff = goff, .kind = kind,
+				   .h = keep, .w = kind == LK_SHM_FILE && writable(wprot), .lazy = lazy, .nowrite = nowrite,
+				   .phv = 1, .phlen = len};
+	map_ht_add(idx);
+	int jit = kind == LK_SHM_FILE && writable(wprot);
+	ReleaseSRWLockExclusive(&lock);
+	/* 予約だけの区画 (memfd など) は、ふつうの道と同じく触ったページをコミットする遅延の範囲にする (呼んだ側が、前の
+	 * 遅延の範囲を忘れてから mem_lazy_view する) */
+	*lazy_out = lazy;
+	if (jit) {
+		/* ART の JIT と同じ組 (書ける写像と実行できる写像) を jit.c に知らせる (map_section と同じ) */
+		int matched = 0;
+		AcquireSRWLockExclusive(&lock);
+		int i = map_ht_find(addr, len);
+		for (int j = 0; i >= 0 && j < nmaps; j++)
+			if (j != i) {
+				jit_match(&maps[j], &maps[i]);
+				matched = 1;
+			}
+		ReleaseSRWLockExclusive(&lock);
+		if (matched)
+			jit_pair_flush();
+	}
+	return (i64)addr;
+}
+
+/* [addr, addr+len) の中にすっかり収まる、予約の途中に置いた共有のビュー (shm_mmap_split) を外し、私有の予約に戻す */
+void shm_split_release(u64 addr, u64 len)
+{
+	if (!nmaps)
+		return;
+	int ns = 0;
+	struct {
+		u64 gid, off, len;
+	} sv[16];
+	AcquireSRWLockExclusive(&lock);
+	for (int i = 0; i < nmaps;) {
+		struct shmap *m = &maps[i];
+		if (m->phv && m->kind != SHM_PRIV && addr <= m->addr && m->addr + m->len <= addr + len) {
+			if (m->w && ns < 16) {
+				sv[ns].gid = m->gid;
+				sv[ns].off = m->goff;
+				sv[ns++].len = m->len;
+			}
+			ph_unsplit_view(m->base, ph_len(m));
+			jit_forget(m->addr, m->len);
+			elf_forget(m->addr, m->len);
+			forget(i);
+			continue;
+		}
+		i++;
+	}
+	ReleaseSRWLockExclusive(&lock);
+	for (int i = 0; i < ns; i++)
+		lk_shm_sync(sv[i].gid, sv[i].off, sv[i].len);
 }
 
 /* 書き込み時コピーにした範囲を覚える (lock を排他で持って) */
@@ -789,7 +914,7 @@ static int privatize(int i)
 	u8 *p = NULL;
 	if (m->phv) {
 		/* 予約の途中に置いたビュー: placeholder を通して同じ範囲を私有の予約に戻す (番地を取られる間が無い) */
-		if (ph_unsplit_view(b, vlen))
+		if (ph_unsplit_view(b, ph_len(m)))
 			p = (u8 *)b;
 	} else {
 		UnmapViewOfFile((void *)b);
@@ -831,7 +956,7 @@ int shm_priv_privatize(u64 lo, u64 hi, int all)
 		struct shmap *m = &maps[i];
 		int whole = lo <= m->addr && m->addr + m->len <= hi;
 		if (all && whole && m->kind == SHM_PRIV && m->phv) {
-			ph_unsplit_view(m->base, m->len);
+			ph_unsplit_view(m->base, ph_len(m));
 			forget(i);
 			n++;
 			continue;
@@ -887,7 +1012,7 @@ int shm_munmap(u64 addr, u64 len)
 			sv[ns++] = (struct sync_req){m->gid, m->goff, m->len};
 		sysv = m->kind == LK_SHM_SYSV;
 		if (m->phv) {
-			ph_unsplit_view(m->base, m->len);
+			ph_unsplit_view(m->base, ph_len(m));
 			hit = 2;
 		} else if (m->dph) {
 			ph_demand_unmap(m->base, m->len);
@@ -916,7 +1041,7 @@ int shm_munmap(u64 addr, u64 len)
 				sysv |= m->kind == LK_SHM_SYSV;
 				/* 予約の途中に置いたビューは私有の予約に戻す (穴にするか解放するかは sys.c の do_munmap が決める) */
 				if (m->phv) {
-					ph_unsplit_view(m->base, m->len);
+					ph_unsplit_view(m->base, ph_len(m));
 					hit = 2;
 				} else if (m->dph) {
 					ph_demand_unmap(m->base, m->len);
@@ -1137,17 +1262,33 @@ void shm_exit(void)
 		lk_shm_detached();
 }
 
-int shm_lookup(u64 addr, u64 *gid, u64 *off)
+static int lookup_locked(u64 addr, u64 *gid, u64 *off)
 {
-	int r = 0;
-	AcquireSRWLockShared(&lock);
 	for (int i = 0; i < nmaps; i++)
 		if (addr >= maps[i].addr && addr < maps[i].addr + maps[i].len) {
 			*gid = maps[i].gid;
 			*off = maps[i].goff + (addr - maps[i].addr);
-			r = 1;
-			break;
+			return 1;
 		}
+	return 0;
+}
+
+int shm_lookup(u64 addr, u64 *gid, u64 *off)
+{
+	AcquireSRWLockShared(&lock);
+	int r = lookup_locked(addr, gid, off);
+	ReleaseSRWLockShared(&lock);
+	return r;
+}
+
+int shm_lookup_try(u64 addr, u64 *gid, u64 *off, unsigned ms)
+{
+	for (ULONGLONG t0 = GetTickCount64(); !TryAcquireSRWLockShared(&lock);) {
+		if (GetTickCount64() - t0 > ms)
+			return -1;
+		Sleep(0);
+	}
+	int r = lookup_locked(addr, gid, off);
 	ReleaseSRWLockShared(&lock);
 	return r;
 }

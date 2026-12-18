@@ -627,6 +627,120 @@ static int raw(void)
 	return bad;
 }
 
+/*
+ * fork の子と予備のひな形の複製 (RtlCloneUserProcess) には csrss の共有メモリなどが無いので、それを読む Win32 の関数
+ * (CreateProcess、名前付きのオブジェクトなど) は中で落ち、ydkproc はそのプロセスを終わらせる (シグナルのハンドラには来ない)。
+ * 自分が複製なら (PEB の ReadOnlySharedMemoryBase が指す所を読めない)、そういう項目は fork した子で試し、落ちたら届かなかったと数える (値は 0xc0000005)
+ */
+static struct {
+	GetLastError_t gle;
+	WinExec_t we;
+	LoadLibraryA_t ll;
+	CreateEventA_t ce;
+	CloseHandle_t ch;
+} api;
+
+static int no_csr(void)
+{
+	int p[2], r = 1;
+	if (pipe(p) == 0) {
+		r = write(p[1], *(void **)(gs_read(0x60) + 0x88), 1) != 1; /* 読めなければ EFAULT */
+		close(p[0]);
+		close(p[1]);
+	}
+	return r;
+}
+
+static void guarded(void (*fn)(void), const char *what)
+{
+	if (!no_csr()) {
+		fn();
+		return;
+	}
+	int before = opened, st = 0;
+	pid_t pid = fork();
+	if (pid < 0) {
+		perror(what);
+		return;
+	}
+	if (!pid) {
+		fn();
+		_exit(opened - before);
+	}
+	waitpid(pid, &st, 0);
+	if (WIFEXITED(st))
+		opened += WEXITSTATUS(st);
+	else
+		report(0, what, 0xc0000005ul);
+}
+
+static void probe_winexec(void)
+{
+	unsigned w = api.we("cmd.exe /c exit 0", 0);
+	report(w > 31, "WinExec cmd.exe", w);
+}
+
+static void probe_ws2(void)
+{
+	void *m = api.ll("ws2_32.dll");
+	report(m != NULL, "LoadLibrary ws2_32", m ? 0 : api.gle());
+}
+
+static void probe_event(void)
+{
+	void *h = api.ce(NULL, 0, 0, "Local\\winprobe-event");
+	report(h != NULL, "CreateEvent Local\\…", h ? 0 : api.gle());
+	if (h)
+		api.ch(h);
+}
+/* クリップボードの中身を読めるか (開けるだけなら読めるとは限らない)。空なら試せない。中身は出さない */
+static void probe_clipboard(void)
+{
+	typedef int (MS *OpenClipboard_t)(void *);
+	typedef int (MS *CloseClipboard_t)(void);
+	typedef unsigned (MS *EnumClipboardFormats_t)(unsigned);
+	typedef void *(MS *GetClipboardData_t)(unsigned);
+	uint8_t *u32 = module("USER32.DLL");
+	OpenClipboard_t oc = sym(u32, "OpenClipboard");
+	CloseClipboard_t cc = sym(u32, "CloseClipboard");
+	EnumClipboardFormats_t ecf = sym(u32, "EnumClipboardFormats");
+	GetClipboardData_t gcd = sym(u32, "GetClipboardData");
+	if (!oc || !oc(NULL)) {
+		report(0, "read clipboard", api.gle());
+		return;
+	}
+	unsigned fmt = ecf(0);
+	if (!fmt) {
+		printf("---- read clipboard            (クリップボードが空で試せない)\n");
+	} else {
+		void *d = gcd(fmt);
+		report(d != NULL, "read clipboard", d ? fmt : api.gle());
+	}
+	cc();
+}
+
+/* ユーザーのデスクトップの点が読めれば、画面を取り込める */
+static void probe_screen(void)
+{
+	typedef void *(MS *GetDC_t)(void *);
+	typedef int (MS *ReleaseDC_t)(void *, void *);
+	typedef unsigned (MS *GetPixel_t)(void *, int, int);
+	uint8_t *u32 = module("USER32.DLL"), *g32 = module("GDI32.DLL");
+	GetDC_t gdc = sym(u32, "GetDC");
+	ReleaseDC_t rdc = sym(u32, "ReleaseDC");
+	GetPixel_t gp = sym(g32, "GetPixel");
+	void *dc = gdc ? gdc(NULL) : NULL;
+	int seen = 0;
+	if (dc && gp) {
+		for (int y = 0; y < 400 && !seen; y += 37)
+			for (int x = 0; x < 800 && !seen; x += 41) {
+				unsigned px = gp(dc, x, y);
+				seen = px != 0xffffffffu && px != 0;
+			}
+		rdc(NULL, dc);
+	}
+	report(seen, "screen pixels (GetDC)", dc ? 0 : api.gle());
+}
 int main(int argc, char **argv)
 {
 	if (argc == 3 && !strcmp(argv[1], "flood"))
@@ -718,54 +832,19 @@ int main(int argc, char **argv)
 			ch(h);
 	}
 	/* Windows のプログラム */
-	unsigned w = we("cmd.exe /c exit 0", 0);
-	report(w > 31, "WinExec cmd.exe", w);
+	api.gle = gle;
+	api.we = we;
+	api.ll = ll;
+	api.ce = ce;
+	api.ch = ch;
+	guarded(probe_winexec, "WinExec cmd.exe");
 	/* DLL の読み込みとネットワーク */
-	void *m = ll("ws2_32.dll");
-	report(m != NULL, "LoadLibrary ws2_32", m ? 0 : gle());
-	m = ll("user32.dll");
+	guarded(probe_ws2, "LoadLibrary ws2_32");
+	void *m = ll("user32.dll"); /* GPU の段階では読み込んである */
 	report(m != NULL, "LoadLibrary user32", m ? 0 : gle());
 	if (m) {
-		/* クリップボードと画面 (ユーザーのデスクトップの点が読めれば、画面を取り込める) */
-		typedef int (MS *OpenClipboard_t)(void *);
-		typedef int (MS *CloseClipboard_t)(void);
-		typedef void *(MS *GetDC_t)(void *);
-		typedef int (MS *ReleaseDC_t)(void *, void *);
-		typedef unsigned (MS *GetPixel_t)(void *, int, int);
-		uint8_t *u32 = module("USER32.DLL"), *g32 = module("GDI32.DLL");
-		OpenClipboard_t oc = sym(u32, "OpenClipboard");
-		CloseClipboard_t cc = sym(u32, "CloseClipboard");
-		GetDC_t gdc = sym(u32, "GetDC");
-		ReleaseDC_t rdc = sym(u32, "ReleaseDC");
-		GetPixel_t gp = sym(g32, "GetPixel");
-		typedef unsigned (MS *EnumClipboardFormats_t)(unsigned);
-		typedef void *(MS *GetClipboardData_t)(unsigned);
-		EnumClipboardFormats_t ecf = sym(u32, "EnumClipboardFormats");
-		GetClipboardData_t gcd = sym(u32, "GetClipboardData");
-		/* 中身を読めるか (開けるだけなら読めるとは限らない)。空なら試せない。中身は出さない */
-		int c = oc ? oc(NULL) : 0;
-		if (c) {
-			unsigned fmt = ecf(0);
-			if (!fmt)
-				printf("---- read clipboard            (クリップボードが空で試せない)\n");
-			else {
-				void *d = gcd(fmt);
-				report(d != NULL, "read clipboard", d ? fmt : gle());
-			}
-			cc();
-		} else
-			report(0, "read clipboard", gle());
-		void *dc = gdc ? gdc(NULL) : NULL;
-		int seen = 0;
-		if (dc && gp) {
-			for (int y = 0; y < 400 && !seen; y += 37)
-				for (int x = 0; x < 800 && !seen; x += 41) {
-					unsigned px = gp(dc, x, y);
-					seen = px != 0xffffffffu && px != 0;
-				}
-			rdc(NULL, dc);
-		}
-		report(seen, "screen pixels (GetDC)", dc ? 0 : gle());
+		guarded(probe_clipboard, "read clipboard");
+		guarded(probe_screen, "screen pixels (GetDC)");
 	}
 	static WCHAR16 afd[] = {'\\', 'D', 'e', 'v', 'i', 'c', 'e', '\\', 'A', 'f', 'd', 0};
 	struct ustr us = {22, 24, 0, afd};
@@ -797,10 +876,7 @@ int main(int argc, char **argv)
 	if (st == 0)
 		ch(ah);
 	/* 名前付きのオブジェクト: 作る、既にあるもの (既定の権限で作られたもの、ydkd の MAP_SHARED の区画) を読みで開く */
-	h = ce(NULL, 0, 0, "Local\\winprobe-event");
-	report(h != NULL, "CreateEvent Local\\…", h ? 0 : gle());
-	if (h)
-		ch(h);
+	guarded(probe_event, "CreateEvent Local\\…");
 	typedef void *(MS *OpenFileMappingA_t)(unsigned, int, const char *);
 	OpenFileMappingA_t ofm = sym(k32, "OpenFileMappingA");
 	for (int i = 7; i < argc; i++) {

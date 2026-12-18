@@ -318,6 +318,9 @@ win32-rail の Weston の ydkproc だけは、拡張ポイントを切るポリ�
   （`src/runtime/ph.c`）。Linux の乱数（AT_RANDOM、getrandom）は LKL から取るので、複製の影響を受けない
 - GPU なしの段階では、ydkproc に `YDK_SANDBOX_GPU=0` を知らせ、/dev/dxg は ENODEV にする（gdi32 を読み込もうとしない）。
   `ydk --import` もこの段階（`--no-gpu --sandbox`）
+- GPU ありの段階では、ydkproc はサンドボックスのウィンドウステーションとデスクトップのハンドルを継承するものにし、複製した子
+  （fork の子と予備の複製）が同じ所につながって GPU を使えるようにする（`dxg.c` の `desk_inherit`）。渡るのは親がすでに
+  持っている権限だけで、WinSta0（ユーザーの画面）には届かない
 - 付けないもの: 子プロセスを作らせないポリシー（fork の RtlCloneUserProcess も `STATUS_CHILD_PROCESS_BLOCKED` で止まった。
   WinExec はどちらの段階でも失敗するので、失うものは少ない）、ASLR の強制、CFG、動的なコードの禁止（スロットの番地が
   決まっている、Linux のコードは書き換えのできる実行可能メモリを使う）。厳しいハンドルの確かめはポリシーとしては

@@ -280,9 +280,9 @@ subprocess、dash の外部コマンド、gcc のドライバがこの道を通�
 同じ Windows のプロセスの中で入れ替えず、別の ydkproc に引き継ぐ。起動の待ち時間を隠すため、ydkd はスロットの
 決まっていない**予備の ydkproc** を前もって起動しておく。ふだんは 3 個で、続けて exec して使い切ったら、しばらく 8 個に
 増やす。GPU を使う閉じ込めでは、ydkproc は起動時に gdi32（と user32）を読み込み、user32 の初期化は Windows の
-セッション全体で 1 つずつしか進まない。並列に exec して予備が追いつかない間は、予備を CreateProcess でなく、DLL を
-読み込み終えた**ひな形**の ydkproc の複製（fork と同じ RtlCloneUserProcess）で作る。複製した子は、Linux から見える
-番地をひな形と違えるため、自分でランダムに決めた下限から置く（`src/runtime/ph.c`）。
+セッション全体で 1 つずつしか進まない。そこで、並列に exec して予備が追いつかない間は、予備を CreateProcess でなく、
+DLL を読み込み終えた**ひな形**の ydkproc の複製（fork と同じ RtlCloneUserProcess）で作る（環境変数 `YDK_SPARE_CLONE=0` で
+使わない。`native_gpu` と `kvm` ではもともと使わない）。複製した子は、Linux から見える番地をひな形と違えるため、自分でランダムに決めた下限から置く（`src/runtime/ph.c`）。
 
 ```mermaid
 sequenceDiagram

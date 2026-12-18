@@ -277,6 +277,34 @@ void *ph_split_view(HANDLE h, u64 addr, u64 off, u64 len, int exec)
 	return NULL;
 }
 
+/*
+ * ph_split で戻した placeholder に、共有の写像 (MAP_SHARED | MAP_FIXED。shm.c の shm_mmap_split) のビューを置く。
+ * ふつうの共有の写像と同じく、なるべく読み書き実行の形で写し (後の mprotect で変えられるように)、読むだけのハンドル
+ * (読むだけの fd、書き込みを封印した memfd) なら読むだけで写して *ro を立てる。置けなければ私有の予約に戻して NULL
+ */
+void *ph_split_view_rw(HANDLE h, u64 addr, u64 off, u64 len, int *ro)
+{
+	static const ULONG prot[] = {PAGE_EXECUTE_READWRITE, PAGE_READWRITE, PAGE_EXECUTE_READ, PAGE_READONLY};
+	HANDLE me = GetCurrentProcess();
+	void *p = NULL;
+	DWORD err = 0;
+	*ro = 0;
+	for (int i = 0; i < 4 && !p; i++) {
+		p = p_MapViewOfFile3(h, me, (void *)addr, off, len, MEM_REPLACE_PLACEHOLDER, prot[i], NULL, 0);
+		if (p)
+			*ro = i >= 2;
+		else
+			err = GetLastError();
+	}
+	if (p)
+		return p;
+	ph_unsplit(addr, len);
+	if (lkr_verbose)
+		lkr_log("予約の途中 0x%llx+0x%llx に共有のビューを置けません (err %lu)", (unsigned long long)addr,
+			(unsigned long long)len, err);
+	return NULL;
+}
+
 /* ph_split_view のビューを外し、同じ範囲を私有の予約に戻す (割り当ては分かれたまま)。できなければ 0 */
 int ph_unsplit_view(u64 addr, u64 len)
 {

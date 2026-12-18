@@ -117,6 +117,10 @@ void lk_sig_mask_changed(u64 mask);
 int lk_sig_init(u64 act[64][4], u64 *mask);
 /* シグナルで死ぬ */
 void lk_sigexit(int sig) __attribute__((noreturn));
+/* ydkd がこのプロセスを外から終わらせる前に、robust list をたどるよう頼んだか (監視スレッドが、見ているスレッドの通信路で
+ * 呼ぶ。ydkrun は 0)。たどったら lk_kill_robust_done で、起こす共有の futex (区画の番号、位置) を n 個渡す */
+int lk_kill_robust_requested(void);
+void lk_kill_robust_done(const u64 (*wake)[2], int n);
 /* 例外のシグナル sig (si_code code、番地 addr) で死ぬところ。トレースされていて、トレーサーがシグナルを消すか替えたら
  * (Linux の signal-delivery-stop) 0 を返す (替えたものは配送するシグナルとして届いている)。トレースされていなければ 1 を
  * 返すので、呼んだ側が lk_sigexit で終わる。終わるときは戻らない */
@@ -272,6 +276,10 @@ i64 shm_mmap_private_at(u64 addr, u64 len, DWORD wprot, i64 fd, i64 off);
 /* 同じものを、私有の割り当て (ph_reserve_split の予約) の途中の [addr, addr+len) に置く (sys.c の seg_view)。何も
  * 変えずに断ったら -ENOSYS、割り当てを分けたが置けなかったらほかの負 (範囲は私有の予約に戻る) */
 i64 shm_mmap_private_split(u64 addr, u64 len, DWORD wprot, i64 fd, i64 off);
+/* 共有の写像 (MAP_SHARED | MAP_FIXED) を同じく私有の割り当ての途中に置く (sys.c の seg_shared)。返り値の意味は同じ */
+i64 shm_mmap_split(u64 addr, u64 len, DWORD wprot, i64 flags, i64 fd, i64 off, int *lazy);
+/* [addr, addr+len) の中にすっかり収まる、予約の途中に置いた共有のビューを外して私有の予約に戻す (MAP_FIXED で置き直す前) */
+void shm_split_release(u64 addr, u64 len);
 /* [addr, addr+len) が shm_mmap_private の範囲なら、書ける保護 *wprot を書き込み時コピーにして 1 (一部だけなら -1) */
 int shm_priv_prot(u64 addr, u64 len, DWORD *wprot);
 /* [lo, hi) にかかる shm_mmap_private のビューを同じ番地の私有のメモリに替える (all でなければ一部だけ覆うもの) */
@@ -297,6 +305,8 @@ i64 shm_detach(i64 addr);
 void shm_exit(void);
 /* addr が共有の写像の中なら 1 で、区画の番号と区画の中の位置 */
 int shm_lookup(u64 addr, u64 *gid, u64 *off);
+/* shm_lookup と同じだが、ロックを取れなければ (止めたスレッドが持っている) ms ミリ秒で諦めて -1 */
+int shm_lookup_try(u64 addr, u64 *gid, u64 *off, unsigned ms);
 
 /* ph.c: /dev/dxg を開いたプロセスの大きな PROT_NONE の予約を placeholder にして、途中に MAP_FIXED で
  * 私有の確保や共有の写像を置けるようにする (ROCm の WSL 版)。ph_reserve は使わないなら NULL。
@@ -318,6 +328,7 @@ int ph_split(u64 addr, u64 len);
 int ph_unsplit(u64 addr, u64 len);
 void *ph_split_view(HANDLE h, u64 addr, u64 off, u64 len, int exec);
 int ph_unsplit_view(u64 addr, u64 len);
+void *ph_split_view_rw(HANDLE h, u64 addr, u64 off, u64 len, int *ro);
 int ph_demand_ok(void);
 void *ph_demand_reserve(u64 len);
 int ph_demand_map(HANDLE h, u64 addr, u64 off, u64 len, DWORD prot);
@@ -376,6 +387,8 @@ int dxg_native_used(void);
  * ハンドルを継承させる、子に写らない区画を写す)、子は区画を戻す (rpc.c の lk_fork) */
 void dxg_fork_before(void);
 void dxg_fork_child(void);
+/* 複製した子 (fork と予備のひな形) で win32k の syscall (D3DKMT) を使えるようにする */
+void dxg_clone_child(void);
 /* drm.c: /dev/dri/renderD128 (LKL の 226:128) の ioctl を答える。drm_is_ioctl は DRM の ioctl の番号で、fd がその
  * デバイスのとき真 */
 int drm_is_ioctl(i64 fd, u64 cmd);
@@ -766,6 +779,11 @@ int sc_exec_get(const u8 *src, u64 len);
 i64 futex_call(const i64 *args);
 void futex_robust_exit(struct lthread *t); /* robust list の futex に FUTEX_OWNER_DIED を立てる */
 void thread_robust_exit_all(void);         /* thread.c: exit_group の前に全部のスレッドで */
+/* ydkd に終わらされる前 (lk_kill_robust_requested): 立てるだけで起こさず、待っているものがいた共有の futex を
+ * wake[*n] から足す (max まで)。プロセスの中の futex は、プロセスごと終わるので起こさない */
+void futex_robust_kill(struct lthread *t, u64 (*wake)[2], int *n, int max);
+void thread_robust_kill(void); /* thread.c: ほかのスレッドを止めて全部のスレッドで futex_robust_kill し、ydkd に返す */
+void thread_robust_exec(void); /* thread.c: execve の成功の後に、同じことを exec したスレッドから */
 struct lthread *thread_find(long tid);     /* thread.c: このプロセスのスレッド (無ければ NULL) */
 int futex_wake(u64 addr, int n, u32 bitset);
 void futex_thread_cleanup(struct lthread *t);

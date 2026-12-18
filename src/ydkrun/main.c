@@ -69,6 +69,16 @@ int lk_sigexit_traced(int sig, int code, u64 addr)
 	return 1; /* 単一プロセス版は ptrace を扱わない */
 }
 
+/* 単一プロセス版は ydkd に外から終わらされない */
+int lk_kill_robust_requested(void)
+{
+	return 0;
+}
+
+void lk_kill_robust_done(const u64 (*wake)[2], int n)
+{
+}
+
 /* seccomp のフィルタを入れてよいか (ydkproc は ydkd に聞く。単一プロセス版は execve が無いので覚えなくてよい) */
 i64 lk_seccomp_may(int tsync)
 {

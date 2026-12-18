@@ -431,6 +431,52 @@ static HMODULE gdi_load(void)
 	return g;
 }
 
+/*
+ * 複製した子 (RtlCloneUserProcess。fork と、予備のひな形の複製) で win32k の syscall (D3DKMT) を使えるようにする。子は win32k に
+ * つながっていないので、最初の D3DKMT でカーネルがプロセスとスレッドをつなぎ直す。次の 2 つがあると、それが失敗して
+ * D3DKMT がどれも STATUS_INVALID_SYSTEM_SERVICE (0xc000001c) になる (1 つ目は exp/clonegui.c で、2 つ目は ydkproc で確かめた。
+ * internal/backlog.md):
+ * - スレッドをつなぐとき、カーネルは user32 の ClientThreadSetup を呼び返す。この関数は TEB の Win32ClientInfo の最初の
+ *   0x8 (初期化済み) が立っていると失敗を返す。子の TEB は親の写しなので、親が win32k を使った後 (user32 を読み込むだけで
+ *   使う) なら立っている。子で、新しいスレッドと同じ 0 にする
+ * - プロセスをつなぐとき、カーネルはウィンドウステーションとデスクトップを、プロセスのパラメータの DesktopInfo の名前で
+ *   開く。親は起動の間のトークンでつないだが、子には制限トークン (sandbox.c の sb_primary) しか無く、失敗する。名前が
+ *   無ければ継承したハンドルを使うので、親で 2 つのハンドルを継承するものにし (desk_inherit)、子で名前を消す。
+ *   渡るのは親が今使っているものだけ (docs/security.md)
+ */
+static int desk_inherited;
+
+static void desk_inherit(void)
+{
+	typedef HANDLE(WINAPI * winsta_t)(void);
+	typedef HANDLE(WINAPI * desk_t)(DWORD);
+	HMODULE u = GetModuleHandleA("user32.dll");
+	winsta_t ws = u ? (winsta_t)(void *)GetProcAddress(u, "GetProcessWindowStation") : NULL;
+	desk_t dk = u ? (desk_t)(void *)GetProcAddress(u, "GetThreadDesktop") : NULL;
+	HANDLE w = ws ? ws() : NULL, d = dk ? dk(GetCurrentThreadId()) : NULL;
+	desk_inherited = w && d && SetHandleInformation(w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
+			 SetHandleInformation(d, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+	if (!desk_inherited)
+		lkr_log("/dev/dxg: デスクトップのハンドルを継承するものにできません (err %lu。fork の子で GPU を使えません)",
+			GetLastError());
+}
+
+/* 複製した子で、Linux のコードや Windows の DLL が win32k を使う前に呼ぶ (rpc.c の lk_fork と tmpl_serve)。/dev/dxg を使わせない
+ * ydkproc では何もしない: win32-rail の Weston はユーザーの画面のデスクトップ (WinSta0\\Default) にいるので、fork の子まで
+ * そこにつながれるようにしない */
+void dxg_clone_child(void)
+{
+	if (dxg_off)
+		return;
+	u8 *teb = (u8 *)NtCurrentTeb();
+	*(u64 *)(teb + 0x78) = 0;	/* Win32ThreadInfo */
+	memset(teb + 0x800, 0, 62 * 8); /* Win32ClientInfo[62] */
+	if (desk_inherited) {
+		u8 *peb = *(u8 **)(teb + 0x60), *params = *(u8 **)(peb + 0x20);
+		memset(params + 0xc0, 0, 16); /* RTL_USER_PROCESS_PARAMETERS の DesktopInfo (UNICODE_STRING) */
+	}
+}
+
 /* 閉じ込めた ydkproc は、起動の間のトークンを捨てると gdi32.dll を読めなくなるので、先に引いておく */
 void dxg_preload(void)
 {
@@ -441,6 +487,7 @@ void dxg_preload(void)
 			fns[nr] = g ? (d3dkmt_fn)GetProcAddress(g, names[nr]) : NULL;
 			looked[nr] = 1;
 		}
+	desk_inherit();
 }
 
 static __thread int in_d3dkmt;

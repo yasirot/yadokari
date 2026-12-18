@@ -5,7 +5,7 @@
 # 2. ydkproc (exec でできたものと fork の子) が持つハンドルに、ほかのプロセスのもの (ydkd の SYNCHRONIZE だけを除く)、
 #    PROCESS_DUP_HANDLE、ほかのスレッドのものが無い
 # 3. ミティゲーション (拡張ポイント、フォント、DLL の読み込み。GPU なしの段階は win32k も) が exec でできたものと fork の子に付いている
-# 4. ふだんの使い方 (fork、exec、パイプ、python のスレッド、TCP の listen、pulseaudio。-Gpu なら nvidia-smi。GPU なしなら
+# 4. ふだんの使い方 (fork、exec、パイプ、python のスレッド、TCP の listen、pulseaudio。-Gpu なら nvidia-smi と、fork の子の /dev/dxg。GPU なしなら
 #    /dev/dxg が ENODEV)
 # -Bin: ydk.exe と ydkd.exe のフォルダ (既定は build\host)。別のビルドで試すときは、そのビルドのディストリを書いた
 #   ydk.conf を環境変数 YDK_CONFIG で指す (security-check.ps1 と同じ)
@@ -78,10 +78,12 @@ $mark = "sbcheck-$PID-$(Get-Random)"
 Start-Sleep 2
 $ydkd = (Get-CimInstance Win32_Process -Filter "Name='ydkd.exe'" | Where-Object CommandLine -match "--name $Name( |$)").ProcessId
 $procs = Get-CimInstance Win32_Process -Filter "Name='ydkproc.exe'"
-$exec = ($procs | Where-Object { $_.ParentProcessId -eq $ydkd -and $_.CommandLine -match 'pulseaudio' } | Select-Object -First 1).ProcessId
+# ydkd が起動したものと、予備のひな形 (server.c の tmpl_*) の複製。複製の親はひな形
+$parents = @($ydkd) + @($procs | Where-Object { $_.ParentProcessId -eq $ydkd -and $_.CommandLine -match ' template ' } | ForEach-Object ProcessId)
+$exec = ($procs | Where-Object { $_.ParentProcessId -in $parents -and $_.CommandLine -match 'pulseaudio' } | Select-Object -First 1).ProcessId
 $fork = ($procs | Where-Object { $_.CommandLine -match [regex]::Escape($mark) } | Select-Object -First 1).ProcessId
 if (-not $ydkd -or -not $exec -or -not $fork) { throw "ydkd ($ydkd)、pulseaudio ($exec)、fork の子 ($fork) が見つからない" }
-$kids = @($procs | Where-Object { $_.ParentProcessId -eq $ydkd } | ForEach-Object { [int]$_.ProcessId }) + @([int]$fork)
+$kids = @($procs | Where-Object { $_.ParentProcessId -in $parents } | ForEach-Object { [int]$_.ProcessId }) + @([int]$fork)
 
 # 1
 $imp = ($kids | ForEach-Object { [SbCheck]::Impersonating($_) } | Measure-Object -Sum).Sum
@@ -105,6 +107,10 @@ Check ($pa -match 'ydk') 'pulseaudio'
 if ($Gpu) {
 	$smi = & $ydk -n $Name sh -c 'nvidia-smi -L 2>&1 | head -1' | Out-String
 	Check ($smi -match 'GPU 0') "nvidia-smi ($($smi.Trim()))"
+	# fork した子と孫が exec せずに /dev/dxg を使う (tests/linux/dxgtest.c。gcc が要る)
+	$src = '/mnt/' + $root.Substring(0, 1).ToLower() + ($root.Substring(2) -replace '\\', '/') + '/tests/linux/dxgtest.c'
+	$fk = & $ydk -n $Name sh -c "gcc -O2 -pthread -o /tmp/dxgtest $src && /tmp/dxgtest fork && /tmp/dxgtest fork2" 2>&1 | Out-String
+	Check ($LASTEXITCODE -eq 0 -and $fk -notmatch '(?m)^FAIL') 'fork の子と孫、そのスレッドで /dev/dxg'
 } else {
 	$dxg = & $ydk -n $Name python3 -c 'import os
 try:

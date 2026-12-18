@@ -38,6 +38,10 @@ enum {
 #define SA_RESTART 0x10000000ull
 #define SA_NODEFER 0x40000000ull
 #define SA_RESETHAND 0x80000000ull
+/* Linux が覚えて返す sa_flags (include/linux/signal_types.h の UAPI_SA_FLAGS。x86 は SA_RESTORER も)。ほかのビットは
+ * 覚えるときと返すときに落とす。プログラムは SA_UNSUPPORTED (0x400) が返らないことで、flags のビットを確かめられるかを知る */
+#define UAPI_SA_FLAGS (0x1 /* SA_NOCLDSTOP */ | 0x2 /* SA_NOCLDWAIT */ | 0x4 /* SA_SIGINFO */ | SA_ONSTACK | SA_RESTART | \
+		       SA_NODEFER | SA_RESETHAND | 0x800 /* SA_EXPOSE_TAGBITS */ | SA_RESTORER)
 #define SS_ONSTACK 1
 #define SS_DISABLE 2
 #define H_DFL 0
@@ -297,6 +301,7 @@ int sig_syscall(u64 nr, const i64 *a, i64 *ret)
 			return 1;
 		}
 		if (a[1]) {
+			nw.flags &= UAPI_SA_FLAGS;
 			AcquireSRWLockExclusive(&act_lock);
 			old = act[s];
 			act[s] = nw;
@@ -306,6 +311,7 @@ int sig_syscall(u64 nr, const i64 *a, i64 *ret)
 				t->pending &= ~BIT(s); /* 無視にしたら保留中のものは捨てる */
 			mirror_action(s);
 		}
+		old.flags &= UAPI_SA_FLAGS;
 		*ret = a[2] && uc_copy((void *)a[2], &old, sizeof old) < 0 ? -14 : 0;
 		return 1;
 	}
@@ -1191,6 +1197,11 @@ static void watch(struct lthread *t)
 	for (;;) {
 		if (WaitForSingleObject(t->sig_evt, INFINITE) != WAIT_OBJECT_0 || t->exiting)
 			break;
+		/* ydkd がこのプロセスを外から終わらせるところ (SIGKILL など): 先に robust list をたどる (lkp.h の robust_req) */
+		if (lk_kill_robust_requested()) {
+			thread_robust_kill();
+			continue;
+		}
 		/* Linux のスレッドが syscall の途中なら、戻るときに受け取るので待つだけでよい。
 		 * futex で待っていれば起こし (-ERESTARTSYS で戻る)、Linux のコードにいるときは止めて書き換える。
 		 * Linux のコードにいなければ (VEH の中、Windows の関数の中など) 間を空けてやり直す。1ms ごとに止めに行くと、

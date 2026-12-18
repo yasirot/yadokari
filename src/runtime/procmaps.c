@@ -567,10 +567,15 @@ static i64 cpuinfo_open(i64 flags)
 		fam += (sig >> 20) & 0xff;
 	if (fam == 6 || fam >= 0xf)
 		model |= ((sig >> 16) & 0xf) << 4;
-	/* クロック (MHz)。Windows のレジストリの ~MHz */
+	/* クロック (MHz)。Windows のレジストリの ~MHz。閉じ込めた ydkproc は読めないので、ydkd が読んで渡したもの */
 	DWORD mhz = 0, sz = sizeof mhz;
-	RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz", RRF_RT_REG_DWORD, NULL,
-		     &mhz, &sz);
+	char ev[16];
+	DWORD en = GetEnvironmentVariableA("YDK_CPU_MHZ", ev, sizeof ev);
+	if (en > 0 && en < sizeof ev)
+		mhz = (DWORD)strtoul(ev, NULL, 10);
+	if (!mhz)
+		RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz", RRF_RT_REG_DWORD,
+			     NULL, &mhz, &sz);
 	/* /dev/kvm (kvm = true): Windows のハイパーバイザーの上では CPUID に VMX と SVM が出ないが、WSL2 の入れ子の
 	 * 仮想化と同じく出す (libvirt の virt-host-validate などが flags の vmx / svm で KVM を使えるか見る) */
 	if (kvm_on()) {

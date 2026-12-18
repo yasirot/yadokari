@@ -378,7 +378,13 @@ static i64 unlock_pi(u64 addr, int kind)
  * set_robust_list で登録した一覧 (glibc の robust ミューテックス) を、スレッドが終わるときにたどり、持っていた
  * futex に FUTEX_OWNER_DIED を立てて待っているものを1つ起こす (Linux の exit_robust_list と同じ)
  */
-static void robust_one(u64 uaddr, u32 tid)
+/* ydkd に終わらされる前 (futex_robust_kill) の集め先。NULL ならその場で起こす (スレッドとプロセスの終わり) */
+struct robust_kill {
+	u64 (*wake)[2];
+	int n, max;
+};
+
+static void robust_one(u64 uaddr, u32 tid, struct robust_kill *k)
 {
 	u32 v;
 	if (uaddr & 3 || uc_copy(&v, (void *)uaddr, 4) < 0)
@@ -390,16 +396,25 @@ static void robust_one(u64 uaddr, u32 tid)
 		if (__atomic_compare_exchange_n((u32 *)uaddr, &v, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
 			break;
 	}
-	if (v & FX_WAITERS) {
-		u64 gid, off;
-		if (shm_lookup(uaddr, &gid, &off))
-			lk_futex_shared(LK_FX_WAKE, gid, off, ~0u, 1);
-		else
-			futex_wake(uaddr, 1, ~0u);
+	if (!(v & FX_WAITERS))
+		return;
+	u64 gid, off;
+	if (k) {
+		/* ほかのスレッドは止めてあり、写像の表のロックを持ったまま止まったかもしれないので、待ちすぎない */
+		if (k->n < k->max && shm_lookup_try(uaddr, &gid, &off, 20) == 1) {
+			k->wake[k->n][0] = gid;
+			k->wake[k->n][1] = off;
+			k->n++;
+		}
+		return;
 	}
+	if (shm_lookup(uaddr, &gid, &off))
+		lk_futex_shared(LK_FX_WAKE, gid, off, ~0u, 1);
+	else
+		futex_wake(uaddr, 1, ~0u);
 }
 
-void futex_robust_exit(struct lthread *t)
+static void robust_walk(struct lthread *t, struct robust_kill *k)
 {
 	u64 head = t->robust_head;
 	if (!head)
@@ -421,11 +436,11 @@ void futex_robust_exit(struct lthread *t)
 			if (uc_copy(&next, (void *)(uintptr_t)(e & ~1u), 4) < 0)
 				break;
 			if ((e & ~1u) != h.pending)
-				robust_one((u32)((e & ~1u) + (u32)h.off), tid);
+				robust_one((u32)((e & ~1u) + (u32)h.off), tid, k);
 			e = next;
 		}
 		if (h.pending)
-			robust_one((u32)((h.pending & ~1u) + (u32)h.off), tid);
+			robust_one((u32)((h.pending & ~1u) + (u32)h.off), tid, k);
 		return;
 	}
 	struct {
@@ -441,11 +456,23 @@ void futex_robust_exit(struct lthread *t)
 		if (uc_copy(&next, (void *)(e & ~1ull), 8) < 0)
 			break;
 		if ((e & ~1ull) != h.pending)
-			robust_one((e & ~1ull) + h.off, tid);
+			robust_one((e & ~1ull) + h.off, tid, k);
 		e = next;
 	}
 	if (h.pending)
-		robust_one((h.pending & ~1ull) + h.off, tid);
+		robust_one((h.pending & ~1ull) + h.off, tid, k);
+}
+
+void futex_robust_exit(struct lthread *t)
+{
+	robust_walk(t, NULL);
+}
+
+void futex_robust_kill(struct lthread *t, u64 (*wake)[2], int *n, int max)
+{
+	struct robust_kill k = {wake, *n, max};
+	robust_walk(t, &k);
+	*n = k.n;
 }
 
 /* --- プロセスをまたぐもの (共有の写像の上。Phase 3) -------------------------------- */

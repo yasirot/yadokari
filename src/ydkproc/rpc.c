@@ -230,10 +230,35 @@ void lk_sig_mask_changed(u64 mask)
 	rpc_slot->sigmask = mask;
 }
 
+int lk_kill_robust_requested(void)
+{
+	return rpc_slot && __atomic_load_n(&rpc_slot->robust_req, __ATOMIC_ACQUIRE) &&
+	       !__atomic_load_n(&rpc_slot->robust_done, __ATOMIC_ACQUIRE);
+}
+
+void lk_kill_robust_done(const u64 (*wake)[2], int n)
+{
+	struct lkp_slot *s = rpc_slot;
+	if (!s)
+		return;
+	if (n > LKP_ROBUST_WAKE)
+		n = LKP_ROBUST_WAKE;
+	memcpy(s->robust_wake, wake, (size_t)n * sizeof wake[0]);
+	s->robust_n = (uint32_t)n;
+	__atomic_store_n(&s->robust_done, 1, __ATOMIC_RELEASE);
+}
+
 void lk_sigexit(int sig)
 {
 	/* ydkd が LKL のタスクをそのシグナルで終わらせ (親の wait4 にシグナルによる終了が届く)、
 	 * このプロセスを終わらせる。応答は来ない */
+	/* robust list (exit_group と同じ。親の中で動かしている vfork の子は、自分のスレッドの分だけ) */
+	if (cur && cur->vchild) {
+		if (lkr_cur)
+			futex_robust_exit(lkr_cur);
+	} else {
+		thread_robust_exit_all();
+	}
 	sys_report_cputime(1);
 	if (!(cur && cur->vchild))
 		shm_exit(); /* 親が終わりを受け取る前に区画を外したことにする (親の中の vfork の子は親のものなので除く) */
@@ -770,6 +795,7 @@ i64 lk_fork(u64 flags)
 	if (st == STATUS_PROCESS_CLONED) {
 		/* 子。親のスロット (共有のまま引き継がれている) は触らない。スレッドプールのハンドルは、ほかのハンドルを作る前に
 		 * 作り直す (同じ番号が要る) */
+		dxg_clone_child();
 		tp_fork_child(&tpf);
 		if (rpc_sandboxed)
 			fork_child_mitigations();
@@ -843,6 +869,7 @@ int tmpl_serve(HANDLE tctl, HANDLE req, HANDLE done, HANDLE srv, HANDLE *ctl, HA
 		NTSTATUS st = clone(RTL_CLONE_INHERIT_HANDLES, NULL, NULL, NULL, &pi);
 		if (st == STATUS_PROCESS_CLONED) {
 			/* 子 */
+			dxg_clone_child();
 			if (rpc_sandboxed)
 				fork_child_mitigations();
 			lkr_no_throttle(); /* 電力スロットリングを外したのが子に残るかは確かめていない */
@@ -981,8 +1008,10 @@ i64 lk_execveat(int dirfd, const char *path, char *const *argv, char *const *env
 		thread_vfork_end(0, 1);
 	}
 	if (r == 0) {
-		/* ydkd が新しい ydkproc を同じスロットにつないだ。このプロセス (ほかのスレッドも) は終わる。
-		 * スロットをもう触らないことを知らせる (ydkd はそれを見て新しいほうを動かす) */
+		/* ydkd が新しい ydkproc を同じスロットにつないだ。このプロセス (ほかのスレッドも) は終わる。robust list を
+		 * たどり、起こす先をスロットに書いてから (thread.c の thread_robust_exec)、スロットをもう触らないことを知らせる
+		 * (ydkd はそれを見て起こし、新しいほうを動かす) */
+		thread_robust_exec();
 		__atomic_store_n(&rpc_slot->exec_ack, 1, __ATOMIC_SEQ_CST);
 		SetEvent(cur->req);
 		TerminateProcess(GetCurrentProcess(), 0);
