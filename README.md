@@ -110,8 +110,8 @@ Expand-Archive DIST.zip $env:LOCALAPPDATA                      # %LOCALAPPDATA%\
 ## 速度
 
 作りの近い WSL1 を目標にしている。コンパイルとファイルの読み書きは WSL1 と同じか速く、プログラムの起動は少し遅い
-（python3 で 1.2 倍）。fork、スレッドの作成、複数のプロセスが同時に出す syscall はまだ遅い。LKL の CPU が 1 つなので、
-同時にカーネルに入れるスレッドは 1 つだけになる。
+（python3 で 1.2 倍）。fork とスレッドの作成はまだ遅い。LKL の CPU は既定で物理コアの数の半分（1〜4）で、複数のプロセスが
+同時に出す syscall はその数まで並ぶ。`.ydk.conf` の `cpus` で変えられる。
 
 動きの正しさは、WSL2（本物の Linux）と比べて確かめている。使っているのは gVisor の syscall テスト、LTP、Python と
 Go の標準テスト。仕組みは [docs/architecture.md](docs/architecture.md)。

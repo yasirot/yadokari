@@ -1,0 +1,2897 @@
+From b072c0c842eb872a760b550b370634b85e27257b Mon Sep 17 00:00:00 2001
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 07:30:31 +0900
+Subject: [PATCH] lkl: several CPUs (SMP)
+
+Let host threads run kernel code at once, one per LKL CPU, so that the
+system calls of host tasks at home on different CPUs proceed in parallel.
+The number of CPUs is lkl_cpus= on the command line (1 by default, which
+behaves as before). Without CONFIG_SMP nothing changes.
+
+- Atomic operations, cmpxchg and barriers are those of x86-64 hosts
+  (__atomic builtins, TSO barriers; GENERIC_ATOMIC64 is not used). The
+  cache line is 64 bytes: with the generic 32, per-CPU data of different
+  CPUs shared lines and two CPUs ran no faster than one. The spinlock is
+  the generic ticket lock, RCU the tree one.
+- Each host thread keeps the CPU it holds, plus 1, in the thread-local
+  lkl_cpu_slot (0 while it holds none); smp_processor_id() and current
+  (lkl_cur_ti[], per CPU) come from it. On Windows clang builds use the
+  native TLS (-fno-emulated-tls; emulated TLS would import libgcc). A
+  host thread that waited on a scheduling semaphore takes the CPU of the
+  task it is switched in as (lkl_resume_cpu()); one that goes back to the
+  host leaves it (lkl_leave_cpu()). The interrupt flag is per CPU.
+- arch/lkl/kernel/cpu.c keeps one CPU structure per CPU: lock, owner,
+  sleepers, pending interrupts, steal clock, shutdown gate.
+- IPIs mark work as pending on the target CPU. Its owner runs it when it
+  enables interrupts or gives the CPU back; a free CPU is taken by its kick
+  thread, which runs it. The sender holds its own CPU, so it never takes
+  the target.
+- A secondary CPU starts in __cpu_up() on a host thread that runs its idle
+  task. Each CPU has its own tick (a host timer per CPU), idle_host_task
+  and abs_prev. idle_host_task is woken in arch_cpu_idle_enter(), outside
+  the extended quiescent state of RCU.
+- A tick that takes a free CPU interrupts a task outside the kernel: it is
+  user mode, which reports a quiescent state to RCU for that CPU.
+- Device interrupts run on CPU 0; a host thread that holds another CPU
+  leaves them to CPU 0.
+- A new host task starts on the CPU it is made on, as without SMP, and at
+  its first system call after 10ms of life moves itself to its home CPU (the
+  next online CPU, in turn) and stays bound there: short-lived threads and
+  processes start, exit and are waited for on one CPU (pthread_create() +
+  pthread_join() took twice as long when the thread went home at once).
+  A host task that keeps being woken up from another CPU whose waker has
+  already gone to sleep again (a ping-pong through a pipe) follows the
+  waker to its CPU for a second, so that the round trips stay on one CPU
+  (a pipe round trip took 18us with 4 CPUs, 12us on one). A waker that is
+  still busy (both ends of a pipeline working) keeps them apart. Placing it there first let that CPU
+  switch to it before its host thread waited for it, handing the CPU and
+  its runqueue lock to a host thread busy on another CPU. A system call
+  takes the CPU of its task; host_task_clone() moves to the CPU of the
+  task it clones from.
+- The exit call of exit_host_task() is kept on the host thread's stack,
+  host_task_id is atomic, the tasks that the host reports as running are
+  counted on CPU 0 only, the edge-triggered rearm of hostsock checks the
+  wait queue with a barrier, and the OOM cache drop runs one at a time.
+- A host task outside of the kernel waits in TASK_PARKED (TASK_LKL_OUTSIDE),
+  not TASK_IDLE: a late wake_up_process() from another CPU (a wake_q, a
+  futex the task left meanwhile) must not make it runnable while its host
+  thread runs in the host; the host tasks code wakes it with
+  wake_up_state(). thread_sched_jb() handles a schedule() that comes back
+  without switching instead of keeping the CPU.
+- A host thread does not give a CPU back with TIF_NEED_RESCHED set (it
+  schedules first): resched_curr() sends no IPI to a CPU whose current task
+  has it, so a task put there from another CPU would wait for a tick.
+  idle_host_task is SCHED_IDLE, so that any task put on its free CPU
+  preempts it. The kick thread runs the IPIs of a free CPU as interrupting
+  user mode, as the tick does (a quiescent state for RCU).
+- lkl_cpu_put() does not loop on IPIs in an interrupt (a nested hold from a
+  softirq): lkl_handle_ipis() leaves them to the outer level.
+- cpu_relax() also pauses (another hyperthread may hold the lock).
+- hostsock: the operations of host sockets hold a percpu rw semaphore for
+  reading, and hs_to_kernel() holds it for writing, so that an operation on
+  another CPU never sees a socket half replaced, or its struct sock and
+  host socket freed. A waiter drops it and holds the struct sock instead,
+  and, woken up by the replacement, calls the operation of the new socket.
+  It also takes the wait queue before the struct sock may be orphaned. The
+  host's count of waiting threads is the one of the counted CPU.
+- The percpu allocator needs the static percpu area at a page boundary:
+  vmlinux.lds aligns the section itself, since vmlinux is linked again.
+- The boot test takes more command line parameters from LKL_BOOT_EXTRA
+  (e.g. lkl_cpus=2).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/lkl/Kconfig                   |  21 +-
+ arch/lkl/Makefile                  |   8 +-
+ arch/lkl/include/asm/Kbuild        |   6 +-
+ arch/lkl/include/asm/atomic.h      | 104 +++++++
+ arch/lkl/include/asm/barrier.h     |  25 ++
+ arch/lkl/include/asm/cache.h       |  16 ++
+ arch/lkl/include/asm/cmpxchg.h     |  34 +++
+ arch/lkl/include/asm/cpu.h         |  32 ++-
+ arch/lkl/include/asm/paravirt.h    |   4 +-
+ arch/lkl/include/asm/processor.h   |   7 +
+ arch/lkl/include/asm/ptrace.h      |   7 +
+ arch/lkl/include/asm/sched.h       |  66 +++--
+ arch/lkl/include/asm/smp.h         |  22 ++
+ arch/lkl/include/asm/thread_info.h |  45 +++
+ arch/lkl/kernel/Makefile           |   1 +
+ arch/lkl/kernel/cpu.c              | 426 ++++++++++++++++++++++-------
+ arch/lkl/kernel/hostsock.c         | 321 +++++++++++++++++++---
+ arch/lkl/kernel/irq.c              |  49 +++-
+ arch/lkl/kernel/setup.c            |  15 +
+ arch/lkl/kernel/smp.c              | 179 ++++++++++++
+ arch/lkl/kernel/syscalls.c         | 270 ++++++++++++++++--
+ arch/lkl/kernel/threads.c          |  54 +++-
+ arch/lkl/kernel/time.c             |  72 +++++
+ arch/lkl/kernel/vmlinux.lds.S      |  13 +
+ arch/lkl/mm/oom.c                  |  10 +-
+ tools/lkl/tests/boot.c             |   4 +-
+ 26 files changed, 1594 insertions(+), 217 deletions(-)
+ create mode 100644 arch/lkl/include/asm/atomic.h
+ create mode 100644 arch/lkl/include/asm/cache.h
+ create mode 100644 arch/lkl/include/asm/cmpxchg.h
+ create mode 100644 arch/lkl/include/asm/smp.h
+ create mode 100644 arch/lkl/kernel/smp.c
+
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+index 272abd0bd..70ee6e47b 100644
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -1,12 +1,14 @@
+ config LKL
+ 	def_bool y
+-	depends on !SMP && !COREDUMP && !SECCOMP && !UPROBES && !COMPAT && !USER_RETURN_NOTIFIER
++	depends on !COREDUMP && !SECCOMP && !UPROBES && !COMPAT && !USER_RETURN_NOTIFIER
+ 	select ARCH_THREAD_STACK_ALLOCATOR
++	select ARCH_USE_QUEUED_RWLOCKS if SMP
++	select GENERIC_SMP_IDLE_THREAD if SMP
+ 	select ARCH_HAS_TASK_CMDLINE
+ 	select ARCH_HAS_SIGNAL_WAKE_UP
+ 	select ARCH_HAS_OUTSIDE_TASKS
+ 	select ARCH_HAS_TASK_HOST_STATS
+-	select GENERIC_ATOMIC64
++	select GENERIC_ATOMIC64 if !SMP
+ 	select GENERIC_HWEIGHT
+ 	select FLATMEM
+ 	select GENERIC_CLOCKEVENTS
+@@ -47,6 +49,21 @@ config OUTPUT_FORMAT
+ 	string "Output format"
+ 	default $(shell,$(srctree)/arch/lkl/scripts/cc-objdump-file-format.sh)
+ 
++config SMP
++	bool "Several LKL CPUs (experimental)"
++	depends on 64BIT && (OUTPUT_FORMAT = "pe-x86-64" || OUTPUT_FORMAT = "elf64-x86-64")
++	help
++	  Run kernel code on several host threads at once: each LKL CPU is
++	  held by at most one host thread (arch/lkl/kernel/cpu.c), and host
++	  threads that hold different CPUs run concurrently. The atomic
++	  operations and barriers are those of x86-64 hosts.
++
++config NR_CPUS
++	int "Maximum number of LKL CPUs"
++	range 2 64
++	depends on SMP
++	default 8
++
+ config ARCH_DMA_ADDR_T_64BIT
+ 	def_bool 64BIT
+ 
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+index b0f389954..3c0bc3961 100644
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -15,6 +15,13 @@ endif
+ LINUXINCLUDE := -isystem arch/lkl/include/system $(LINUXINCLUDE)
+ # workaround for https://gcc.gnu.org/bugzilla/show_bug.cgi?id=52991
+ KBUILD_CFLAGS += -mno-ms-bitfields $(if $(CONFIG_MODULES),-D__KSYMTAB_IN_C,-D__DISABLE_EXPORTS)
++# The CPU of a host thread is thread-local (lkl_cpu_slot, see asm/smp.h) and is
++# read for every current and smp_processor_id(): use the native TLS of Windows
++# (a few instructions through gs:0x58), not the emulated TLS of clang, which
++# calls into libgcc
++ifdef CONFIG_SMP
++KBUILD_CFLAGS += $(if $(CONFIG_CC_IS_CLANG),-fno-emulated-tls)
++endif
+ else ifneq (,$(CONFIG_OUTPUT_FORMAT))
+ $(error Unrecognized platform: $(CONFIG_OUTPUT_FORMAT))
+ endif
+@@ -53,7 +60,6 @@ LDFLAGS_vmlinux += -r
+ LKL_ENTRY_POINTS := lkl_start_kernel lkl_sys_halt lkl_syscall lkl_trigger_irq \
+ 	lkl_get_free_irq lkl_put_irq lkl_is_running lkl_bug lkl_printf \
+ 	lkl_init lkl_cleanup
+-
+ ifeq ($(CONFIG_OUTPUT_FORMAT),elf32-i386)
+ LKL_ENTRY_POINTS += \
+ 	__x86.get_pc_thunk.bx __x86.get_pc_thunk.dx __x86.get_pc_thunk.ax \
+diff --git a/arch/lkl/include/asm/Kbuild b/arch/lkl/include/asm/Kbuild
+index 7869e1f14..0e2099650 100644
+--- a/arch/lkl/include/asm/Kbuild
++++ b/arch/lkl/include/asm/Kbuild
+@@ -1,6 +1,4 @@
+-generic-y += cache.h
+ generic-y += cmpxchg-local.h
+-generic-y += cmpxchg.h
+ generic-y += extable.h
+ generic-y += ioctl.h
+ generic-y += irqflags.h
+@@ -8,9 +6,13 @@ generic-y += mcs_spinlock.h
+ generic-y += param.h
+ generic-y += parport.h
+ generic-y += pci_iomap.h
++generic-y += qrwlock.h
++generic-y += qrwlock_types.h
+ generic-y += resource.h
+ generic-y += seccomp.h
+ generic-y += signal.h
++generic-y += spinlock.h
++generic-y += spinlock_types.h
+ generic-y += statfs.h
+ generic-y += user.h
+ 
+diff --git a/arch/lkl/include/asm/atomic.h b/arch/lkl/include/asm/atomic.h
+new file mode 100644
+index 000000000..414238ce0
+--- /dev/null
++++ b/arch/lkl/include/asm/atomic.h
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_ATOMIC_H
++#define _ASM_LKL_ATOMIC_H
++
++#ifndef CONFIG_SMP
++#include <asm-generic/atomic.h>
++#else
++#include <linux/compiler.h>
++#include <linux/types.h>
++#include <asm/cmpxchg.h>
++#include <asm/barrier.h>
++
++/*
++ * The atomic operations of the host (x86-64, see config SMP), for atomic_t and
++ * atomic64_t (GENERIC_ATOMIC64 would serialize every 64-bit atomic operation
++ * on a hashed spinlock). The operations without a return value are relaxed,
++ * the others fully ordered, as Linux expects; the lock prefix orders all of
++ * them anyway.
++ */
++#define LKL_ATOMIC_OPS(pfx, type, ctype)				\
++static __always_inline void arch_##pfx##_add(ctype i, type *v)		\
++{ __atomic_fetch_add(&v->counter, i, __ATOMIC_RELAXED); }		\
++static __always_inline void arch_##pfx##_sub(ctype i, type *v)		\
++{ __atomic_fetch_sub(&v->counter, i, __ATOMIC_RELAXED); }		\
++static __always_inline void arch_##pfx##_and(ctype i, type *v)		\
++{ __atomic_fetch_and(&v->counter, i, __ATOMIC_RELAXED); }		\
++static __always_inline void arch_##pfx##_or(ctype i, type *v)		\
++{ __atomic_fetch_or(&v->counter, i, __ATOMIC_RELAXED); }		\
++static __always_inline void arch_##pfx##_xor(ctype i, type *v)		\
++{ __atomic_fetch_xor(&v->counter, i, __ATOMIC_RELAXED); }		\
++static __always_inline ctype arch_##pfx##_add_return(ctype i, type *v)	\
++{ return __atomic_add_fetch(&v->counter, i, __ATOMIC_SEQ_CST); }	\
++static __always_inline ctype arch_##pfx##_sub_return(ctype i, type *v)	\
++{ return __atomic_sub_fetch(&v->counter, i, __ATOMIC_SEQ_CST); }	\
++static __always_inline ctype arch_##pfx##_fetch_add(ctype i, type *v)	\
++{ return __atomic_fetch_add(&v->counter, i, __ATOMIC_SEQ_CST); }	\
++static __always_inline ctype arch_##pfx##_fetch_sub(ctype i, type *v)	\
++{ return __atomic_fetch_sub(&v->counter, i, __ATOMIC_SEQ_CST); }	\
++static __always_inline ctype arch_##pfx##_fetch_and(ctype i, type *v)	\
++{ return __atomic_fetch_and(&v->counter, i, __ATOMIC_SEQ_CST); }	\
++static __always_inline ctype arch_##pfx##_fetch_or(ctype i, type *v)	\
++{ return __atomic_fetch_or(&v->counter, i, __ATOMIC_SEQ_CST); }	\
++static __always_inline ctype arch_##pfx##_fetch_xor(ctype i, type *v)	\
++{ return __atomic_fetch_xor(&v->counter, i, __ATOMIC_SEQ_CST); }	\
++static __always_inline ctype arch_##pfx##_xchg(type *v, ctype n)	\
++{ return __atomic_exchange_n(&v->counter, n, __ATOMIC_SEQ_CST); }	\
++static __always_inline ctype arch_##pfx##_cmpxchg(type *v, ctype o, ctype n) \
++{									\
++	__atomic_compare_exchange_n(&v->counter, &o, n, 0,		\
++				    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);\
++	return o;							\
++}									\
++static __always_inline bool arch_##pfx##_try_cmpxchg(type *v, ctype *o,	\
++						     ctype n)		\
++{									\
++	return __atomic_compare_exchange_n(&v->counter, o, n, 0,	\
++					   __ATOMIC_SEQ_CST,		\
++					   __ATOMIC_SEQ_CST);		\
++}
++
++LKL_ATOMIC_OPS(atomic, atomic_t, int)
++LKL_ATOMIC_OPS(atomic64, atomic64_t, s64)
++#undef LKL_ATOMIC_OPS
++
++#define ATOMIC64_INIT(i)		{ (i) }
++
++#define arch_atomic_read(v)		READ_ONCE((v)->counter)
++#define arch_atomic_set(v, i)		WRITE_ONCE(((v)->counter), (i))
++#define arch_atomic64_read(v)		READ_ONCE((v)->counter)
++#define arch_atomic64_set(v, i)		WRITE_ONCE(((v)->counter), (i))
++
++#define arch_atomic_add			arch_atomic_add
++#define arch_atomic_sub			arch_atomic_sub
++#define arch_atomic_and			arch_atomic_and
++#define arch_atomic_or			arch_atomic_or
++#define arch_atomic_xor			arch_atomic_xor
++#define arch_atomic_add_return		arch_atomic_add_return
++#define arch_atomic_sub_return		arch_atomic_sub_return
++#define arch_atomic_fetch_add		arch_atomic_fetch_add
++#define arch_atomic_fetch_sub		arch_atomic_fetch_sub
++#define arch_atomic_fetch_and		arch_atomic_fetch_and
++#define arch_atomic_fetch_or		arch_atomic_fetch_or
++#define arch_atomic_fetch_xor		arch_atomic_fetch_xor
++#define arch_atomic_xchg		arch_atomic_xchg
++#define arch_atomic_cmpxchg		arch_atomic_cmpxchg
++#define arch_atomic_try_cmpxchg		arch_atomic_try_cmpxchg
++#define arch_atomic64_add		arch_atomic64_add
++#define arch_atomic64_sub		arch_atomic64_sub
++#define arch_atomic64_and		arch_atomic64_and
++#define arch_atomic64_or		arch_atomic64_or
++#define arch_atomic64_xor		arch_atomic64_xor
++#define arch_atomic64_add_return	arch_atomic64_add_return
++#define arch_atomic64_sub_return	arch_atomic64_sub_return
++#define arch_atomic64_fetch_add		arch_atomic64_fetch_add
++#define arch_atomic64_fetch_sub		arch_atomic64_fetch_sub
++#define arch_atomic64_fetch_and		arch_atomic64_fetch_and
++#define arch_atomic64_fetch_or		arch_atomic64_fetch_or
++#define arch_atomic64_fetch_xor		arch_atomic64_fetch_xor
++#define arch_atomic64_xchg		arch_atomic64_xchg
++#define arch_atomic64_cmpxchg		arch_atomic64_cmpxchg
++#define arch_atomic64_try_cmpxchg	arch_atomic64_try_cmpxchg
++#endif /* CONFIG_SMP */
++
++#endif /* _ASM_LKL_ATOMIC_H */
+diff --git a/arch/lkl/include/asm/barrier.h b/arch/lkl/include/asm/barrier.h
+index 3e2765233..c27ae0ef5 100644
+--- a/arch/lkl/include/asm/barrier.h
++++ b/arch/lkl/include/asm/barrier.h
+@@ -2,6 +2,7 @@
+ #ifndef _ASM_LKL_BARRIER_H
+ #define _ASM_LKL_BARRIER_H
+ 
++#ifndef CONFIG_SMP
+ /*
+  * Virtio devices of the host library may run on host threads concurrently
+  * with the kernel. The ring needs a real store-load fence where the driver
+@@ -9,6 +10,30 @@
+  * notification can be lost. Without SMP, mb() is only a compiler barrier.
+  */
+ #define __smp_mb()	__sync_synchronize()
++#else
++/*
++ * Several LKL CPUs: the barriers of x86-64 (see config SMP), whose memory model
++ * is TSO. Only a store followed by a load needs a fence; a locked add on the
++ * stack is cheaper than mfence. Atomic operations are locked instructions,
++ * which order everything around them.
++ */
++#define __smp_mb()	asm volatile("lock; addl $0,-4(%%rsp)" ::: "memory", "cc")
++#define __smp_rmb()	barrier()
++#define __smp_wmb()	barrier()
++#define __smp_store_release(p, v)					\
++do {									\
++	barrier();							\
++	WRITE_ONCE(*p, v);						\
++} while (0)
++#define __smp_load_acquire(p)						\
++({									\
++	typeof(*p) ___p1 = READ_ONCE(*p);				\
++	barrier();							\
++	___p1;								\
++})
++#define __smp_mb__before_atomic()	barrier()
++#define __smp_mb__after_atomic()	barrier()
++#endif
+ 
+ #include <asm-generic/barrier.h>
+ 
+diff --git a/arch/lkl/include/asm/cache.h b/arch/lkl/include/asm/cache.h
+new file mode 100644
+index 000000000..0a120b7f3
+--- /dev/null
++++ b/arch/lkl/include/asm/cache.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_CACHE_H
++#define _ASM_LKL_CACHE_H
++
++#ifdef CONFIG_SMP
++/*
++ * The cache line of x86-64 hosts (see config SMP): data that the CPUs write
++ * apart (____cacheline_aligned_in_smp, the runqueues) must not share one.
++ */
++#define L1_CACHE_SHIFT	6
++#define L1_CACHE_BYTES	(1 << L1_CACHE_SHIFT)
++#else
++#include <asm-generic/cache.h>
++#endif
++
++#endif /* _ASM_LKL_CACHE_H */
+diff --git a/arch/lkl/include/asm/cmpxchg.h b/arch/lkl/include/asm/cmpxchg.h
+new file mode 100644
+index 000000000..361c800ba
+--- /dev/null
++++ b/arch/lkl/include/asm/cmpxchg.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_CMPXCHG_H
++#define _ASM_LKL_CMPXCHG_H
++
++#ifndef CONFIG_SMP
++#include <asm-generic/cmpxchg.h>
++#else
++/*
++ * Several LKL CPUs run on host threads at once: use the atomic instructions of
++ * the host (x86-64, see config SMP). All of them are fully ordered.
++ */
++#define arch_xchg(ptr, x) __atomic_exchange_n((ptr), (x), __ATOMIC_SEQ_CST)
++
++#define arch_cmpxchg(ptr, o, n)						\
++({									\
++	__typeof__(*(ptr)) __old = (o);					\
++	__atomic_compare_exchange_n((ptr), &__old, (n), 0,		\
++				    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);\
++	__old;								\
++})
++
++#define arch_try_cmpxchg(ptr, oldp, n)					\
++	__atomic_compare_exchange_n((ptr), (oldp), (n), 0,		\
++				    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
++
++#define arch_cmpxchg_local		arch_cmpxchg
++#define arch_try_cmpxchg_local		arch_try_cmpxchg
++#define arch_cmpxchg64			arch_cmpxchg
++#define arch_cmpxchg64_local		arch_cmpxchg
++#define arch_try_cmpxchg64		arch_try_cmpxchg
++#define arch_try_cmpxchg64_local	arch_try_cmpxchg
++#endif /* CONFIG_SMP */
++
++#endif /* _ASM_LKL_CMPXCHG_H */
+diff --git a/arch/lkl/include/asm/cpu.h b/arch/lkl/include/asm/cpu.h
+index 0a53590ad..a6eb0b941 100644
+--- a/arch/lkl/include/asm/cpu.h
++++ b/arch/lkl/include/asm/cpu.h
+@@ -1,6 +1,12 @@
+ #ifndef _ASM_LKL_CPU_H
+ #define _ASM_LKL_CPU_H
+ 
++#ifdef CONFIG_SMP
++#define LKL_CPUS	CONFIG_NR_CPUS
++#else
++#define LKL_CPUS	1
++#endif
++
+ int lkl_cpu_get(void);
+ void lkl_cpu_put(void);
+ int lkl_cpu_try_run_irq(int irq);
+@@ -10,6 +16,30 @@ void lkl_cpu_wait_shutdown(void);
+ void lkl_cpu_change_owner(lkl_thread_t owner);
+ void lkl_cpu_set_irqs_pending(void);
+ void lkl_cpu_steal_init(void);
+-unsigned int lkl_cpu_waiters(void);
++unsigned int lkl_cpu_waiters(int cpu);
++/* the host thread took the CPU it holds while the CPU was free */
++bool lkl_cpu_first_hold(void);
++
++#ifdef CONFIG_SMP
++/* work that another host thread asks a CPU to do (lkl_cpu_send_ipi()) */
++#define LKL_IPI_RESCHED	0
++#define LKL_IPI_CALL	1
++#define LKL_IPI_TIMER	2
++#define LKL_IPI_IRQ	3	/* device interrupts pending (CPU 0) */
++
++int lkl_cpu_get_on(int cpu);
++int lkl_cpu_smp_init(int cpu);
++void lkl_cpu_send_ipi(int cpu, int ipi);
++/* who last asked @cpu to wake a task: its CPU + 1 (0: none) and its pid */
++int lkl_cpu_take_waker(int cpu, int *pid);
++bool lkl_cpu_free(int cpu);
++unsigned long lkl_cpu_take_ipis(void);
++void lkl_cpu_timer_fire(int cpu);
++/* arch/lkl/kernel/smp.c: run the IPIs of the CPU that the host thread holds */
++void lkl_handle_ipis(bool user);
++/* arch/lkl/kernel/time.c */
++void lkl_timer_init_cpu(int cpu);
++void lkl_timer_tick(void);
++#endif
+ 
+ #endif /* _ASM_LKL_CPU_H */
+diff --git a/arch/lkl/include/asm/paravirt.h b/arch/lkl/include/asm/paravirt.h
+index 9e0822231..bddc1a2dd 100644
+--- a/arch/lkl/include/asm/paravirt.h
++++ b/arch/lkl/include/asm/paravirt.h
+@@ -13,11 +13,11 @@ struct static_key;
+ extern struct static_key paravirt_steal_enabled;
+ extern struct static_key paravirt_steal_rq_enabled;
+ 
+-u64 lkl_cpu_steal_clock(void);
++u64 lkl_cpu_steal_clock(int cpu);
+ 
+ static inline u64 paravirt_steal_clock(int cpu)
+ {
+-	return lkl_cpu_steal_clock();
++	return lkl_cpu_steal_clock(cpu);
+ }
+ 
+ #endif /* _ASM_LKL_PARAVIRT_H */
+diff --git a/arch/lkl/include/asm/processor.h b/arch/lkl/include/asm/processor.h
+index d3a79f412..d2faf5d02 100644
+--- a/arch/lkl/include/asm/processor.h
++++ b/arch/lkl/include/asm/processor.h
+@@ -12,6 +12,13 @@ static inline void cpu_relax(void)
+ 	 * the external condition to propagate */
+ 	local_irq_save(flags);
+ 	local_irq_restore(flags);
++#if defined(CONFIG_SMP) && (defined(__x86_64__) || defined(__i386__))
++	/*
++	 * With several CPUs, it also spins for a lock that a host thread on
++	 * another CPU holds: let the other hyperthread of the core run.
++	 */
++	__builtin_ia32_pause();
++#endif
+ }
+ 
+ #define current_text_addr() ({ __label__ _l; _l: &&_l; })
+diff --git a/arch/lkl/include/asm/ptrace.h b/arch/lkl/include/asm/ptrace.h
+index 3bad21148..65a975ffa 100644
+--- a/arch/lkl/include/asm/ptrace.h
++++ b/arch/lkl/include/asm/ptrace.h
+@@ -5,7 +5,14 @@
+ 
+ struct task_struct;
+ 
++#ifdef CONFIG_SMP
++/* an interrupt that took a free CPU: arch/lkl/kernel/irq.c */
++struct pt_regs;
++extern struct pt_regs lkl_user_regs;
++#define user_mode(regs) ((regs) == &lkl_user_regs)
++#else
+ #define user_mode(regs) 0
++#endif
+ #define kernel_mode(regs) 1
+ #define profile_pc(regs) 0
+ #define instruction_pointer(regs) 0
+diff --git a/arch/lkl/include/asm/sched.h b/arch/lkl/include/asm/sched.h
+index 6e8b2bd07..4367ec2d1 100644
+--- a/arch/lkl/include/asm/sched.h
++++ b/arch/lkl/include/asm/sched.h
+@@ -5,31 +5,59 @@
+ #include <asm/kasan.h>
+ #include <uapi/asm/host_ops.h>
+ 
+-static inline void thread_sched_jb(void)
++/*
++ * The state of a host task while its host thread is outside of the kernel: it
++ * waits until the host thread enters the kernel again, and only the host
++ * tasks code wakes it up (wake_up_state(t, TASK_LKL_OUTSIDE)). Not a state of
++ * TASK_NORMAL: a late wake_up_process() from a wake_q or a futex that the task
++ * left meanwhile (possible with several CPUs) must not make it runnable while
++ * its host thread runs in the host. Not counted in the load average, and /proc
++ * asks the host what the task does (arch_task_state_index()).
++ */
++#define TASK_LKL_OUTSIDE TASK_PARKED
++
++/*
++ * Switch away from the current host task, whose host thread goes back to host
++ * code (a longjmp out of schedule()). Returns true if schedule() came back
++ * without switching (the task was runnable again): the host thread then still
++ * holds the CPU as the current task.
++ */
++static inline bool thread_sched_jb(void)
+ {
+-	if (test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD)) {
+-		set_ti_thread_flag(current_thread_info(), TIF_SCHED_JB);
+-		/*
+-		 * The host thread goes back to host code, and the task waits
+-		 * until it enters the kernel again. That is no uninterruptible
+-		 * sleep: TASK_IDLE keeps it out of the load average, and
+-		 * /proc asks the host what the task does meanwhile.
+-		 */
+-		current_thread_info()->outside = true;
+-		set_current_state(TASK_IDLE);
+-		lkl_ops->jmp_buf_set(&current_thread_info()->sched_jb,
+-				     schedule);
+-		/*
+-		 * The previous call to setjmp/longjmp won't unwind the stack
+-		 * and, as a result, shadow memory will remain poisoned.
+-		 */
+-		kasan_unpoison_stack();
+-	} else {
++	struct thread_info *ti = current_thread_info();
++
++	if (!test_ti_thread_flag(ti, TIF_HOST_THREAD)) {
+ 		lkl_bug("thread_sched_jb() can be used only for host task");
++		return false;
+ 	}
++	set_ti_thread_flag(ti, TIF_SCHED_JB);
++	ti->outside = true;
++	set_current_state(TASK_LKL_OUTSIDE);
++	lkl_ops->jmp_buf_set(&ti->sched_jb, schedule);
++	/*
++	 * The previous call to setjmp/longjmp won't unwind the stack
++	 * and, as a result, shadow memory will remain poisoned.
++	 */
++	kasan_unpoison_stack();
++#ifdef CONFIG_SMP
++	/* a jump left the CPU (lkl_leave_cpu()), a schedule() that came back not */
++	if (!lkl_cpu_slot)
++		return false;
++#else
++	/* __switch_to() clears the flag when it jumps */
++	if (!test_ti_thread_flag(ti, TIF_SCHED_JB))
++		return false;
++#endif
++	clear_ti_thread_flag(ti, TIF_SCHED_JB);
++	ti->outside = false;
++	__set_current_state(TASK_RUNNING);
++	return true;
+ }
+ 
+ void switch_to_host_task(struct task_struct *);
++#ifdef CONFIG_SMP
++void host_task_note_switch_in(struct task_struct *next);
++#endif
+ int host_task_stub(void *unused);
+ bool idle_host_task_switch_in(struct task_struct *next);
+ bool is_idle_host_task(struct task_struct *task);
+diff --git a/arch/lkl/include/asm/smp.h b/arch/lkl/include/asm/smp.h
+new file mode 100644
+index 000000000..8ae3ed064
+--- /dev/null
++++ b/arch/lkl/include/asm/smp.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_SMP_H
++#define _ASM_LKL_SMP_H
++
++/*
++ * The LKL CPU of a host thread is the one it holds (arch/lkl/kernel/cpu.c).
++ * Each host thread keeps it, plus 1, in lkl_cpu_slot: 0 while it holds no
++ * CPU. Kernel code runs only on a host thread that holds a CPU.
++ */
++#ifdef MODULE
++int lkl_this_cpu(void);
++#define raw_smp_processor_id()	lkl_this_cpu()
++#else
++extern __thread unsigned int lkl_cpu_slot;
++#define raw_smp_processor_id()	((int)lkl_cpu_slot - 1)
++#endif
++
++struct cpumask;
++void arch_send_call_function_single_ipi(int cpu);
++void arch_send_call_function_ipi_mask(const struct cpumask *mask);
++
++#endif /* _ASM_LKL_SMP_H */
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+index d16aed310..e2510cde6 100644
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -56,6 +56,20 @@ struct thread_info {
+ 	struct file *exec_file;
+ 	/* and its ELF interpreter (LKL_EXEC_FILE_INTERP) */
+ 	struct file *exec_interp;
++#ifdef CONFIG_SMP
++	unsigned int cpu;	/* task_cpu() */
++	bool homed;		/* a host task that went to its home CPU */
++	/*
++	 * Ping-pong with a task on another CPU (syscalls.c,
++	 * host_task_note_switch_in()): the CPU of the waker, how many wake-ups
++	 * from it found its CPU free again, and since when the task follows it
++	 * there (0: it does not)
++	 */
++	u64 followed_at;
++	int home_cpu;
++	int pp_cpu;
++	unsigned int pp_count;
++#endif
+ };
+ 
+ #define INIT_THREAD_INFO(tsk)				\
+@@ -66,11 +80,42 @@ struct thread_info {
+ }
+ 
+ /* how to get the thread information struct from C */
++#ifndef CONFIG_SMP
+ extern struct thread_info *_current_thread_info;
+ static inline struct thread_info *current_thread_info(void)
+ {
+ 	return _current_thread_info;
+ }
++#define lkl_set_current_ti(ti)	(_current_thread_info = (ti))
++#elif defined(MODULE)
++struct thread_info *lkl_current_ti(void);
++#define current_thread_info()	lkl_current_ti()
++#else
++/*
++ * The current task of each CPU, indexed by lkl_cpu_slot (see asm/smp.h): the
++ * current task of the CPU that the host thread holds. Entry 0, for a host
++ * thread that holds no CPU, is NULL.
++ */
++extern __thread unsigned int lkl_cpu_slot;
++extern struct thread_info *lkl_cur_ti[CONFIG_NR_CPUS + 1];
++static inline struct thread_info *current_thread_info(void)
++{
++	return lkl_cur_ti[lkl_cpu_slot];
++}
++#define lkl_set_current_ti(ti)	(lkl_cur_ti[lkl_cpu_slot] = (ti))
++#endif
++
++/*
++ * A host thread that waited on the scheduling semaphore of @ti runs again as
++ * the task of @ti, on the CPU the scheduler put it on.
++ */
++#ifdef CONFIG_SMP
++#define lkl_resume_cpu(ti)	(lkl_cpu_slot = (ti)->cpu + 1)
++#define lkl_leave_cpu()		(lkl_cpu_slot = 0)
++#else
++#define lkl_resume_cpu(ti)	do { } while (0)
++#define lkl_leave_cpu()		do { } while (0)
++#endif
+ 
+ /* thread information allocation */
+ unsigned long *arch_alloc_thread_stack_node(struct task_struct *, int node);
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+index 62dbec4c3..10fddc1c6 100644
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -6,6 +6,7 @@ KASAN_SANITIZE_stacktrace.o := n
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o ptrace.o exec.o \
+ 	syscalls_32.o cpu.o init.o stacktrace.o hostfile.o
++obj-$(CONFIG_SMP) += smp.o
+ obj-$(CONFIG_PROC_FS) += proc.o
+ obj-$(CONFIG_NET) += hostsock.o
+ obj-$(CONFIG_HOSTFS) += hostfs_ops.o
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 939baaffc..0d8e79c92 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -1,4 +1,5 @@
+ #include <linux/kernel.h>
++#include <linux/cache.h>
+ #include <linux/sched/stat.h>
+ #include <asm/host_ops.h>
+ #include <asm/cpu.h>
+@@ -9,6 +10,7 @@
+ #include <linux/cpu.h>
+ #include <linux/jump_label.h>
+ #include <linux/sched/clock.h>
++#include <linux/smp.h>
+ 
+ /*
+  * This structure is used to get access to the "LKL CPU" that allows us to run
+@@ -18,30 +20,13 @@
+  * another), we can't use a simple synchronization mechanism such as (recursive)
+  * mutex or semaphore. Instead, we use a mutex and a bunch of status data plus a
+  * semaphore.
++ *
++ * With SMP there is one per LKL CPU. A host thread holds at most one CPU at a
++ * time, and knows which one from lkl_cpu_slot (see asm/smp.h).
+  */
+ struct lkl_cpu {
+ 	/* lock that protects the CPU status data */
+ 	struct lkl_mutex *lock;
+-	/*
+-	 * Since we must free the cpu lock during shutdown we need a
+-	 * synchronization algorithm between lkl_cpu_shutdown() and the CPU
+-	 * access functions since lkl_cpu_get() gets called from thread
+-	 * destructor callback functions which may be scheduled after
+-	 * lkl_cpu_shutdown() has freed the cpu lock.
+-	 *
+-	 * An atomic counter is used to keep track of the number of running
+-	 * CPU access functions and allow the shutdown function to wait for
+-	 * them.
+-	 *
+-	 * The shutdown functions adds MAX_THREADS to this counter which allows
+-	 * the CPU access functions to check if the shutdown process has
+-	 * started.
+-	 *
+-	 * This algorithm assumes that we never have more the MAX_THREADS
+-	 * requesting CPU access.
+-	 */
+-	#define MAX_THREADS 1000000
+-	unsigned int shutdown_gate;
+ 	bool irqs_pending;
+ 	/* no of threads waiting the CPU */
+ 	unsigned int sleepers;
+@@ -51,13 +36,52 @@ struct lkl_cpu {
+ 	lkl_thread_t owner;
+ 	/* semaphore for threads waiting the CPU */
+ 	struct lkl_sem *sem;
+-	/* semaphore used for shutdown */
+-	struct lkl_sem *shutdown_sem;
+ 	/* sched_clock() when the CPU was last given back, 0 while it is held */
+ 	u64 free_since;
+ 	/* time the CPU was free, see lkl_cpu_steal_clock() */
+ 	u64 free_total;
+-} cpu;
++#ifdef CONFIG_SMP
++	/* LKL_IPI_* that other host threads asked for (lkl_cpu_send_ipi()) */
++	unsigned long ipi_pending;
++	/*
++	 * Up for a host thread that takes the CPU when it is free and an IPI
++	 * is pending, and runs it (kick_thread())
++	 */
++	struct lkl_sem *kick;
++	/* the CPU + 1 and the task that last sent a reschedule or call IPI */
++	int ipi_from;
++	int ipi_from_pid;
++#endif
++	/* see MAX_THREADS: one per CPU, so that CPUs do not share it */
++	unsigned int shutdown_gate;
++} ____cacheline_aligned;
++
++static struct lkl_cpu cpus[LKL_CPUS];
++
++/*
++ * Since we must free the cpu lock during shutdown we need a synchronization
++ * algorithm between lkl_cpu_shutdown() and the CPU access functions since
++ * lkl_cpu_get() gets called from thread destructor callback functions which
++ * may be scheduled after lkl_cpu_shutdown() has freed the cpu lock.
++ *
++ * An atomic counter is used to keep track of the number of running CPU access
++ * functions and allow the shutdown function to wait for them.
++ *
++ * The shutdown functions adds MAX_THREADS to this counter which allows the CPU
++ * access functions to check if the shutdown process has started.
++ *
++ * This algorithm assumes that we never have more the MAX_THREADS requesting
++ * CPU access.
++ */
++#define MAX_THREADS 1000000
++/* semaphore used for shutdown */
++static struct lkl_sem *shutdown_sem;
++
++/* the CPU that the calling host thread holds */
++static inline struct lkl_cpu *this_lkl_cpu(void)
++{
++	return &cpus[raw_smp_processor_id()];
++}
+ 
+ struct static_key paravirt_steal_enabled;
+ struct static_key paravirt_steal_rq_enabled;
+@@ -73,28 +97,33 @@ struct static_key paravirt_steal_rq_enabled;
+  * task outside of the kernel, seemed to use the CPU all the time it was idle.
+  * Called with the CPU held, when the CPU is not free.
+  */
+-u64 lkl_cpu_steal_clock(void)
++u64 lkl_cpu_steal_clock(int cpu)
+ {
+-	return READ_ONCE(cpu.free_total);
++	return READ_ONCE(cpus[cpu].free_total);
+ }
+ 
+-/* the CPU is taken while free (called with cpu.lock held) */
+-static void cpu_free_end(void)
++/* the CPU is taken while free (called with c->lock held) */
++static void cpu_free_end(struct lkl_cpu *c)
+ {
+-	if (cpu.free_since) {
++	if (c->free_since) {
+ 		u64 now = sched_clock();
+ 
+-		if (now > cpu.free_since)
+-			WRITE_ONCE(cpu.free_total,
+-				   cpu.free_total + now - cpu.free_since);
+-		cpu.free_since = 0;
++		if (now > c->free_since)
++			WRITE_ONCE(c->free_total,
++				   c->free_total + now - c->free_since);
++		c->free_since = 0;
+ 	}
+ }
+ 
+-/* host threads that wait in lkl_cpu_get() to enter the kernel */
+-unsigned int lkl_cpu_waiters(void)
++/* host threads that wait in lkl_cpu_get() to enter the kernel on @cpu */
++unsigned int lkl_cpu_waiters(int cpu)
++{
++	return READ_ONCE(cpus[cpu].sleepers);
++}
++
++bool lkl_cpu_first_hold(void)
+ {
+-	return READ_ONCE(cpu.sleepers);
++	return this_lkl_cpu()->count == 1;
+ }
+ 
+ void lkl_cpu_steal_init(void)
+@@ -103,174 +132,365 @@ void lkl_cpu_steal_init(void)
+ 	static_key_slow_inc(&paravirt_steal_rq_enabled);
+ }
+ 
+-static int __cpu_try_get_lock(int n)
++static int __cpu_try_get_lock(struct lkl_cpu *c, int n)
+ {
+ 	lkl_thread_t self;
+ 
+-	if (__sync_fetch_and_add(&cpu.shutdown_gate, n) >= MAX_THREADS)
++	if (__sync_fetch_and_add(&c->shutdown_gate, n) >= MAX_THREADS)
+ 		return -2;
+ 
+-	lkl_ops->mutex_lock(cpu.lock);
++	lkl_ops->mutex_lock(c->lock);
+ 
+-	if (cpu.shutdown_gate >= MAX_THREADS)
++	if (c->shutdown_gate >= MAX_THREADS)
+ 		return -1;
+ 
+ 	self = lkl_ops->thread_self();
+ 
+-	if (cpu.owner && !lkl_ops->thread_equal(cpu.owner, self))
++	if (c->owner && !lkl_ops->thread_equal(c->owner, self))
+ 		return 0;
+ 
+-	cpu.owner = self;
+-	if (!cpu.count++)
+-		cpu_free_end();
++	c->owner = self;
++	if (!c->count++)
++		cpu_free_end(c);
++#ifdef CONFIG_SMP
++	lkl_cpu_slot = c - cpus + 1;
++#endif
+ 
+ 	return 1;
+ }
+ 
+-static void __cpu_try_get_unlock(int lock_ret, int n)
++static void __cpu_try_get_unlock(struct lkl_cpu *c, int lock_ret, int n)
+ {
+ 	if (lock_ret >= -1)
+-		lkl_ops->mutex_unlock(cpu.lock);
+-	__sync_fetch_and_sub(&cpu.shutdown_gate, n);
++		lkl_ops->mutex_unlock(c->lock);
++	__sync_fetch_and_sub(&c->shutdown_gate, n);
+ }
+ 
+ void lkl_cpu_change_owner(lkl_thread_t owner)
+ {
+-	lkl_ops->mutex_lock(cpu.lock);
+-	if (cpu.count > 1)
++	struct lkl_cpu *c = this_lkl_cpu();
++
++	lkl_ops->mutex_lock(c->lock);
++	if (c->count > 1)
+ 		lkl_bug("bad count while changing owner\n");
+-	cpu.owner = owner;
+-	lkl_ops->mutex_unlock(cpu.lock);
++	c->owner = owner;
++	lkl_ops->mutex_unlock(c->lock);
+ }
+ 
+-int lkl_cpu_get(void)
++static int cpu_get(struct lkl_cpu *c)
+ {
+ 	int ret;
+ 
+-	ret = __cpu_try_get_lock(1);
++	ret = __cpu_try_get_lock(c, 1);
+ 
+ 	while (ret == 0) {
+-		cpu.sleepers++;
+-		__cpu_try_get_unlock(ret, 0);
+-		lkl_ops->sem_down(cpu.sem);
+-		ret = __cpu_try_get_lock(0);
++		c->sleepers++;
++		__cpu_try_get_unlock(c, ret, 0);
++		lkl_ops->sem_down(c->sem);
++		ret = __cpu_try_get_lock(c, 0);
+ 	}
+ 
+-	__cpu_try_get_unlock(ret, 1);
++	__cpu_try_get_unlock(c, ret, 1);
+ 
+ 	return ret;
+ }
+ 
++int lkl_cpu_get(void)
++{
++	return cpu_get(&cpus[0]);
++}
++
++#ifdef CONFIG_SMP
++int lkl_cpu_get_on(int cpu)
++{
++	return cpu_get(&cpus[cpu]);
++}
++
++static inline bool cpu_work_pending(struct lkl_cpu *c)
++{
++	return c->irqs_pending || READ_ONCE(c->ipi_pending);
++}
++#else
++static inline bool cpu_work_pending(struct lkl_cpu *c)
++{
++	return c->irqs_pending;
++}
++#endif
++
+ void lkl_cpu_put(void)
+ {
+-	lkl_ops->mutex_lock(cpu.lock);
++	struct lkl_cpu *c = this_lkl_cpu();
+ 
+-	if (!cpu.count || !cpu.owner ||
+-	    !lkl_ops->thread_equal(cpu.owner, lkl_ops->thread_self()))
++	lkl_ops->mutex_lock(c->lock);
++
++	if (!c->count || !c->owner ||
++	    !lkl_ops->thread_equal(c->owner, lkl_ops->thread_self()))
+ 		lkl_bug("%s: unbalanced put\n", __func__);
+ 
+-	while (cpu.irqs_pending && !irqs_disabled()) {
+-		cpu.irqs_pending = false;
+-		lkl_ops->mutex_unlock(cpu.lock);
++	/*
++	 * In an interrupt (a softirq that triggered a device interrupt, so a
++	 * nested hold), lkl_handle_ipis() leaves the IPIs to the outer level:
++	 * looping on them here would never end.
++	 */
++	while (cpu_work_pending(c) && !irqs_disabled() && !in_interrupt()) {
++		c->irqs_pending = false;
++		lkl_ops->mutex_unlock(c->lock);
+ 		run_irqs();
+-		lkl_ops->mutex_lock(cpu.lock);
++		lkl_ops->mutex_lock(c->lock);
+ 	}
+ 
++	/*
++	 * Schedule before the CPU is free if another task is runnable, or the
++	 * current one should be rescheduled: a free CPU must not keep
++	 * TIF_NEED_RESCHED set, since resched_curr() then sends no IPI for a
++	 * task put on it from another CPU, and RCU waits for that reschedule.
++	 */
+ 	if (test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD) &&
+-	    !single_task_running() && cpu.count == 1) {
++	    (!single_task_running() ||
++	     (IS_ENABLED(CONFIG_SMP) && need_resched())) && c->count == 1) {
+ 		if (in_interrupt())
+ 			lkl_bug("%s: in interrupt\n", __func__);
+-		lkl_ops->mutex_unlock(cpu.lock);
+-		thread_sched_jb();
+-		return;
++		lkl_ops->mutex_unlock(c->lock);
++		if (!thread_sched_jb())
++			return;
++		/* schedule() came back: still the current task, give it back */
++		lkl_ops->mutex_lock(c->lock);
+ 	}
+ 
+-	if (--cpu.count > 0) {
+-		lkl_ops->mutex_unlock(cpu.lock);
++	if (--c->count > 0) {
++		lkl_ops->mutex_unlock(c->lock);
+ 		return;
+ 	}
+ 
+-	if (cpu.sleepers) {
+-		cpu.sleepers--;
+-		lkl_ops->sem_up(cpu.sem);
++	if (c->sleepers) {
++		c->sleepers--;
++		lkl_ops->sem_up(c->sem);
+ 	}
+ 
+-	cpu.owner = 0;
+-	cpu.free_since = sched_clock();
++	c->owner = 0;
++	c->free_since = sched_clock();
+ 	/* the system call of a host task returned, and it stays current */
+ 	if (test_ti_thread_flag(current_thread_info(), TIF_HOST_THREAD))
+ 		current_thread_info()->outside = true;
+ 
+-	lkl_ops->mutex_unlock(cpu.lock);
++	lkl_ops->mutex_unlock(c->lock);
++	lkl_leave_cpu();
+ }
+ 
++/* device interrupts go to CPU 0 */
+ int lkl_cpu_try_run_irq(int irq)
+ {
++	struct lkl_cpu *c = &cpus[0];
+ 	int ret;
+ 
+-	ret = __cpu_try_get_lock(1);
++	ret = __cpu_try_get_lock(c, 1);
+ 	if (!ret) {
+ 		set_irq_pending(irq);
+-		cpu.irqs_pending = true;
++		c->irqs_pending = true;
+ 	}
+-	__cpu_try_get_unlock(ret, 1);
++	__cpu_try_get_unlock(c, ret, 1);
+ 
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_SMP
++/*
++ * Ask CPU @cpu to do @ipi. Its owner, if any, does it when it gives the CPU
++ * back or enables interrupts; a free CPU is taken by its kick thread, which
++ * does it and lets the CPU schedule. The caller may hold another CPU, so it
++ * cannot take @cpu itself.
++ */
++void lkl_cpu_send_ipi(int cpu, int ipi)
++{
++	struct lkl_cpu *c = &cpus[cpu];
++	bool free;
++
++	/* a wake-up from the task of this host thread (a hint, races are fine) */
++	if ((ipi == LKL_IPI_RESCHED || ipi == LKL_IPI_CALL) && lkl_cpu_slot) {
++		WRITE_ONCE(c->ipi_from_pid, current->pid);
++		WRITE_ONCE(c->ipi_from, (int)lkl_cpu_slot);
++	}
++	set_bit(ipi, &c->ipi_pending);
++	lkl_ops->mutex_lock(c->lock);
++	free = !c->owner;
++	lkl_ops->mutex_unlock(c->lock);
++	if (free && c->kick)
++		lkl_ops->sem_up(c->kick);
++}
++
++int lkl_cpu_take_waker(int cpu, int *pid)
++{
++	struct lkl_cpu *c = &cpus[cpu];
++
++	if (!READ_ONCE(c->ipi_from))
++		return 0;
++	*pid = READ_ONCE(c->ipi_from_pid);
++	return xchg(&c->ipi_from, 0);
++}
++
++bool lkl_cpu_free(int cpu)
++{
++	return !READ_ONCE(cpus[cpu].owner);
++}
++
++/* the IPIs pending for the CPU that the host thread holds */
++unsigned long lkl_cpu_take_ipis(void)
++{
++	return xchg(&this_lkl_cpu()->ipi_pending, 0);
++}
++
++/*
++ * The host timer of CPU @cpu expired (on a host thread that holds no CPU):
++ * take the CPU if it is free and run the tick there, else leave it to the
++ * owner. A tick on a free CPU interrupts a task outside the kernel: user mode.
++ */
++void lkl_cpu_timer_fire(int cpu)
++{
++	struct lkl_cpu *c = &cpus[cpu];
++	int ret;
++
++	set_bit(LKL_IPI_TIMER, &c->ipi_pending);
++	ret = __cpu_try_get_lock(c, 1);
++	__cpu_try_get_unlock(c, ret, 1);
++	if (ret == 1) {
++		if (!irqs_disabled())
++			lkl_handle_ipis(c->count == 1);
++		lkl_cpu_put();
++	}
++}
++
++static void kick_thread(void *arg)
++{
++	int cpu = (long)arg;
++	struct lkl_cpu *c = &cpus[cpu];
++
++	for (;;) {
++		lkl_ops->sem_down(c->kick);
++		if (lkl_cpu_get_on(cpu) < 0)
++			return;
++		/*
++		 * The IPIs (a tick too) interrupt a task outside of the kernel
++		 * if the CPU was free, as in lkl_cpu_timer_fire(); then the
++		 * CPU schedules (lkl_cpu_put())
++		 */
++		if (!irqs_disabled())
++			lkl_handle_ipis(lkl_cpu_first_hold());
++		lkl_cpu_put();
++	}
++}
++
++/* the resources of CPU @cpu, and its kick thread (CPU 0 has the others) */
++int lkl_cpu_smp_init(int cpu)
++{
++	struct lkl_cpu *c = &cpus[cpu];
++
++	if (cpu) {
++		c->lock = lkl_ops->mutex_alloc(0);
++		c->sem = lkl_ops->sem_alloc(0);
++		if (!c->lock || !c->sem)
++			return -ENOMEM;
++	}
++	c->kick = lkl_ops->sem_alloc(0);
++	if (!c->kick)
++		return -ENOMEM;
++	if (!lkl_ops->thread_create(kick_thread, (void *)(long)cpu))
++		return -ENOMEM;
++	return 0;
++}
++#endif
++
+ void lkl_cpu_shutdown(void)
+ {
+-	__sync_fetch_and_add(&cpu.shutdown_gate, MAX_THREADS);
++	int i;
++
++	for (i = 0; i < LKL_CPUS; i++)
++		__sync_fetch_and_add(&cpus[i].shutdown_gate, MAX_THREADS);
+ }
+ 
+ void lkl_cpu_wait_shutdown(void)
+ {
+-	lkl_ops->sem_down(cpu.shutdown_sem);
+-	lkl_ops->sem_free(cpu.shutdown_sem);
++	lkl_ops->sem_down(shutdown_sem);
++	lkl_ops->sem_free(shutdown_sem);
+ }
+ 
++/*
++ * CPU 0 only. With SMP, the resources of the other CPUs are not freed: their
++ * idle and kick threads may still wait on them.
++ */
+ static void lkl_cpu_cleanup(bool shutdown)
+ {
+-	while (__sync_fetch_and_add(&cpu.shutdown_gate, 0) > MAX_THREADS)
++	struct lkl_cpu *c = &cpus[0];
++
++	while (__sync_fetch_and_add(&c->shutdown_gate, 0) > MAX_THREADS)
+ 		;
+ 
+ 	if (shutdown)
+-		lkl_ops->sem_up(cpu.shutdown_sem);
+-	else if (cpu.shutdown_sem)
+-		lkl_ops->sem_free(cpu.shutdown_sem);
+-	if (cpu.sem)
+-		lkl_ops->sem_free(cpu.sem);
+-	if (cpu.lock)
+-		lkl_ops->mutex_free(cpu.lock);
++		lkl_ops->sem_up(shutdown_sem);
++	else if (shutdown_sem)
++		lkl_ops->sem_free(shutdown_sem);
++	if (c->sem)
++		lkl_ops->sem_free(c->sem);
++	if (c->lock)
++		lkl_ops->mutex_free(c->lock);
+ }
+ 
+-void arch_cpu_idle(void)
++/* the CPU is shut down: give the halt to lkl_sys_halt(), on CPU 0 */
++static void cpu_idle_shutdown(void)
+ {
+-	if (cpu.shutdown_gate >= MAX_THREADS) {
++	struct lkl_cpu *c = this_lkl_cpu();
++
++	if (c->shutdown_gate < MAX_THREADS)
++		return;
++	if (c != &cpus[0]) {
++		/* stop this CPU here */
++		for (;;)
++			lkl_ops->sem_down(c->sem);
++	}
+ 
+-		lkl_ops->mutex_lock(cpu.lock);
+-		while (cpu.sleepers--)
+-			lkl_ops->sem_up(cpu.sem);
+-		lkl_ops->mutex_unlock(cpu.lock);
++	lkl_ops->mutex_lock(c->lock);
++	while (c->sleepers--)
++		lkl_ops->sem_up(c->sem);
++	lkl_ops->mutex_unlock(c->lock);
+ 
+-		lkl_cpu_cleanup(true);
++	lkl_cpu_cleanup(true);
+ 
+-		lkl_ops->thread_exit();
+-	}
++	lkl_ops->thread_exit();
++}
++
++#ifdef CONFIG_SMP
++/*
++ * Called by do_idle() before it goes idle, outside the extended quiescent
++ * state of RCU (wake_up_process() reads RCU-protected data).
++ */
++void arch_cpu_idle_enter(void)
++{
++	cpu_idle_shutdown();
++	/* switch to idle_host_task (need_resched() then skips the idle call) */
++	wakeup_idle_host_task();
++}
++#endif
++
++void arch_cpu_idle(void)
++{
++	cpu_idle_shutdown();
+ 	/* enable irqs now to allow direct irqs to run */
+ 	local_irq_enable();
+ 
++#ifndef CONFIG_SMP
+ 	/* switch to idle_host_task */
+ 	wakeup_idle_host_task();
++#endif
+ }
+ 
+ int lkl_cpu_init(void)
+ {
+-	cpu.lock = lkl_ops->mutex_alloc(0);
+-	cpu.sem = lkl_ops->sem_alloc(0);
+-	cpu.shutdown_sem = lkl_ops->sem_alloc(0);
++	struct lkl_cpu *c = &cpus[0];
++
++	c->lock = lkl_ops->mutex_alloc(0);
++	c->sem = lkl_ops->sem_alloc(0);
++	shutdown_sem = lkl_ops->sem_alloc(0);
+ 
+-	if (!cpu.lock || !cpu.sem || !cpu.shutdown_sem) {
++	if (!c->lock || !c->sem || !shutdown_sem) {
+ 		lkl_cpu_cleanup(false);
+ 		return -ENOMEM;
+ 	}
+diff --git a/arch/lkl/kernel/hostsock.c b/arch/lkl/kernel/hostsock.c
+index 9b8c18f97..065a1dc10 100644
+--- a/arch/lkl/kernel/hostsock.c
++++ b/arch/lkl/kernel/hostsock.c
+@@ -21,6 +21,7 @@
+ #include <linux/module.h>
+ #include <linux/init.h>
+ #include <linux/net.h>
++#include <linux/percpu-rwsem.h>
+ #include <linux/socket.h>
+ #include <linux/in.h>
+ #include <linux/in6.h>
+@@ -84,6 +85,8 @@ struct hostsock {
+ 	 * stack on bind() and sendmsg() (see hs_to_kernel())
+ 	 */
+ 	bool used;
++	/* hs_to_kernel() replaced it: the waiters go on with the new socket */
++	bool gone;
+ 	/*
+ 	 * int options of SOL_IP and SOL_IPV6 set on the host socket, and the
+ 	 * address it is bound to: hs_to_kernel() carries them over (dnsmasq
+@@ -101,6 +104,17 @@ static struct lkl_hostsock_ops *hops;
+ static DEFINE_SPINLOCK(hs_lock);
+ static DEFINE_IDR(hs_idr);
+ 
++/*
++ * hs_to_kernel() replaces the struct sock and the operations of a socket. The
++ * operations of the host sockets run with this held for reading, and the
++ * replacement holds it for writing, so that no operation sees a socket half
++ * replaced, or its struct sock and host socket freed, while it runs on another
++ * LKL CPU (or while it waits, which hs_wait() does without the lock). An
++ * operation that finds the socket replaced calls the new operation (HS_REDO).
++ */
++DEFINE_STATIC_PERCPU_RWSEM(hs_conv_sem);
++#define HS_REDO (-1000)
++
+ static struct proto hs_proto = {
+ 	.name = "HOSTSOCK",
+ 	.owner = THIS_MODULE,
+@@ -138,13 +152,25 @@ static irqreturn_t hs_interrupt(int irq, void *dev_id)
+ static int hs_wait(struct hostsock *hs, unsigned int events, unsigned int seq,
+ 		   long *timeo)
+ {
++	/* the socket's, which stays when hs_to_kernel() orphans the struct sock */
++	struct wait_queue_head *wq = sk_sleep(&hs->sk);
++	bool gone;
+ 	long t;
+ 
+ 	hops->arm(hs->h, events, hs->id);
+ 	if (!*timeo)
+ 		return -EAGAIN;
+-	t = wait_event_interruptible_timeout(*sk_sleep(&hs->sk),
+-					     READ_ONCE(hs->seq) != seq, *timeo);
++	/* wait without hs_conv_sem, holding the struct sock */
++	sock_hold(&hs->sk);
++	percpu_up_read(&hs_conv_sem);
++	t = wait_event_interruptible_timeout(*wq,
++					     READ_ONCE(hs->seq) != seq ||
++					     READ_ONCE(hs->gone), *timeo);
++	percpu_down_read(&hs_conv_sem);
++	gone = READ_ONCE(hs->gone);
++	sock_put(&hs->sk);
++	if (gone)
++		return HS_REDO;
+ 	if (t < 0)
+ 		return sock_intr_errno(*timeo);
+ 	if (!t && READ_ONCE(hs->seq) == seq)
+@@ -163,10 +189,12 @@ static int hs_wait(struct hostsock *hs, unsigned int events, unsigned int seq,
+ static void hs_rearm(struct hostsock *hs, unsigned int events)
+ {
+ 	/*
+-	 * No barrier needed: LKL runs one task at a time under its CPU lock,
+-	 * so epoll cannot add its entry concurrently.
++	 * With several LKL CPUs, epoll may add its entry on another CPU while
++	 * this one checks (wq_has_sleeper() pairs a barrier with the one of
++	 * the poll that adds it); with one CPU it cannot.
+ 	 */
+-	if (waitqueue_active(sk_sleep(&hs->sk)))
++	if (IS_ENABLED(CONFIG_SMP) ? wq_has_sleeper(sk_sleep(&hs->sk)) :
++				     waitqueue_active(sk_sleep(&hs->sk)))
+ 		hops->arm(hs->h, events, hs->id);
+ }
+ 
+@@ -405,6 +433,27 @@ static bool hs_kernel_dest(struct sock *sk, struct sockaddr *addr, int len)
+ 	return local;
+ }
+ 
++/*
++ * The struct sock that hs_to_kernel() replaced: code of the socket layer on
++ * another LKL CPU may have read sock->sk just before, outside of the
++ * operations (sock_poll() looks at it before it calls ->poll()), so it is put
++ * a while later instead of right away.
++ */
++struct hs_dead {
++	struct delayed_work work;
++	struct sock *sk;
++};
++#define HS_DEAD_DELAY (2 * HZ)
++
++static void hs_dead_put(struct work_struct *work)
++{
++	struct hs_dead *d = container_of(to_delayed_work(work), struct hs_dead,
++					 work);
++
++	sock_put(d->sk);
++	kfree(d);
++}
++
+ /*
+  * Turn a host socket that has not been used yet into a socket of the kernel's
+  * TCP/IP stack. The struct socket (and so the file, its flags and the waiters
+@@ -416,22 +465,53 @@ static int hs_to_kernel(struct socket *sock)
+ {
+ 	struct sock *old = sock->sk, *sk;
+ 	struct hostsock *hs = hs_sk(old);
+-	const struct proto_ops *ops = sock->ops;
+ 	const struct net_proto_family *fam = &inet_family_ops;
++	const struct proto_ops *ops;
++	struct socket *tmp = NULL;
++	struct hs_dead *dead = NULL;
+ 	int err, i, v;
+ 
++	/* called with hs_conv_sem held for reading, as the other operations */
++	percpu_up_read(&hs_conv_sem);
++	percpu_down_write(&hs_conv_sem);
++	/* another thread replaced it meanwhile */
++	if (sock->sk != old) {
++		err = 0;
++		goto out;
++	}
+ #if IS_ENABLED(CONFIG_IPV6)
+ 	if (old->sk_family == PF_INET6)
+ 		fam = &inet6_family_ops;
+ #endif
+-	sock->sk = NULL;
+-	err = fam->create(sock_net(old), sock, old->sk_protocol, 0);
++	/*
++	 * Make the new socket on a socket of its own, then move its struct
++	 * sock over: the socket layer on other CPUs never sees sock->sk NULL,
++	 * nor the operations of the kernel's stack with the old struct sock
++	 * (sock->sk is replaced before sock->ops).
++	 */
++	err = -ENOMEM;
++	dead = kmalloc(sizeof(*dead), GFP_KERNEL);
++	tmp = dead ? sock_alloc() : NULL;
++	if (!tmp)
++		goto out;
++	tmp->type = sock->type;
++	err = fam->create(sock_net(old), tmp, old->sk_protocol, 0);
+ 	if (err) {
+-		sock->sk = old;
+-		sock->ops = ops;
+-		return err;
++		tmp->ops = NULL;
++		goto out;
+ 	}
+-	sk = sock->sk;
++	sk = tmp->sk;
++	ops = tmp->ops;
++	tmp->sk = NULL;
++	tmp->ops = NULL;
++	sk->sk_uid = old->sk_uid;
++	RCU_INIT_POINTER(sk->sk_wq, &sock->wq);
++	sk_set_socket(sk, sock);
++	WRITE_ONCE(sock->sk, sk);
++	/* SOL_SOCKET options now go to the kernel's sock_setsockopt() */
++	clear_bit(SOCK_CUSTOM_SOCKOPT, &sock->flags);
++	smp_wmb();
++	WRITE_ONCE(sock->ops, ops);
+ 	sk->sk_reuse = old->sk_reuse;
+ 	sk->sk_reuseport = old->sk_reuseport;
+ 	sk->sk_rcvtimeo = old->sk_rcvtimeo;
+@@ -440,18 +520,29 @@ static int hs_to_kernel(struct socket *sock)
+ 	sk->sk_bound_dev_if = old->sk_bound_dev_if;
+ 	if (sock_flag(old, SOCK_BROADCAST))
+ 		sock_set_flag(sk, SOCK_BROADCAST);
+-	clear_bit(SOCK_CUSTOM_SOCKOPT, &sock->flags);
+ 	for (i = 0; i < hs->nopts; i++) {
+ 		v = hs->opts[i].val;
+ 		sock->ops->setsockopt(sock, hs->opts[i].level, hs->opts[i].name,
+ 				      KERNEL_SOCKPTR(&v), sizeof(v));
+ 	}
+ 
++	/* the waiters of hs_wait() hold @old, and go on with the new socket */
++	WRITE_ONCE(hs->gone, true);
++	wake_up_interruptible_all(sk_sleep(old));
+ 	hs_del(hs);
+ 	hops->close(hs->h);
+ 	sock_orphan(old);
+-	sock_put(old);
+-	return 0;
++	dead->sk = old;
++	INIT_DELAYED_WORK(&dead->work, hs_dead_put);
++	schedule_delayed_work(&dead->work, HS_DEAD_DELAY);
++	dead = NULL;
++out:
++	if (tmp)
++		sock_release(tmp);
++	kfree(dead);
++	percpu_up_write(&hs_conv_sem);
++	percpu_down_read(&hs_conv_sem);
++	return err;
+ }
+ 
+ static bool hs_tcp_udp(struct sock *sk)
+@@ -548,7 +639,7 @@ static unsigned short hs_bind_port(struct sock *sk, struct sockaddr *addr,
+  * TUN device, a container bridge) becomes a socket of the kernel's TCP/IP
+  * stack: the host cannot bind there. Everything else is bound on the host.
+  */
+-static int hs_bind(struct socket *sock, struct sockaddr *addr, int len)
++static int __hs_bind(struct socket *sock, struct sockaddr *addr, int len)
+ {
+ 	struct sock *sk = sock->sk;
+ 	struct hostsock *hs = hs_sk(sk);
+@@ -561,9 +652,7 @@ static int hs_bind(struct socket *sock, struct sockaddr *addr, int len)
+ 		if ((a && hs_kernel_addr(sock_net(sk), a)) || hs_kernel_dev(sk) ||
+ 		    hs_kernel_ll6(sk, addr, len)) {
+ 			err = hs_to_kernel(sock);
+-			if (err)
+-				return err;
+-			return sock->ops->bind(sock, addr, len);
++			return err ? err : HS_REDO;
+ 		}
+ 	}
+ 	/*
+@@ -585,8 +674,8 @@ static int hs_bind(struct socket *sock, struct sockaddr *addr, int len)
+ 	return err;
+ }
+ 
+-static int hs_connect(struct socket *sock, struct sockaddr *addr, int len,
+-		      int flags)
++static int __hs_connect(struct socket *sock, struct sockaddr *addr, int len,
++		        int flags)
+ {
+ 	struct sock *sk = sock->sk;
+ 	struct hostsock *hs = hs_sk(sk);
+@@ -601,9 +690,7 @@ static int hs_connect(struct socket *sock, struct sockaddr *addr, int len,
+ 	if (sock->state == SS_UNCONNECTED && sk->sk_state != TCP_LISTEN &&
+ 	    hs_kernel_dest(sk, addr, len)) {
+ 		err = hs_to_kernel(sock);
+-		if (err)
+-			return err;
+-		return sock->ops->connect(sock, addr, len, flags);
++		return err ? err : HS_REDO;
+ 	}
+ 
+ 	hs->used = true;
+@@ -646,7 +733,7 @@ static int hs_connect(struct socket *sock, struct sockaddr *addr, int len,
+ 	return 0;
+ }
+ 
+-static int hs_listen(struct socket *sock, int backlog)
++static int __hs_listen(struct socket *sock, int backlog)
+ {
+ 	struct sock *sk = sock->sk;
+ 	int err;
+@@ -662,8 +749,8 @@ static int hs_listen(struct socket *sock, int backlog)
+ 	return err;
+ }
+ 
+-static int hs_accept(struct socket *sock, struct socket *newsock,
+-		     struct proto_accept_arg *arg)
++static int __hs_accept(struct socket *sock, struct socket *newsock,
++		       struct proto_accept_arg *arg)
+ {
+ 	struct sock *sk = sock->sk;
+ 	struct hostsock *hs = hs_sk(sk);
+@@ -699,14 +786,14 @@ static int hs_accept(struct socket *sock, struct socket *newsock,
+ 	return 0;
+ }
+ 
+-static int hs_getname(struct socket *sock, struct sockaddr *addr, int peer)
++static int __hs_getname(struct socket *sock, struct sockaddr *addr, int peer)
+ {
+ 	return hops->getname(hs_sk(sock->sk)->h, addr,
+ 			     sizeof(struct sockaddr_storage), peer);
+ }
+ 
+-static __poll_t hs_poll(struct file *file, struct socket *sock,
+-			poll_table *wait)
++static __poll_t __hs_poll(struct file *file, struct socket *sock,
++			  poll_table *wait)
+ {
+ 	struct sock *sk = sock->sk;
+ 	struct hostsock *hs = hs_sk(sk);
+@@ -744,7 +831,7 @@ static __poll_t hs_poll(struct file *file, struct socket *sock,
+ 	return mask;
+ }
+ 
+-static int hs_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
++static int __hs_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
+ {
+ 	int v = 0, err;
+ 
+@@ -773,7 +860,7 @@ static int hs_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
+ 	return put_user(v, (int __user *)arg);
+ }
+ 
+-static int hs_shutdown(struct socket *sock, int how)
++static int __hs_shutdown(struct socket *sock, int how)
+ {
+ 	struct sock *sk = sock->sk;
+ 	struct hostsock *hs = hs_sk(sk);
+@@ -820,8 +907,8 @@ static void hs_note_opt(struct hostsock *hs, int level, int name,
+ 		hs->nopts++;
+ }
+ 
+-static int hs_setsockopt(struct socket *sock, int level, int optname,
+-			 sockptr_t optval, unsigned int optlen)
++static int __hs_setsockopt(struct socket *sock, int level, int optname,
++			   sockptr_t optval, unsigned int optlen)
+ {
+ 	char buf[64];
+ 	int err;
+@@ -873,8 +960,8 @@ static int hs_setsockopt(struct socket *sock, int level, int optname,
+ 	return err;
+ }
+ 
+-static int hs_getsockopt(struct socket *sock, int level, int optname,
+-			 char __user *optval, int __user *optlen)
++static int __hs_getsockopt(struct socket *sock, int level, int optname,
++			   char __user *optval, int __user *optlen)
+ {
+ 	char buf[256];
+ 	int len, err;
+@@ -893,7 +980,7 @@ static int hs_getsockopt(struct socket *sock, int level, int optname,
+ 	return 0;
+ }
+ 
+-static int hs_sendmsg(struct socket *sock, struct msghdr *m, size_t len)
++static int __hs_sendmsg(struct socket *sock, struct msghdr *m, size_t len)
+ {
+ 	struct sock *sk = sock->sk;
+ 	struct hostsock *hs = hs_sk(sk);
+@@ -914,9 +1001,7 @@ static int hs_sendmsg(struct socket *sock, struct msghdr *m, size_t len)
+ 	    sk->sk_protocol == IPPROTO_UDP &&
+ 	    hs_kernel_dest(sk, m->msg_name, m->msg_namelen)) {
+ 		err = hs_to_kernel(sock);
+-		if (err)
+-			return err;
+-		return sock->ops->sendmsg(sock, m, len);
++		return err ? err : HS_REDO;
+ 	}
+ 	hs->used = true;
+ 
+@@ -1006,8 +1091,8 @@ static void hs_put_pktinfo(struct msghdr *m, struct sock *sk,
+ 	}
+ }
+ 
+-static int hs_recvmsg(struct socket *sock, struct msghdr *m, size_t len,
+-		      int flags)
++static int __hs_recvmsg(struct socket *sock, struct msghdr *m, size_t len,
++		        int flags)
+ {
+ 	struct sock *sk = sock->sk;
+ 	struct hostsock *hs = hs_sk(sk);
+@@ -1115,6 +1200,158 @@ static int hs_recvmsg(struct socket *sock, struct msghdr *m, size_t len,
+ 	return err;
+ }
+ 
++
++/*
++ * Enter an operation of a host socket: false if hs_to_kernel() has replaced it
++ * (the caller then calls the new operation), else true with hs_conv_sem held.
++ */
++static bool hs_enter(struct socket *sock)
++{
++	percpu_down_read(&hs_conv_sem);
++	if (sock->ops == &hs_ops4 || sock->ops == &hs_ops6)
++		return true;
++	percpu_up_read(&hs_conv_sem);
++	return false;
++}
++
++static int hs_bind(struct socket *sock, struct sockaddr *addr, int len)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->bind(sock, addr, len);
++	err = __hs_bind(sock, addr, len);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->bind(sock, addr, len) : err;
++}
++
++static int hs_connect(struct socket *sock, struct sockaddr *addr, int len,
++		      int flags)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->connect(sock, addr, len, flags);
++	err = __hs_connect(sock, addr, len, flags);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->connect(sock, addr, len, flags) : err;
++}
++
++static int hs_listen(struct socket *sock, int backlog)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->listen(sock, backlog);
++	err = __hs_listen(sock, backlog);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->listen(sock, backlog) : err;
++}
++
++static int hs_accept(struct socket *sock, struct socket *newsock,
++		     struct proto_accept_arg *arg)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->accept(sock, newsock, arg);
++	err = __hs_accept(sock, newsock, arg);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->accept(sock, newsock, arg) : err;
++}
++
++static int hs_getname(struct socket *sock, struct sockaddr *addr, int peer)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->getname(sock, addr, peer);
++	err = __hs_getname(sock, addr, peer);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->getname(sock, addr, peer) : err;
++}
++
++static __poll_t hs_poll(struct file *file, struct socket *sock,
++			poll_table *wait)
++{
++	__poll_t mask;
++
++	if (!hs_enter(sock))
++		return sock->ops->poll(file, sock, wait);
++	mask = __hs_poll(file, sock, wait);
++	percpu_up_read(&hs_conv_sem);
++	return mask;
++}
++
++static int hs_ioctl(struct socket *sock, unsigned int cmd, unsigned long arg)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->ioctl(sock, cmd, arg);
++	err = __hs_ioctl(sock, cmd, arg);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->ioctl(sock, cmd, arg) : err;
++}
++
++static int hs_shutdown(struct socket *sock, int how)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->shutdown(sock, how);
++	err = __hs_shutdown(sock, how);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->shutdown(sock, how) : err;
++}
++
++static int hs_setsockopt(struct socket *sock, int level, int optname,
++			 sockptr_t optval, unsigned int optlen)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->setsockopt(sock, level, optname, optval, optlen);
++	err = __hs_setsockopt(sock, level, optname, optval, optlen);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->setsockopt(sock, level, optname, optval, optlen) : err;
++}
++
++static int hs_getsockopt(struct socket *sock, int level, int optname,
++			 char __user *optval, int __user *optlen)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->getsockopt(sock, level, optname, optval, optlen);
++	err = __hs_getsockopt(sock, level, optname, optval, optlen);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->getsockopt(sock, level, optname, optval, optlen) : err;
++}
++
++static int hs_sendmsg(struct socket *sock, struct msghdr *m, size_t len)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->sendmsg(sock, m, len);
++	err = __hs_sendmsg(sock, m, len);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->sendmsg(sock, m, len) : err;
++}
++
++static int hs_recvmsg(struct socket *sock, struct msghdr *m, size_t len,
++		      int flags)
++{
++	int err;
++
++	if (!hs_enter(sock))
++		return sock->ops->recvmsg(sock, m, len, flags);
++	err = __hs_recvmsg(sock, m, len, flags);
++	percpu_up_read(&hs_conv_sem);
++	return err == HS_REDO ? sock->ops->recvmsg(sock, m, len, flags) : err;
++}
++
+ #define HS_PROTO_OPS(name, fam)					\
+ static const struct proto_ops name = {				\
+ 	.family		= fam,					\
+diff --git a/arch/lkl/kernel/irq.c b/arch/lkl/kernel/irq.c
+index 2eb3b4723..b2257136b 100644
+--- a/arch/lkl/kernel/irq.c
++++ b/arch/lkl/kernel/irq.c
+@@ -48,14 +48,37 @@ static struct irq_info {
+ 	const char *user;
+ } irqs[NR_IRQS];
+ 
++#ifdef CONFIG_SMP
++/*
++ * per CPU, indexed by lkl_cpu_slot (entry 0 for host threads without a CPU),
++ * each on its own cache line
++ */
++static struct {
++	bool on;
++} ____cacheline_aligned lkl_irqs_enabled[CONFIG_NR_CPUS + 1];
++#define irqs_enabled lkl_irqs_enabled[lkl_cpu_slot].on
++#else
+ static bool irqs_enabled;
++#endif
+ 
++#ifdef CONFIG_SMP
++/*
++ * The registers of an interrupt: those of a task outside the kernel when the
++ * interrupt took a free CPU (user_mode(), see asm/ptrace.h). The tick then
++ * reports a quiescent state to RCU for that CPU.
++ */
++struct pt_regs lkl_user_regs;
++static struct pt_regs dummy;
++#define irq_regs(user)	((user) ? &lkl_user_regs : &dummy)
++#else
+ static struct pt_regs dummy;
++#define irq_regs(user)	(&dummy)
++#endif
+ 
+-static void run_irq(int irq)
++static void run_irq(int irq, bool user)
+ {
+ 	unsigned long flags;
+-	struct pt_regs *old_regs = set_irq_regs((struct pt_regs *)&dummy);
++	struct pt_regs *old_regs = set_irq_regs(irq_regs(user));
+ 
+ 	/* interrupt handlers need to run with interrupts disabled */
+ 	local_irq_save(flags);
+@@ -78,6 +101,18 @@ int lkl_trigger_irq(int irq)
+ 	if (!irq || irq > NR_IRQS)
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_SMP
++	/*
++	 * Device interrupts run on CPU 0. A host thread that holds another CPU
++	 * (a device that completes a request in the kernel's call) cannot take
++	 * CPU 0 as well: leave the interrupt to CPU 0.
++	 */
++	if (lkl_cpu_slot > 1) {
++		set_irq_pending(irq);
++		lkl_cpu_send_ipi(0, LKL_IPI_IRQ);
++		return 0;
++	}
++#endif
+ 	ret = lkl_cpu_try_run_irq(irq);
+ 	if (ret <= 0)
+ 		return ret;
+@@ -93,7 +128,7 @@ int lkl_trigger_irq(int irq)
+ 		return 0;
+ 	}
+ 
+-	run_irq(irq);
++	run_irq(irq, lkl_cpu_first_hold());
+ 
+ 	lkl_cpu_put();
+ 
+@@ -114,7 +149,7 @@ static inline void for_each_bit(unsigned long word, void (*f)(int, int), int j)
+ 
+ static inline void deliver_irq(int bit, int index)
+ {
+-	run_irq(index * IRQ_STATUS_BITS + bit);
++	run_irq(index * IRQ_STATUS_BITS + bit, false);
+ }
+ 
+ static inline void check_irq_status(int i, int unused)
+@@ -126,6 +161,12 @@ void run_irqs(void)
+ {
+ 	unsigned long pending;
+ 
++#ifdef CONFIG_SMP
++	/* the IPIs of this CPU; device interrupts only on CPU 0 */
++	lkl_handle_ipis(false);
++	if (raw_smp_processor_id() != 0)
++		return;
++#endif
+ 	/* Drain IRQs published while earlier pending IRQs are being handled. */
+ 	while ((pending = test_and_clear_irq_index_status()))
+ 		for_each_bit(pending, check_irq_status, 0);
+diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
+index 57b075200..02edde775 100644
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -42,6 +42,13 @@ void __init setup_arch(char **cl)
+ 	*cl = cmd_line;
+ 	panic_blink = lkl_panic_blink;
+ 	parse_early_param();
++#ifdef CONFIG_SMP
++	{
++		extern void lkl_smp_setup(void);
++
++		lkl_smp_setup();
++	}
++#endif
+ 	bootmem_init(mem_size);
+ }
+ 
+@@ -108,6 +115,10 @@ int __init lkl_start_kernel(const char *fmt, ...)
+ 
+ 	lkl_ops->sem_down(init_sem);
+ 	lkl_ops->sem_free(init_sem);
++	/* the thread that started the kernel left CPU 0 to this one */
++#ifdef CONFIG_SMP
++	lkl_cpu_slot = 1;
++#endif
+ 	current_thread_info()->tid = lkl_ops->thread_self();
+ 	lkl_cpu_change_owner(current_thread_info()->tid);
+ 
+@@ -155,6 +166,10 @@ long lkl_sys_halt(void)
+ 	is_running = false;
+ 
+ 	lkl_cpu_wait_shutdown();
++	/* the CPUs are shut down: clean up as on CPU 0 */
++#ifdef CONFIG_SMP
++	lkl_cpu_slot = 1;
++#endif
+ 
+ 	syscalls_cleanup();
+ 	threads_cleanup();
+diff --git a/arch/lkl/kernel/smp.c b/arch/lkl/kernel/smp.c
+new file mode 100644
+index 000000000..9ab5afabf
+--- /dev/null
++++ b/arch/lkl/kernel/smp.c
+@@ -0,0 +1,179 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Several LKL CPUs (config SMP). Each CPU is held by at most one host thread at
++ * a time (arch/lkl/kernel/cpu.c); a host thread knows the CPU it holds from
++ * lkl_cpu_slot, and the current task of that CPU from lkl_cur_ti.
++ *
++ * - IPIs: lkl_cpu_send_ipi() marks the work as pending on the target CPU. Its
++ *   owner does it when it enables interrupts or gives the CPU back; a free CPU
++ *   is taken by its kick thread, which does it.
++ * - A secondary CPU starts on a host thread made by __cpu_up(), which runs its
++ *   idle task. Each CPU has its own tick (arch/lkl/kernel/time.c) and its own
++ *   idle_host_task (arch/lkl/kernel/syscalls.c).
++ * - The number of CPUs is lkl_cpus= on the command line (1 by default).
++ */
++#include <linux/init.h>
++#include <linux/export.h>
++#include <linux/smp.h>
++#include <linux/cpu.h>
++#include <linux/irq.h>
++#include <linux/hardirq.h>
++#include <linux/interrupt.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
++#include <linux/sched/mm.h>
++#include <linux/completion.h>
++#include <asm/irq_regs.h>
++#include <asm/host_ops.h>
++#include <asm/cpu.h>
++
++__thread unsigned int lkl_cpu_slot;
++
++struct thread_info *lkl_cur_ti[CONFIG_NR_CPUS + 1] = {
++	[1] = &init_thread_union.thread_info,
++};
++
++/* the versions for modules, which cannot reach thread-local data of the kernel */
++int lkl_this_cpu(void)
++{
++	return (int)lkl_cpu_slot - 1;
++}
++EXPORT_SYMBOL(lkl_this_cpu);
++
++struct thread_info *lkl_current_ti(void)
++{
++	return lkl_cur_ti[lkl_cpu_slot];
++}
++EXPORT_SYMBOL(lkl_current_ti);
++
++static unsigned int lkl_cpus = 1;
++
++static int __init setup_lkl_cpus(char *str)
++{
++	unsigned int n;
++
++	if (kstrtouint(str, 0, &n) || !n)
++		return -EINVAL;
++	lkl_cpus = min_t(unsigned int, n, NR_CPUS);
++	return 0;
++}
++early_param("lkl_cpus", setup_lkl_cpus);
++
++/* called by setup_arch() after the early parameters */
++void __init lkl_smp_setup(void)
++{
++	unsigned int cpu;
++
++	for (cpu = 0; cpu < lkl_cpus; cpu++) {
++		set_cpu_possible(cpu, true);
++		set_cpu_present(cpu, true);
++	}
++}
++
++void __init smp_prepare_cpus(unsigned int max_cpus)
++{
++	unsigned int cpu;
++
++	for_each_possible_cpu(cpu)
++		if (lkl_cpu_smp_init(cpu))
++			panic("lkl: cannot set up CPU %u\n", cpu);
++}
++
++void __init smp_cpus_done(unsigned int max_cpus)
++{
++}
++
++static DECLARE_COMPLETION(cpu_running);
++static struct task_struct *starting_idle;
++static int starting_cpu;
++
++/* the host thread of a secondary CPU: it runs the idle task of the CPU */
++static void secondary_start(void *unused)
++{
++	int cpu = starting_cpu;
++	struct thread_info *ti = task_thread_info(starting_idle);
++
++	ti->tid = lkl_ops->thread_self();
++	lkl_cur_ti[cpu + 1] = ti;
++	if (lkl_cpu_get_on(cpu) < 0)
++		return;
++
++	mmgrab(&init_mm);
++	current->active_mm = &init_mm;
++
++	notify_cpu_starting(cpu);
++	lkl_timer_init_cpu(cpu);
++	set_cpu_online(cpu, true);
++	complete(&cpu_running);
++
++	local_irq_enable();
++	cpu_startup_entry(CPUHP_AP_ONLINE_IDLE);
++}
++
++int __cpu_up(unsigned int cpu, struct task_struct *idle)
++{
++	starting_cpu = cpu;
++	starting_idle = idle;
++	if (!lkl_ops->thread_create(secondary_start, NULL))
++		return -ENOMEM;
++	wait_for_completion(&cpu_running);
++	return cpu_online(cpu) ? 0 : -EIO;
++}
++
++/*
++ * Run the IPIs pending for the CPU that the host thread holds, as an interrupt
++ * would. @user: the host thread took the CPU while it was free. The callers
++ * run it where interrupts may run: as interrupts get enabled (run_irqs() from
++ * arch_local_irq_restore(), while they are still marked disabled), when the CPU
++ * is given back, or when a free CPU is taken.
++ */
++void lkl_handle_ipis(bool user)
++{
++	extern struct pt_regs lkl_user_regs;
++	static struct pt_regs kernel_regs;
++	unsigned long bits, flags;
++	struct pt_regs *old_regs;
++
++	if (in_interrupt())
++		return;
++	bits = lkl_cpu_take_ipis();
++	/* device interrupts: run_irqs() does them on CPU 0 */
++	bits &= ~BIT(LKL_IPI_IRQ);
++	if (!bits)
++		return;
++
++	old_regs = set_irq_regs(user ? &lkl_user_regs : &kernel_regs);
++	local_irq_save(flags);
++	irq_enter();
++	if (bits & BIT(LKL_IPI_TIMER))
++		lkl_timer_tick();
++	if (bits & BIT(LKL_IPI_CALL))
++		generic_smp_call_function_interrupt();
++	if (bits & BIT(LKL_IPI_RESCHED))
++		scheduler_ipi();
++	irq_exit();
++	set_irq_regs(old_regs);
++	local_irq_restore(flags);
++}
++
++void arch_smp_send_reschedule(int cpu)
++{
++	lkl_cpu_send_ipi(cpu, LKL_IPI_RESCHED);
++}
++
++void arch_send_call_function_single_ipi(int cpu)
++{
++	lkl_cpu_send_ipi(cpu, LKL_IPI_CALL);
++}
++
++void arch_send_call_function_ipi_mask(const struct cpumask *mask)
++{
++	unsigned int cpu;
++
++	for_each_cpu(cpu, mask)
++		lkl_cpu_send_ipi(cpu, LKL_IPI_CALL);
++}
++
++void smp_send_stop(void)
++{
++}
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+index 4be303012..8dd85f800 100644
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -95,9 +95,12 @@ static long run_syscall(long no, long *params)
+ 			       CLONE_NEWPID | CLONE_NEWNET |		\
+ 			       CLONE_NEWCGROUP | CLONE_NEWUSER)
+ 
+-static int host_task_id;
++static atomic_t host_task_id;
+ static struct task_struct *host0;
+-static struct task_struct *idle_host_task;
++/* one per CPU, bound to it */
++static struct task_struct *idle_host_tasks[LKL_CPUS];
++/* the one of the CPU that the calling host thread holds */
++#define idle_host_task idle_host_tasks[raw_smp_processor_id()]
+ 
+ /*
+  * Create a new host task by cloning @from with @flags. As with host0, the
+@@ -135,6 +138,7 @@ static int new_host_task(struct task_struct **task, struct task_struct *from,
+ 	*task = find_task_by_vpid(pid);
+ 	rcu_read_unlock();
+ 
++
+ 	/*
+ 	 * Host tasks run on behalf of the application, so do not treat them
+ 	 * as kernel threads (threads_cleanup() does not expect them to be).
+@@ -147,13 +151,163 @@ static int new_host_task(struct task_struct **task, struct task_struct *from,
+ 	 */
+ 	(*task)->flags &= ~PF_KTHREAD;
+ 
+-	host_task_id++;
++	snprintf((*task)->comm, sizeof((*task)->comm), "host%d",
++		 atomic_inc_return(&host_task_id));
++
++	return 0;
++}
++
++#ifdef CONFIG_SMP
++/*
++ * A new host task stays on the CPU it was made on (its creator's) this long:
++ * a short-lived thread or process (pthread_create() + pthread_join(), a shell
++ * running /bin/true) then starts, exits and is waited for on one CPU, without
++ * a hand-over between CPUs at each step (twice as slow with 4 CPUs). Tasks
++ * that live longer go to their home CPU at the first system call after it, and
++ * run in parallel with those of the other CPUs.
++ */
++#define HOST_TASK_HOME_DELAY_NS (10 * NSEC_PER_MSEC)
++
++/*
++ * Send the new host task that the calling host thread runs to its home CPU:
++ * the next online CPU, in turn. Its system calls then run on that CPU,
++ * alongside those of the tasks at home on the other CPUs.
++ *
++ * A new task starts on the CPU it is made on (it inherits the affinity of
++ * @from, bound to that CPU), which its host thread holds, so that it is
++ * switched to only once its host thread waits for it, as without SMP: a CPU
++ * that switched to the task earlier would hand itself, and its runqueue lock,
++ * to a host thread busy on another CPU. Moving the running task waits like any
++ * other sleep, in __switch_to(), and the host thread then holds the home CPU.
++ */
++static void host_task_go_home(void)
++{
++	static atomic_t next;
++	unsigned int n = num_online_cpus();
++	int cpu;
++
++	if (n < 2)
++		return;
++	cpu = cpumask_nth((unsigned int)atomic_inc_return(&next) % n,
++			  cpu_online_mask);
++	task_thread_info(current)->home_cpu = cpu;
++	set_cpus_allowed_ptr(current, cpumask_of(cpu));
++}
++
++/*
++ * Ping-pong between two host tasks on different CPUs (a request and its
++ * answer through a pipe or a socket): each wake-up goes through an IPI and,
++ * the other CPU being free, its kick thread, a few microseconds more than on
++ * one CPU (a pipe round trip took 18us instead of 14). A task that keeps being
++ * woken up from the same CPU, whose waker has already gone to sleep again by
++ * the time the task runs, follows the waker to its CPU. When the waker is
++ * still busy (tar | cat), the two run in parallel on their CPUs, which is
++ * faster: the count goes down. Only the task with the larger pid follows, so
++ * that the two do not swap CPUs. A task that followed goes back home after a
++ * second, and follows again if the ping-pong goes on (16 round trips through
++ * the IPIs a second): the two are not kept on one CPU once both got busy.
++ */
++#define HOST_TASK_FOLLOW_AFTER 16
++#define HOST_TASK_FOLLOW_NS NSEC_PER_SEC
++
++/* called by __switch_to() on the CPU that switches to @next */
++void host_task_note_switch_in(struct task_struct *next)
++{
++	struct thread_info *ti = task_thread_info(next);
++	int cpu = raw_smp_processor_id(), from, pid = 0;
++
++	from = lkl_cpu_take_waker(cpu, &pid) - 1;
++	if (from < 0 || from == cpu || pid >= next->pid ||
++	    !test_ti_thread_flag(ti, TIF_HOST_THREAD) ||
++	    (next->flags & PF_KTHREAD))
++		return;
++	if (!lkl_cpu_free(from)) {
++		ti->pp_count = ti->pp_count > 2 ? ti->pp_count - 2 : 0;
++		return;
++	}
++	if (ti->pp_cpu != from) {
++		ti->pp_cpu = from;
++		ti->pp_count = 0;
++	}
++	ti->pp_count++;
++}
++
++/* at a system call of the host task @task, current: follow or go back */
++static void host_task_maybe_follow(struct task_struct *task)
++{
++	struct thread_info *ti = task_thread_info(task);
++
++	if (!ti->homed || task == host0)
++		return;
++	if (ti->followed_at) {
++		if (ktime_get_ns() - ti->followed_at < HOST_TASK_FOLLOW_NS)
++			return;
++		ti->followed_at = 0;
++		ti->pp_count = 0;
++		set_cpus_allowed_ptr(current, cpumask_of(ti->home_cpu));
++		return;
++	}
++	if (ti->pp_count < HOST_TASK_FOLLOW_AFTER || ti->pp_cpu == task_cpu(task))
++		return;
++	ti->followed_at = ktime_get_ns();
++	ti->pp_count = 0;
++	set_cpus_allowed_ptr(current, cpumask_of(ti->pp_cpu));
++}
++
++/*
++ * Hold the CPU of @task instead of the one held: a host task is switched to on
++ * its own CPU, where it may still be the current task (lkl_cpu_put()).
++ */
++static int hold_cpu_of(struct task_struct *task)
++{
++	int cpu = task_cpu(task);
+ 
+-	snprintf((*task)->comm, sizeof((*task)->comm), "host%d", host_task_id);
++	if (cpu == raw_smp_processor_id())
++		return 0;
++	lkl_cpu_put();
++	return lkl_cpu_get_on(cpu);
++}
++/* the host task @task, current, goes home once it has lived long enough */
++static void host_task_maybe_go_home(struct task_struct *task)
++{
++	struct thread_info *ti = task_thread_info(task);
+ 
++	if (ti->homed || task == host0 ||
++	    ktime_get_ns() - task->start_time < HOST_TASK_HOME_DELAY_NS)
++		return;
++	ti->homed = true;
++	host_task_go_home();
++}
++#else
++static inline int hold_cpu_of(struct task_struct *task)
++{
+ 	return 0;
+ }
+ 
++static inline void host_task_maybe_go_home(struct task_struct *task)
++{
++}
++
++static inline void host_task_maybe_follow(struct task_struct *task)
++{
++}
++#endif
++
++/* the CPU of the host task @task (CPU 0 without SMP) */
++static inline int host_task_cpu(struct task_struct *task)
++{
++	return IS_ENABLED(CONFIG_SMP) ? task_cpu(task) : 0;
++}
++
++static inline int cpu_get_on(int cpu)
++{
++#ifdef CONFIG_SMP
++	return lkl_cpu_get_on(cpu);
++#else
++	return lkl_cpu_get();
++#endif
++}
++
+ /*
+  * Create the host task of the calling host thread as a clone of the host
+  * task @pid (host0 if @pid is 0), see sys_host_task_clone() below.
+@@ -176,7 +330,7 @@ static int clone_host_task(struct task_struct **task, pid_t pid,
+ 		return -ESRCH;
+ 
+ 	if (!test_tsk_thread_flag(from, TIF_HOST_THREAD) ||
+-	    from == idle_host_task || (from->flags & PF_EXITING)) {
++	    is_idle_host_task(from) || (from->flags & PF_EXITING)) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+@@ -192,6 +346,10 @@ static int clone_host_task(struct task_struct **task, pid_t pid,
+ 	 */
+ 	if (flags & (CLONE_THREAD | CLONE_SIGHAND))
+ 		flags |= CLONE_VM;
++	/* the clone is made as @from, on its CPU */
++	ret = hold_cpu_of(from);
++	if (ret < 0)
++		lkl_bug("%s: cannot hold the CPU of %d\n", __func__, pid);
+ 	ret = new_host_task(task, from, flags);
+ out:
+ 	put_task_struct(from);
+@@ -207,11 +365,11 @@ static void del_host_task(void *arg)
+ 	struct task_struct *task = (struct task_struct *)arg;
+ 	struct thread_info *ti = task_thread_info(task);
+ 
+-	if (lkl_cpu_get() < 0)
++	if (cpu_get_on(host_task_cpu(task)) < 0)
+ 		return;
+ 
+ 	switch_to_host_task(task);
+-	host_task_id--;
++	atomic_dec(&host_task_id);
+ 	ti->jb_on_dead = true;
+ 	set_ti_thread_flag(ti, TIF_SCHED_JB);
+ 	lkl_ops->jmp_buf_set(&ti->sched_jb, exit_task);
+@@ -219,13 +377,17 @@ static void del_host_task(void *arg)
+ 
+ static struct lkl_tls_key *task_key;
+ 
+-/* The exit system call run by exit_task_with_status(), protected by the CPU */
+-static long exit_no;
+-static long *exit_params;
++/* The exit system call run by exit_task_with_status(), on the host thread's stack */
++struct exit_call {
++	long no;
++	long *params;
++};
+ 
+ static void exit_task_with_status(void)
+ {
+-	run_syscall(exit_no, exit_params);
++	struct exit_call *call = current_thread_info()->jb_arg;
++
++	run_syscall(call->no, call->params);
+ }
+ 
+ /*
+@@ -238,11 +400,11 @@ static void exit_task_with_status(void)
+ static void exit_host_task(struct task_struct *task, long no, long *params)
+ {
+ 	struct thread_info *ti = task_thread_info(task);
++	struct exit_call call = { .no = no, .params = params };
+ 
+ 	lkl_ops->tls_set(task_key, NULL);
+-	host_task_id--;
+-	exit_no = no;
+-	exit_params = params;
++	atomic_dec(&host_task_id);
++	ti->jb_arg = &call;
+ 	ti->jb_on_dead = true;
+ 	set_ti_thread_flag(ti, TIF_SCHED_JB);
+ 	lkl_ops->jmp_buf_set(&ti->sched_jb, exit_task_with_status);
+@@ -285,7 +447,7 @@ static long get_signal_host_task(struct task_struct *task, long *params)
+ 	if (!call.done) {
+ 		/* the CPU now belongs to another task, so no lkl_cpu_put() */
+ 		lkl_ops->tls_set(task_key, NULL);
+-		host_task_id--;
++		atomic_dec(&host_task_id);
+ 		return -ESRCH;
+ 	}
+ 	clear_ti_thread_flag(ti, TIF_SCHED_JB);
+@@ -300,12 +462,14 @@ long lkl_syscall(long no, long *params)
+ 	struct task_struct *task = host0;
+ 	long ret;
+ 
+-	ret = lkl_cpu_get();
++	/* the system calls of a host task run on its CPU; new ones start on CPU 0 */
++	if (lkl_ops->tls_get)
++		task = lkl_ops->tls_get(task_key);
++	ret = cpu_get_on(task ? host_task_cpu(task) : 0);
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	if (lkl_ops->tls_get) {
+-		task = lkl_ops->tls_get(task_key);
+ 		if (!task) {
+ 			if (no == __NR_host_task_clone)
+ 				ret = clone_host_task(&task, params[0], params[1]);
+@@ -325,6 +489,8 @@ long lkl_syscall(long no, long *params)
+ 	}
+ 
+ 	switch_to_host_task(task);
++	host_task_maybe_go_home(task);
++	host_task_maybe_follow(task);
+ 
+ 	if ((no == __NR_exit || no == __NR_exit_group) && lkl_ops->tls_set &&
+ 	    task != host0) {
+@@ -354,7 +520,7 @@ long lkl_syscall(long no, long *params)
+ void wakeup_idle_host_task(void)
+ {
+ 	if (!need_resched() && idle_host_task)
+-		wake_up_process(idle_host_task);
++		wake_up_state(idle_host_task, TASK_NORMAL | TASK_LKL_OUTSIDE);
+ }
+ 
+ /*
+@@ -404,12 +570,17 @@ void release_thread(struct task_struct *dead_task)
+ 
+ 	run_rcu_callbacks();
+ 	if (single_task_running())
+-		wake_up_process(idle_host_task);
++		wake_up_state(idle_host_task, TASK_NORMAL | TASK_LKL_OUTSIDE);
+ }
+ 
+ bool is_idle_host_task(struct task_struct *task)
+ {
+-	return idle_host_task && task == idle_host_task;
++	int i;
++
++	for (i = 0; i < LKL_CPUS; i++)
++		if (idle_host_tasks[i] && task == idle_host_tasks[i])
++			return true;
++	return false;
+ }
+ 
+ /*
+@@ -463,18 +634,39 @@ void idle_host_task_exit_switch(struct task_struct *prev)
+ 	idle_host_task_run_here(prev, true);
+ }
+ 
+-static int idle_host_task_loop(void *unused)
++#ifdef CONFIG_SMP
++static void sched_set_idle_lkl(void)
+ {
++	struct sched_param p = { .sched_priority = 0 };
++
++	sched_setscheduler_nocheck(current, SCHED_IDLE, &p);
++}
++#endif
++
++static int idle_host_task_loop(void *arg)
++{
++	int cpu = (long)arg;
+ 	struct thread_info *ti = task_thread_info(current);
+ 
+ 	snprintf(current->comm, sizeof(current->comm), "idle_host_task");
+ 	set_thread_flag(TIF_HOST_THREAD);
+-	idle_host_task = current;
++#ifdef CONFIG_SMP
++	/* move to the CPU it serves */
++	set_cpus_allowed_ptr(current, cpumask_of(cpu));
++	/*
++	 * It is the current task of a free CPU, which the scheduler takes for
++	 * a running one: as SCHED_IDLE, any task put on the CPU from another
++	 * one preempts it (resched_curr(), so an IPI), as on an idle CPU.
++	 */
++	sched_set_idle_lkl();
++#endif
++	idle_host_tasks[cpu] = current;
+ 
+ 	for (;;) {
+ 		lkl_cpu_put();
+ 		lkl_ops->sem_down(ti->sched_sem);
+-		if (idle_host_task == NULL) {
++		lkl_resume_cpu(ti);
++		if (idle_host_tasks[cpu] == NULL) {
+ 			lkl_ops->thread_exit();
+ 			return 0;
+ 		}
+@@ -484,6 +676,16 @@ static int idle_host_task_loop(void *unused)
+ 
+ int syscalls_init(void)
+ {
++	int cpu;
++
++#ifdef CONFIG_SMP
++	/*
++	 * Host tasks run on CPU 0 for now, and the host thread that started
++	 * the kernel takes CPU 0 over when this one exits (lkl_run_init()).
++	 * Host tasks inherit the affinity of host0.
++	 */
++	set_cpus_allowed_ptr(current, cpumask_of(0));
++#endif
+ 	snprintf(current->comm, sizeof(current->comm), "host0");
+ 	set_thread_flag(TIF_HOST_THREAD);
+ 	host0 = current;
+@@ -514,10 +716,13 @@ int syscalls_init(void)
+ 			return -1;
+ 	}
+ 
+-	if (kernel_thread(idle_host_task_loop, NULL, NULL, CLONE_FLAGS) < 0) {
+-		if (lkl_ops->tls_free)
+-			lkl_ops->tls_free(task_key);
+-		return -1;
++	for_each_online_cpu(cpu) {
++		if (kernel_thread(idle_host_task_loop, (void *)(long)cpu, NULL,
++				  CLONE_FLAGS) < 0) {
++			if (lkl_ops->tls_free)
++				lkl_ops->tls_free(task_key);
++			return -1;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -525,10 +730,15 @@ int syscalls_init(void)
+ 
+ void syscalls_cleanup(void)
+ {
+-	if (idle_host_task) {
+-		struct thread_info *ti = task_thread_info(idle_host_task);
++	int i;
++
++	for (i = 0; i < LKL_CPUS; i++) {
++		struct thread_info *ti;
+ 
+-		idle_host_task = NULL;
++		if (!idle_host_tasks[i])
++			continue;
++		ti = task_thread_info(idle_host_tasks[i]);
++		idle_host_tasks[i] = NULL;
+ 		lkl_ops->sem_up(ti->sched_sem);
+ 		lkl_ops->thread_join(ti->tid);
+ 	}
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index e234f8b91..8ef7be052 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -27,6 +27,14 @@ static int init_ti(struct thread_info *ti)
+ 	ti->exec_file = NULL;
+ 	ti->exec_interp = NULL;
+ 	ti->exec_user_ns = NULL;
++#ifdef CONFIG_SMP
++	ti->cpu = 0;
++	ti->homed = false;
++	ti->followed_at = 0;
++	ti->home_cpu = 0;
++	ti->pp_cpu = -1;
++	ti->pp_count = 0;
++#endif
+ 
+ 	return 0;
+ }
+@@ -105,9 +113,11 @@ void arch_free_thread_stack(struct task_struct *tsk)
+ 	kfree(ti);
+ }
+ 
++#ifndef CONFIG_SMP
+ struct thread_info *_current_thread_info = &init_thread_union.thread_info;
+ /* current in modules */
+ EXPORT_SYMBOL(_current_thread_info);
++#endif
+ 
+ /*
+  * schedule() expects the return of this function to be the task that we
+@@ -118,8 +128,12 @@ EXPORT_SYMBOL(_current_thread_info);
+  * swapper -> init: saved prev on swapper stack is swapper
+  * init -> ksoftirqd0: saved prev on init stack is init
+  * ksoftirqd0 -> swapper: returned prev is swapper
++ *
++ * One per CPU: the last task switched away from on the CPU. A host thread that
++ * is switched in again returns the one of the CPU it then holds.
+  */
+-static struct task_struct *abs_prev = &init_task;
++static struct task_struct *abs_prevs[LKL_CPUS] = { [0] = &init_task };
++#define abs_prev abs_prevs[raw_smp_processor_id()]
+ 
+ struct task_struct *__switch_to(struct task_struct *prev,
+ 				struct task_struct *next)
+@@ -130,9 +144,12 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	struct lkl_jmp_buf _prev_jb;
+ 	bool jump = false;
+ 
+-	_current_thread_info = task_thread_info(next);
++	lkl_set_current_ti(task_thread_info(next));
+ 	_next->prev_sched = prev;
+ 	abs_prev = prev;
++#ifdef CONFIG_SMP
++	host_task_note_switch_in(next);
++#endif
+ 
+ 	BUG_ON(!_next->tid);
+ 
+@@ -145,6 +162,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	if (is_idle_task(prev) && !test_bit(TIF_SCHED_JB, &_prev_flags) &&
+ 	    idle_host_task_switch_in(next)) {
+ 		lkl_ops->sem_down(_prev->sched_sem);
++		lkl_resume_cpu(_prev);
+ 		return abs_prev;
+ 	}
+ 
+@@ -185,9 +203,12 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 
+ 	lkl_ops->sem_up(_next->sched_sem);
+ 	if (jump) {
++		/* the host thread goes back to host code without a CPU */
++		lkl_leave_cpu();
+ 		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
+ 	} else {
+ 		lkl_ops->sem_down(_prev->sched_sem);
++		lkl_resume_cpu(_prev);
+ 	}
+ 
+ 	if (_prev->dead) {
+@@ -221,7 +242,7 @@ static bool host_task_outside(struct task_struct *t)
+ /*
+  * The state of @t in /proc, as an index of the state names (0 is R, 1 is S),
+  * or -1 for the state the scheduler knows. A host task outside of the kernel
+- * waits for its host thread to enter the kernel again (TASK_IDLE), but the
++ * waits for its host thread to enter the kernel again (TASK_LKL_OUTSIDE), but the
+  * host thread runs or waits in the host meanwhile: ask the host.
+  */
+ int arch_task_state_index(struct task_struct *t)
+@@ -242,12 +263,16 @@ int arch_task_state_index(struct task_struct *t)
+  */
+ long arch_nr_running_outside(struct task_struct *curr)
+ {
+-	long n = lkl_cpu_waiters();
++	/* curr is the current task of the runqueue that is counted */
++	int cpu = curr ? task_cpu(curr) : 0;
++	long n = lkl_cpu_waiters(cpu);
+ 
+ 	if (curr && task_is_running(curr) &&
+ 	    (is_idle_host_task(curr) || host_task_outside(curr)))
+ 		n--;
+-	if (lkl_ops->task_nr_running)
++	/* the host counts for all CPUs: add it to the count of CPU 0 only */
++	if (lkl_ops->task_nr_running && (!IS_ENABLED(CONFIG_SMP) ||
++					 (curr && cpu == 0)))
+ 		n += lkl_ops->task_nr_running();
+ 	return n;
+ }
+@@ -268,9 +293,11 @@ void switch_to_host_task(struct task_struct *task)
+ 	if (current == task)
+ 		return;
+ 
+-	wake_up_process(task);
+-	thread_sched_jb();
++	wake_up_state(task, TASK_NORMAL | TASK_LKL_OUTSIDE);
++	while (thread_sched_jb())
++		;
+ 	lkl_ops->sem_down(task_thread_info(task)->sched_sem);
++	lkl_resume_cpu(task_thread_info(task));
+ 	schedule_tail(abs_prev);
+ }
+ 
+@@ -288,6 +315,7 @@ static void thread_bootstrap(void *_tba)
+ 	void *arg = tba->arg;
+ 
+ 	lkl_ops->sem_down(ti->sched_sem);
++	lkl_resume_cpu(ti);
+ 	kfree(tba);
+ 	if (ti->prev_sched)
+ 		schedule_tail(ti->prev_sched);
+@@ -307,6 +335,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
+ 		set_ti_thread_flag(ti, TIF_HOST_THREAD);
+ 		return 0;
+ 	}
++	/* the idle task of a secondary CPU gets its host thread in __cpu_up() */
++	if (args->idle)
++		return 0;
+ 
+ 	tba = kmalloc(sizeof(*tba), GFP_KERNEL);
+ 	if (!tba)
+@@ -351,7 +382,14 @@ void threads_cleanup(void)
+ 		if (t->pid != 1 && !test_ti_thread_flag(ti, TIF_HOST_THREAD))
+ 			WARN(!(t->flags & PF_KTHREAD),
+ 			     "non kernel thread task %s\n", t->comm);
+-		WARN(READ_ONCE(t->__state) == TASK_RUNNING,
++		/*
++		 * the idle_host_task of a free CPU (a kernel thread with
++		 * TIF_HOST_THREAD) stays its current task
++		 */
++		WARN(READ_ONCE(t->__state) == TASK_RUNNING &&
++		     !(IS_ENABLED(CONFIG_SMP) &&
++		       test_ti_thread_flag(ti, TIF_HOST_THREAD) &&
++		       (t->flags & PF_KTHREAD)),
+ 		     "thread %s still running while halting\n", t->comm);
+ 
+ 		kill_thread(ti);
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+index 7b3c7494a..fb444607b 100644
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -124,6 +124,75 @@ static struct clock_event_device clockevent = {
+ 	.set_state_shutdown	= clockevent_set_state_shutdown,
+ };
+ 
++#ifdef CONFIG_SMP
++/*
++ * The ticks of the secondary CPUs: a host timer per CPU, whose callback asks
++ * its CPU to run the tick (lkl_cpu_timer_fire()). The callback of a host timer
++ * takes no argument, hence one function per CPU.
++ */
++static struct clock_event_device cpu_ced[NR_CPUS];
++static void *cpu_timer[NR_CPUS];
++
++/* n is the CPU in octal digits: 0..7, 10..17, ... 70..77 */
++#define TFN(n) static void cpu_timer_fn_##n(void) { lkl_cpu_timer_fire(0##n); }
++#define TFN8(b) TFN(b##0) TFN(b##1) TFN(b##2) TFN(b##3) TFN(b##4) TFN(b##5) \
++		TFN(b##6) TFN(b##7)
++TFN8() TFN8(1) TFN8(2) TFN8(3) TFN8(4) TFN8(5) TFN8(6) TFN8(7)
++#define TFE(n) cpu_timer_fn_##n,
++#define TFE8(b) TFE(b##0) TFE(b##1) TFE(b##2) TFE(b##3) TFE(b##4) TFE(b##5) \
++		TFE(b##6) TFE(b##7)
++static void (*const cpu_timer_fns[64])(void) = {
++	TFE8() TFE8(1) TFE8(2) TFE8(3) TFE8(4) TFE8(5) TFE8(6) TFE8(7)
++};
++
++static int cpu_ced_shutdown(struct clock_event_device *evt)
++{
++	int cpu = evt - cpu_ced;
++
++	if (cpu_timer[cpu]) {
++		lkl_ops->timer_free(cpu_timer[cpu]);
++		cpu_timer[cpu] = NULL;
++	}
++	return 0;
++}
++
++static int cpu_ced_oneshot(struct clock_event_device *evt)
++{
++	int cpu = evt - cpu_ced;
++
++	cpu_timer[cpu] = lkl_ops->timer_alloc(cpu_timer_fns[cpu]);
++	return cpu_timer[cpu] ? 0 : -ENOMEM;
++}
++
++static int cpu_ced_next_event(unsigned long ns, struct clock_event_device *evt)
++{
++	return lkl_ops->timer_set_oneshot(cpu_timer[evt - cpu_ced], ns);
++}
++
++/* called on CPU @cpu as it comes up */
++void lkl_timer_init_cpu(int cpu)
++{
++	struct clock_event_device *ced = &cpu_ced[cpu];
++
++	ced->name = "lkl";
++	ced->features = CLOCK_EVT_FEAT_ONESHOT;
++	ced->set_state_oneshot = cpu_ced_oneshot;
++	ced->set_next_event = cpu_ced_next_event;
++	ced->set_state_shutdown = cpu_ced_shutdown;
++	ced->cpumask = cpumask_of(cpu);
++	clockevents_config_and_register(ced, NSEC_PER_SEC, 1, ULONG_MAX);
++}
++
++/* the tick of the CPU that the host thread holds (lkl_handle_ipis()) */
++void lkl_timer_tick(void)
++{
++	struct clock_event_device *ced = &cpu_ced[smp_processor_id()];
++
++	if (ced->event_handler)
++		ced->event_handler(ced);
++}
++#endif
++
+ void __init time_init(void)
+ {
+ 	int ret;
+@@ -145,6 +214,9 @@ void __init time_init(void)
+ 	if (ret)
+ 		pr_err("lkl: unable to register clocksource\n");
+ 
++#ifdef CONFIG_SMP
++	clockevent.cpumask = cpumask_of(smp_processor_id());
++#endif
+ 	clockevents_config_and_register(&clockevent, NSEC_PER_SEC, 1, ULONG_MAX);
+ 
+ 	boot_time = lkl_ops->time();
+diff --git a/arch/lkl/kernel/vmlinux.lds.S b/arch/lkl/kernel/vmlinux.lds.S
+index dd273c92f..260286e41 100644
+--- a/arch/lkl/kernel/vmlinux.lds.S
++++ b/arch/lkl/kernel/vmlinux.lds.S
+@@ -51,7 +51,20 @@ SECTIONS
+ 
+ 	__init_begin = .;
+ 	INIT_DATA_SECTION(16)
++#ifdef CONFIG_SMP
++	/*
++	 * The percpu allocator needs the static percpu area at a page boundary.
++	 * vmlinux is linked again with the application, which keeps only the
++	 * alignment of the section, not its address here.
++	 */
++	. = ALIGN(PAGE_SIZE);
++	.data..percpu : AT(ADDR(.data..percpu) - LOAD_OFFSET) ALIGN(PAGE_SIZE) {
++		__per_cpu_load = .;
++		PERCPU_INPUT(L1_CACHE_BYTES)
++	}
++#else
+ 	PERCPU_SECTION(L1_CACHE_BYTES)
++#endif
+ 	__init_end = .;
+ 
+ 	_sdata = .;
+diff --git a/arch/lkl/mm/oom.c b/arch/lkl/mm/oom.c
+index f90b3bd58..a09cc6e54 100644
+--- a/arch/lkl/mm/oom.c
++++ b/arch/lkl/mm/oom.c
+@@ -58,6 +58,9 @@ static void lkl_oom_drop_caches(struct work_struct *work)
+ 
+ static DECLARE_WORK(lkl_oom_work, lkl_oom_drop_caches);
+ 
++/* the allocations of several CPUs may get here at once: one drop at a time */
++static DEFINE_MUTEX(lkl_oom_lock);
++
+ static int lkl_oom_notify(struct notifier_block *nb, unsigned long unused,
+ 			  void *parm)
+ {
+@@ -65,21 +68,24 @@ static int lkl_oom_notify(struct notifier_block *nb, unsigned long unused,
+ 	static int drops;
+ 	unsigned long *freed = parm;
+ 
++	mutex_lock(&lkl_oom_lock);
+ 	if (time_after(jiffies, window + 10 * HZ)) {
+ 		window = jiffies;
+ 		drops = 0;
+ 	}
+ 	if (++drops > LKL_OOM_MAX_DROPS)
+-		return NOTIFY_OK;
++		goto out;
+ 
+ 	reinit_completion(&lkl_oom_done);
+ 	queue_work(lkl_oom_wq, &lkl_oom_work);
+ 	/* the worker may wait for a lock that the allocating task holds */
+ 	if (!wait_for_completion_timeout(&lkl_oom_done, HZ))
+-		return NOTIFY_OK;
++		goto out;
+ 	pr_warn_ratelimited("lkl: out of contiguous memory: dropped caches, %lu pages freed\n",
+ 			    READ_ONCE(lkl_oom_freed));
+ 	*freed += READ_ONCE(lkl_oom_freed);
++out:
++	mutex_unlock(&lkl_oom_lock);
+ 	return NOTIFY_OK;
+ }
+ 
+diff --git a/tools/lkl/tests/boot.c b/tools/lkl/tests/boot.c
+index fdbac6ee3..393f0d79c 100644
+--- a/tools/lkl/tests/boot.c
++++ b/tools/lkl/tests/boot.c
+@@ -1763,7 +1763,9 @@ static int lkl_test_start_kernel(void)
+ {
+ 	int ret;
+ 
+-	ret = lkl_start_kernel(CMD_LINE);
++	/* more parameters from the environment, e.g. lkl_cpus=2 */
++	ret = lkl_start_kernel(CMD_LINE "%s", getenv("LKL_BOOT_EXTRA") ?
++					      getenv("LKL_BOOT_EXTRA") : "");
+ 
+ 	boot_log = lkl_test_get_log();
+ 
+-- 
+2.53.0
+

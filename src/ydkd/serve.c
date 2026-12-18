@@ -66,6 +66,9 @@ struct opts {
 	 * コミットし、足りなければ max まで足す。省くと 256M と 4G)。--memory か ydk.conf の memory (前の書き方) は、
 	 * 書いていないほうの min と max を両方その値にする (前と同じく、起動の時にその大きさを全部取る) */
 	const char *memory_min, *memory_max, *memory;
+	/* --cpus か ydk.conf の cpus: LKL の CPU の数 (1〜8。省くと物理コアの半分で 1〜4。boot.c の boot_cpus_auto)。2 以上なら、ホストタスクは
+	 * プロセスやスレッドごとに CPU を割り当てられ、別の CPU のものと同時に syscall を進める (internal/smp-plan.md) */
+	const char *cpus;
 	/* --memory-return か ydk.conf の memory-return = true: LKL の空いたページの物理メモリを Windows に返し、区画に写した
 	 * ファイルを LKL のキャッシュから落とす (boot.c の mem_discard、patches/lkl/0038) */
 	int memory_return;
@@ -133,6 +136,8 @@ static int parse(int argc, char **argv, int ai, struct opts *o)
 			o->memory = argv[++ai];
 		else if (!strcmp(argv[ai], "--memory-min") && ai + 1 < argc)
 			o->memory_min = argv[++ai];
+		else if (!strcmp(argv[ai], "--cpus") && ai + 1 < argc)
+			o->cpus = argv[++ai];
 		else if (!strcmp(argv[ai], "--memory-return"))
 			o->memory_return = 1;
 		else if (!strcmp(argv[ai], "--file-cache") && ai + 1 < argc)
@@ -195,7 +200,10 @@ static void merge_conf(struct opts *o)
 {
 	static char img[MAX_PATH], log[MAX_PATH], boot[4096], disks[MAX_LIST][MAX_PATH + 256], pipes[MAX_LIST][512];
 	static char sys[MAX_PATH], envs[MAX_LIST][1024], memmin[64], memmax[64], mem[64], fcache[MAX_PATH], upper[MAX_PATH];
+	static char cpus[16];
 	const char *s = o->name;
+	if (!o->cpus && ydkconf_get(s, "cpus", cpus, sizeof cpus) && cpus[0])
+		o->cpus = cpus;
 	if (!o->memory_return)
 		o->memory_return = ydkconf_bool(s, "memory-return", 0);
 	if (!o->file_cache && ydkconf_path(s, "file-cache", fcache, sizeof fcache, 0))
@@ -446,6 +454,15 @@ static int apply(const struct opts *o)
 	}
 	boot_set_memory_mb(minmb, maxmb);
 	boot_set_memory_return(o->memory_return);
+	if (o->cpus) {
+		char *end;
+		unsigned long n = strtoul(o->cpus, &end, 10);
+		if (end == o->cpus || *end || n < 1 || n > 8) {
+			fprintf(stderr, "ydkd: cpus は 1〜8 の数で書いてください: %s\n", o->cpus);
+			return -1;
+		}
+		boot_set_cpus((unsigned)n);
+	}
 	if (o->file_cache && !o->kernel) {
 		/* 写しは LKL の中のファイルの中身 (root だけが読めるものも) なので、hostfs から見せない。置き場が無いか
 		 * ディレクトリでなければ起動しない (気づかないうちにページファイルの写しに戻らないように) */
@@ -618,6 +635,8 @@ static int split_serve(struct opts *o)
 		ARG("--memory"), ARG(o->memory);
 	if (o->memory_return)
 		ARG("--memory-return");
+	if (o->cpus)
+		ARG("--cpus"), ARG(o->cpus);
 	for (int i = 0; i < o->nenvs; i++)
 		ARG("--env"), ARG(o->envs[i]);
 	for (int i = 0; i < o->npipes; i++)
@@ -855,7 +874,7 @@ int serve_command(int argc, char **argv)
 			fprintf(stderr, "使い方: ydkd serve [-v|-vv] [--name 名前] [--boot コマンド] [--log ファイル] [--net] [--no-gpu] [--native-gpu] [--kvm] [--interop [--no-interop-path]] [--no-open] "
 					"[--no-sandbox] [--split | --no-split] [--system system.img | --no-system] [--no-audio] [--env 名前=値]... "
 					"[--disk イメージ:マウント先[:ro]]... [--pipe 名前=unixソケット]... [--memory-min 大きさ] [--memory-max 大きさ] "
-					"[--memory-return] [--file-cache ディレクトリ] [--upper ディスク [--upper-direct パス...] | --no-upper] [rootfs.img]\n"
+					"[--memory-return] [--cpus 数] [--file-cache ディレクトリ] [--upper ディスク [--upper-direct パス...] | --no-upper] [rootfs.img]\n"
 					"  (指定しなかったものは %s の [名前] から)\n", ydkconf_file());
 			return 2;
 		}

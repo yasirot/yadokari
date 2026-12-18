@@ -423,6 +423,59 @@ void boot_set_memory_mb(unsigned min_mb, unsigned max_mb)
 	memory_max_mb = max_mb;
 }
 
+/*
+ * LKL の CPU の数 (boot_set_cpus)。Windows の論理プロセッサの数より多くはしない (CPU ごとにホストのスレッドが回る)。
+ * 0 は決めていない (boot_cpus_auto)
+ */
+static unsigned lkl_cpus;
+
+void boot_set_cpus(unsigned n)
+{
+	DWORD host = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+	if (host && n > host) {
+		lkr_log("cpus = %u は Windows の論理プロセッサの数 (%lu) より多いので、%lu にします", n, host, host);
+		n = host;
+	}
+	lkl_cpus = n ? n : 1;
+}
+
+/*
+ * cpus を書いていないとき: ydkd が使える物理コアの数の半分 (1〜BOOT_CPUS_AUTO_MAX)。LKL の CPU はカーネルのコードを同時に
+ * 動かせるスレッドの数で、Linux のプログラムのユーザー空間はそれとは別に Windows の CPU の上で走る。半分をカーネルに、
+ * 残りをユーザー空間と ydkd に回す。ハイパースレッドの 2 つ目は数えない (同じコアではカーネルのコードがあまり伸びない)
+ */
+#define BOOT_CPUS_AUTO_MAX 4
+
+static unsigned boot_cpus_auto(void)
+{
+	DWORD_PTR pmask = 0, smask = 0;
+	if (!GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask))
+		pmask = 0;
+	DWORD len = 0;
+	GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+	SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *buf = len ? malloc(len) : NULL;
+	unsigned cores = 0, all = 0;
+	if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore, buf, &len)) {
+		for (DWORD off = 0; off < len;) {
+			SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (void *)((char *)buf + off);
+			all++;
+			/* プロセスの集合は 1 つのグループの中のマスク (グループをまたぐときは全部を数える) */
+			if (e->Processor.GroupMask[0].Group == 0 && (e->Processor.GroupMask[0].Mask & pmask))
+				cores++;
+			off += e->Size;
+		}
+	}
+	free(buf);
+	if (!cores)
+		cores = all;
+	unsigned n = cores / 2;
+	if (n < 1)
+		n = 1;
+	if (n > BOOT_CPUS_AUTO_MAX)
+		n = BOOT_CPUS_AUTO_MAX;
+	return n;
+}
+
 static void memory_defaults(void)
 {
 	if (!memory_max_mb) {
@@ -1124,8 +1177,20 @@ int boot_kernel(const char *imgpath, int verbose)
 	/* fs.pipe-max-size は 2MB (Linux の既定は 1MB)。ydkd は /dev/fuse の読み書きをパイプの splice に置き換える
 	 * (server.c の fuse_rw) が、libfuse3 の要求は「見出し + 1MB」で、一般ユーザーは pipe-max-size より大きなパイプを
 	 * 作れない。1MB のままだと sshfs が「fuse: reading device: Invalid argument」で止まった */
-	snprintf(kargs, sizeof kargs, "mem=%uM mem_min=%uM loglevel=%d sysctl.fs.pipe-max-size=2097152%s%s", memory_max_mb,
-		 memory_min_mb, verbose ? 7 : 3, extra ? " " : "", extra ? extra : "");
+	/* lkl_cpus= はカーネルが SMP でビルドされているときだけ効く (patches/lkl の SMP のパッチ) */
+	char cpus[64] = "";
+	if (!lkl_cpus) {
+		lkl_cpus = boot_cpus_auto();
+		lkr_log("LKL の CPU を %u 個にします (物理コアの半分。.ydk.conf の cpus で変えられます)", lkl_cpus);
+	}
+	/*
+	 * CPU が複数だと RCU は tree RCU の普通の猶予期間で、synchronize_rcu() が 1 回約 40ms 待った (CPU 1 つでは
+	 * すぐ返る)。急ぎの形 (IPI で全部の CPU に静止状態を聞く) にすると 0.1ms ほど
+	 */
+	if (lkl_cpus > 1)
+		snprintf(cpus, sizeof cpus, " lkl_cpus=%u rcupdate.rcu_expedited=1", lkl_cpus);
+	snprintf(kargs, sizeof kargs, "mem=%uM mem_min=%uM loglevel=%d sysctl.fs.pipe-max-size=2097152%s%s%s", memory_max_mb,
+		 memory_min_mb, verbose ? 7 : 3, cpus, extra ? " " : "", extra ? extra : "");
 	if (lkl_start_kernel(kargs) < 0) {
 		lkr_log("カーネルの起動に失敗しました");
 		return -1;

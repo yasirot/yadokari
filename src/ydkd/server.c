@@ -601,6 +601,12 @@ static void server_free(struct server *s)
  * 書くときは触れないページとしてコミットしてから書く (ydkproc が次に触ったときに覚えた保護に直す)。Linux の
  * ptrace (FOLL_FORCE) は PROT_NONE の写像も読み書きできるので、予約だけの PROT_NONE の写像も同じに扱う
  */
+/*
+ * ptrace の書き込みでページの保護を変えて戻す間は 1 つずつ。LKL の CPU が複数だと、2 つのトレーサーが同じページに同時に
+ * 書きうる。間に入ると、変えた後の保護を元の保護として戻してしまう
+ */
+static SRWLOCK protect_lock = SRWLOCK_INIT;
+
 static SIZE_T access_pages(HANDLE h, unsigned long long addr, unsigned char *buf, unsigned long long len, int write)
 {
 	SIZE_T done = 0;
@@ -617,11 +623,15 @@ static SIZE_T access_pages(HANDLE h, unsigned long long addr, unsigned char *buf
 				break;
 			if (write) {
 				DWORD old;
-				if (!VirtualAllocEx(h, (void *)pg, 0x1000, MEM_COMMIT, PAGE_NOACCESS))
+				AcquireSRWLockExclusive(&protect_lock);
+				if (!VirtualAllocEx(h, (void *)pg, 0x1000, MEM_COMMIT, PAGE_NOACCESS)) {
+					ReleaseSRWLockExclusive(&protect_lock);
 					break;
+				}
 				ok = VirtualProtectEx(h, (void *)pg, 0x1000, PAGE_READWRITE, &old) &&
 				     WriteProcessMemory(h, (void *)a, buf + done, n, &k);
 				VirtualProtectEx(h, (void *)pg, 0x1000, PAGE_NOACCESS, &old);
+				ReleaseSRWLockExclusive(&protect_lock);
 				if (!ok)
 					break;
 			} else {
@@ -670,12 +680,14 @@ static int ptrace_access(int pid, unsigned long long addr, void *buf, unsigned l
 			 * ライブラリ。runtime/shm.c の shm_mmap_private) は書けるようにできないので、書き込み時コピーにする (その
 			 * ページだけがトレースされるプロセスの私有になる) */
 			DWORD old;
+			AcquireSRWLockExclusive(&protect_lock);
 			if (VirtualProtectEx(h, (void *)addr, len, PAGE_EXECUTE_READWRITE, &old) ||
 			    VirtualProtectEx(h, (void *)addr, len, PAGE_EXECUTE_WRITECOPY, &old)) {
 				ok = WriteProcessMemory(h, (void *)addr, buf, len, &n);
 				VirtualProtectEx(h, (void *)addr, len, old, &old);
 				FlushInstructionCache(h, (void *)addr, len);
 			}
+			ReleaseSRWLockExclusive(&protect_lock);
 		}
 	} else {
 		ok = ReadProcessMemory(h, (void *)addr, buf, len, &n);
@@ -770,16 +782,16 @@ static int task_state(int pid)
 /*
  * LKL は idle に入って tick を止めるたびにも負荷を数え直すので (calc_load_nohz_start)、パイプで往復するような眠っては
  * 起きる syscall のたびに呼ばれる。負荷は 5 秒ごとの値なので、GetTickCount64 の刻み (約 16ms) の間は前の数を返す
- * (全部のスロットを見ていたときは、パイプの往復が 8.5µs から 9.1µs になった)。LKL の CPU を持って呼ばれるので、
- * ほかと同時には呼ばれない
+ * (全部のスロットを見ていたときは、パイプの往復が 8.5µs から 9.1µs になった)。LKL の CPU が複数だと同時に呼ばれる
+ * ので、時刻と数を 1 つの 64 ビットの値にまとめて読み書きする (上位 48 ビットに時刻、下位 16 ビットに数)
  */
 static int task_nr_running(void)
 {
-	static ULONGLONG at;
-	static int cached;
+	static unsigned long long packed;
 	ULONGLONG now = GetTickCount64();
-	if (now == at)
-		return cached;
+	unsigned long long p = __atomic_load_n(&packed, __ATOMIC_RELAXED);
+	if (p >> 16 == (now & 0xffffffffffffull))
+		return (int)(p & 0xffff);
 	int n = 0;
 	AcquireSRWLockShared(&slot_lock);
 	for (unsigned i = 0; i < slot_lim; i++) {
@@ -789,8 +801,9 @@ static int task_nr_running(void)
 			n++;
 	}
 	ReleaseSRWLockShared(&slot_lock);
-	at = now;
-	cached = n;
+	if (n > 0xffff)
+		n = 0xffff;
+	__atomic_store_n(&packed, ((now & 0xffffffffffffull) << 16) | (unsigned)n, __ATOMIC_RELAXED);
 	return n;
 }
 

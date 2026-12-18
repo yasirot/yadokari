@@ -2,7 +2,7 @@
  * hostfs のホスト側 (patches/lkl/0007): Windows のドライブを /mnt/c などに見せる。
  *
  * カーネル側は UML の hostfs (fs/hostfs) をそのまま使い、ホストの操作 (struct lkl_hostfs_ops) をここで
- * Win32 API で実装する。操作は LKL の CPU を持ったまま呼ばれる (同時には1つ)。
+ * Win32 API で実装する。操作は LKL の CPU を持ったまま呼ばれる (LKL の CPU が複数なら同時にも呼ばれる)。
  *
  * - パス: hostfs は「マウント時のホストのディレクトリ + マウントの中のパス」を '/' でつないで渡す
  *   (先頭に '/' が付き、つなぎ目は '//' になる。例 "/C://Users/x")。"\\?\C:\Users\x" に直す
@@ -302,8 +302,21 @@ static unsigned long long *fdend; /* この fd で知っているファイルの
 static WCHAR **fdpath;            /* 読むだけの再利用候補のパス (NULL ならキャッシュしない) */
 static struct lkl_hostfs_stat *fdst;
 static unsigned char *fdhas_st;
+static unsigned long *fdgen; /* fdpath を決めたときの cache_gen (h_close でキャッシュに戻せるか) */
 static int nfds;
 static SRWLOCK fd_lock = SRWLOCK_INIT;
+
+/*
+ * h_replace で置き換えた古いハンドル。LKL の CPU が複数だと、ほかの CPU がまだ fd_get で写したそのハンドルで読み書きして
+ * いるかもしれない (カーネルの hostfs は読み書きで i ノードのロックを取らない)。すぐ閉じると、使い回されたハンドルの値で
+ * 別のファイルを読み書きしうるので、その fd を閉じるとき (h_close。もう誰も使わない) まで残す。fd_lock で守る
+ */
+struct fd_retired {
+	int fd;
+	HANDLE h;
+	struct fd_retired *next;
+};
+static struct fd_retired *fd_retired;
 
 /*
  * 読むだけのハンドルの短いキャッシュ (最大 32 個・TTL 250ms)。同じファイルを短時間に何度も
@@ -333,6 +346,26 @@ static SRWLOCK ro_lock = SRWLOCK_INIT;
 
 static int stat_handle(HANDLE h, struct lkl_hostfs_stat *st, int meta);
 static void apply_owner(struct lkl_hostfs_stat *st, int owner);
+
+/*
+ * 2 つのキャッシュ (上の読むだけのハンドルと、下のディレクトリ一覧) の世代。書き換える操作は、始める前 (cache_change_begin)
+ * と終えた後 (cache_change_end) に進め、その間は cache_busy を立てる。キャッシュに入れる側は、元の情報を読む前に世代を
+ * 覚え (cache_gen_now)、入れるときにキャッシュのロックの下で変わっていないかを見る (cache_still)。LKL の CPU が複数だと、
+ * ほかの CPU が書き換える前に読んだ古い情報を、書き換えの後にキャッシュに入れ直しうる。読むだけの fd を閉じるときに戻す stat
+ * も、開いた後に別の fd で書いていれば古いので入れない
+ */
+static unsigned long cache_gen;
+static long cache_busy;
+
+static unsigned long cache_gen_now(void)
+{
+	return __atomic_load_n(&cache_gen, __ATOMIC_SEQ_CST);
+}
+
+static int cache_still(unsigned long g)
+{
+	return !__atomic_load_n(&cache_busy, __ATOMIC_SEQ_CST) && __atomic_load_n(&cache_gen, __ATOMIC_SEQ_CST) == g;
+}
 
 /*
  * ディレクトリ一覧の短い負キャッシュ (最大 32 ディレクトリ・各最大 128 項目・TTL 250ms)。
@@ -390,9 +423,13 @@ static void dir_ent_clear(struct dir_ent *e)
 	e->dlen = 0;
 }
 
+/*
+ * 入っていなければロックを取らない。入れる側は、先に数 (dir_cached / ro_cached) を立ててから cache_still を見るので、
+ * cache_change_begin が世代を進めた後にここで 0 を読めば、入れる側は必ず世代の変化を見て入れるのをやめる
+ */
 static void dir_cache_flush(void)
 {
-	if (!__atomic_load_n(&dir_cached, __ATOMIC_ACQUIRE))
+	if (!__atomic_load_n(&dir_cached, __ATOMIC_SEQ_CST))
 		return;
 	AcquireSRWLockExclusive(&dir_lock);
 	for (int i = 0; i < DIR_CACHE_MAX; i++)
@@ -470,6 +507,7 @@ static void dir_cache_populate(const WCHAR *w, size_t wlen)
 	int nlen;
 	if (!split_parent_name(w, wlen, &dlen, &name, &nlen) || dlen + 3 >= DIR_CACHE_PATH_MAX)
 		return;
+	unsigned long gen = cache_gen_now();
 	WCHAR pat[DIR_CACHE_PATH_MAX];
 	memcpy(pat, w, dlen * sizeof(WCHAR));
 	pat[dlen] = L'\\';
@@ -514,6 +552,15 @@ static void dir_cache_populate(const WCHAR *w, size_t wlen)
 		return;
 	}
 	AcquireSRWLockExclusive(&dir_lock);
+	__atomic_store_n(&dir_cached, dir_count + 1, __ATOMIC_SEQ_CST); /* 上の dir_cache_flush */
+	if (!cache_still(gen)) {
+		__atomic_store_n(&dir_cached, dir_count, __ATOMIC_RELEASE);
+		ReleaseSRWLockExclusive(&dir_lock);
+		for (int i = 0; i < n; i++)
+			free(names[i].s);
+		free(names);
+		return;
+	}
 	ULONGLONG now = GetTickCount64();
 	int slot = -1, oldest = 0;
 	for (int i = 0; i < DIR_CACHE_MAX; i++) {
@@ -552,7 +599,7 @@ static void dir_cache_populate(const WCHAR *w, size_t wlen)
 
 static void ro_cache_flush(void)
 {
-	if (!__atomic_load_n(&ro_cached, __ATOMIC_ACQUIRE))
+	if (!__atomic_load_n(&ro_cached, __ATOMIC_SEQ_CST))
 		return;
 	AcquireSRWLockExclusive(&ro_lock);
 	for (int i = 0; i < RO_CACHE_MAX; i++) {
@@ -566,6 +613,22 @@ static void ro_cache_flush(void)
 	ro_count = 0;
 	__atomic_store_n(&ro_cached, 0, __ATOMIC_RELEASE);
 	ReleaseSRWLockExclusive(&ro_lock);
+}
+
+/* 書き換える操作の前後 (上の cache_gen)。dir: ディレクトリ一覧も (名前を増やしたり減らしたりする操作) */
+static void cache_change_begin(int dir)
+{
+	__atomic_add_fetch(&cache_busy, 1, __ATOMIC_SEQ_CST);
+	__atomic_add_fetch(&cache_gen, 1, __ATOMIC_SEQ_CST);
+	ro_cache_flush();
+	if (dir)
+		dir_cache_flush();
+}
+
+static void cache_change_end(void)
+{
+	__atomic_add_fetch(&cache_gen, 1, __ATOMIC_SEQ_CST);
+	__atomic_sub_fetch(&cache_busy, 1, __ATOMIC_SEQ_CST);
 }
 
 static HANDLE ro_cache_take(const WCHAR *wp, size_t plen, int *owner, struct lkl_hostfs_stat *st_out, int *has_st_out)
@@ -606,13 +669,21 @@ static HANDLE ro_cache_take(const WCHAR *wp, size_t plen, int *owner, struct lkl
 	return hit;
 }
 
-static void ro_cache_put(const WCHAR *wp, size_t plen, HANDLE h, int owner, const struct lkl_hostfs_stat *st, int has_st)
+static void ro_cache_put(const WCHAR *wp, size_t plen, HANDLE h, int owner, const struct lkl_hostfs_stat *st, int has_st,
+			 unsigned long gen)
 {
 	if (plen == 0 || plen >= RO_CACHE_PATH_MAX) {
 		CloseHandle(h);
 		return;
 	}
 	AcquireSRWLockExclusive(&ro_lock);
+	__atomic_store_n(&ro_cached, ro_count + 1, __ATOMIC_SEQ_CST); /* dir_cache_flush の上 */
+	if (!cache_still(gen)) {
+		__atomic_store_n(&ro_cached, ro_count, __ATOMIC_RELEASE);
+		ReleaseSRWLockExclusive(&ro_lock);
+		CloseHandle(h);
+		return;
+	}
 	ULONGLONG now = GetTickCount64();
 	int slot = -1;
 	int oldest = 0;
@@ -719,7 +790,12 @@ static int fd_new(HANDLE h, int meta)
 		if (e)
 			fdst = e;
 		unsigned char *f = e ? realloc(fdhas_st, n) : NULL;
-		if (!f) {
+		if (f)
+			fdhas_st = f;
+		unsigned long *g = f ? realloc(fdgen, n * sizeof *g) : NULL;
+		if (g)
+			fdgen = g;
+		if (!g) {
 			ReleaseSRWLockExclusive(&fd_lock);
 			CloseHandle(h);
 			return -LX_ENOMEM;
@@ -728,7 +804,6 @@ static int fd_new(HANDLE h, int meta)
 		memset(b + nfds, 0, n - nfds);
 		memset(d + nfds, 0, (n - nfds) * sizeof *d);
 		memset(f + nfds, 0, n - nfds);
-		fdhas_st = f;
 		nfds = n;
 	}
 	fds[i] = h;
@@ -740,7 +815,8 @@ static int fd_new(HANDLE h, int meta)
 	return i;
 }
 
-static void fd_set_ro(int fd, const WCHAR *wp, size_t plen, const struct lkl_hostfs_stat *st, int has_st)
+static void fd_set_ro(int fd, const WCHAR *wp, size_t plen, const struct lkl_hostfs_stat *st, int has_st,
+		      unsigned long gen)
 {
 	if (plen == 0 || plen >= RO_CACHE_PATH_MAX)
 		return;
@@ -752,6 +828,7 @@ static void fd_set_ro(int fd, const WCHAR *wp, size_t plen, const struct lkl_hos
 	if (fd >= 0 && fd < nfds && fds[fd]) {
 		free(fdpath[fd]);
 		fdpath[fd] = cp;
+		fdgen[fd] = gen;
 		fdhas_st[fd] = (unsigned char)(has_st != 0);
 		if (has_st && st)
 			fdst[fd] = *st;
@@ -1123,8 +1200,8 @@ void hostfs_rule_w(const WCHAR *win, int pol, int owner, int partial)
 		nhrules++;
 	}
 	ReleaseSRWLockExclusive(&hrule_lock);
-	ro_cache_flush();
-	dir_cache_flush();
+	cache_change_begin(1);
+	cache_change_end();
 }
 
 void hostfs_rule(const char *win, int pol, int owner, int partial)
@@ -1161,8 +1238,8 @@ int hostfs_share(const char *win, int ro)
 	shares[nshares].ro = ro;
 	nshares++;
 	ReleaseSRWLockExclusive(&hrule_lock);
-	ro_cache_flush();
-	dir_cache_flush();
+	cache_change_begin(1);
+	cache_change_end();
 	return 0;
 }
 
@@ -1731,9 +1808,13 @@ static int h_open(const char *path, int r, int w, int append)
 	int meta = is_meta(wp);
 	if (!meta && share_denied(wp))
 		return -LX_EACCES;
-	if (w)
-		ro_cache_flush();
+	if (w) {
+		/* 書くために開くのは書き換えの始まり (書くのは h_write)。ここで消すのは、写したハンドルを使い回させないため */
+		cache_change_begin(0);
+		cache_change_end();
+	}
 	size_t plen = wcslen(wp);
+	unsigned long gen = cache_gen_now();
 	if (r && !w && !append && !meta) {
 		int owner = HOSTFS_OWNER_USER, hst = 0;
 		struct lkl_hostfs_stat st;
@@ -1741,7 +1822,7 @@ static int h_open(const char *path, int r, int w, int append)
 		if (ch) {
 			int fd = fd_new(ch, meta | owner << 1);
 			if (fd >= 0)
-				fd_set_ro(fd, wp, plen, &st, hst);
+				fd_set_ro(fd, wp, plen, &st, hst, gen);
 			return fd;
 		}
 	}
@@ -1758,18 +1839,16 @@ static int h_open(const char *path, int r, int w, int append)
 	}
 	int fd = fd_new(h, meta | owner << 1);
 	if (fd >= 0 && r && !w && !append && !meta && exact)
-		fd_set_ro(fd, wp, plen, NULL, 0);
+		fd_set_ro(fd, wp, plen, NULL, 0, gen);
 	return fd;
 }
 
-static int h_create(const char *path, int mode)
+static int h_create_1(const char *path, int mode)
 {
 	if (hostfs_broker) {
 		long long a[1] = {mode};
 		return r_open(HF_CREATE, path, a, 1);
 	}
-	ro_cache_flush();
-	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -1799,18 +1878,40 @@ static int h_create(const char *path, int mode)
 	return fd_new(h, meta | owner << 1);
 }
 
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_create(const char *path, int mode)
+{
+	cache_change_begin(1);
+	int r = h_create_1(path, mode);
+	cache_change_end();
+	return r;
+}
+
 static void h_close(int fd)
 {
 	HANDLE h = NULL;
 	WCHAR *p = NULL;
 	int fl = 0, hst = 0;
+	unsigned long gen = 0;
 	struct lkl_hostfs_stat st;
+	struct fd_retired *old = NULL;
 	AcquireSRWLockExclusive(&fd_lock);
+	for (struct fd_retired **pp = &fd_retired; *pp;) {
+		struct fd_retired *r = *pp;
+		if (r->fd == fd) {
+			*pp = r->next;
+			r->next = old;
+			old = r;
+		} else {
+			pp = &r->next;
+		}
+	}
 	if (fd >= 0 && fd < nfds && fds[fd]) {
 		h = fds[fd];
 		fl = fdmeta[fd];
 		p = fdpath[fd];
 		hst = fdhas_st[fd];
+		gen = fdgen[fd];
 		if (hst)
 			st = fdst[fd];
 		fds[fd] = NULL;
@@ -1818,9 +1919,15 @@ static void h_close(int fd)
 		fdhas_st[fd] = 0;
 	}
 	ReleaseSRWLockExclusive(&fd_lock);
+	while (old) {
+		struct fd_retired *n = old->next;
+		CloseHandle(old->h);
+		free(old);
+		old = n;
+	}
 	if (h) {
 		if (p)
-			ro_cache_put(p, wcslen(p), h, (fl >> 1) & 3, &st, hst);
+			ro_cache_put(p, wcslen(p), h, (fl >> 1) & 3, &st, hst, gen);
 		else
 			CloseHandle(h);
 	}
@@ -1856,8 +1963,16 @@ static int h_replace(int newfd, int fd)
 	if (!DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(), &dup, 0, FALSE,
 			     DUPLICATE_SAME_ACCESS))
 		return LASTERR();
+	struct fd_retired *r = malloc(sizeof *r);
 	AcquireSRWLockExclusive(&fd_lock);
-	CloseHandle(fds[fd]);
+	if (r) {
+		r->fd = fd;
+		r->h = fds[fd];
+		r->next = fd_retired;
+		fd_retired = r;
+	} else {
+		CloseHandle(fds[fd]);
+	}
 	free(fdpath[fd]);
 	fds[fd] = dup;
 	fdmeta[fd] = fdmeta[newfd];
@@ -1890,9 +2005,8 @@ static int h_read(int fd, unsigned long long *off, char *buf, int len)
 	return n;
 }
 
-static int h_write(int fd, unsigned long long *off, const char *buf, int len)
+static int h_write_1(int fd, unsigned long long *off, const char *buf, int len)
 {
-	ro_cache_flush();
 	HANDLE h = fd_get(fd);
 	if (!h)
 		return -LX_EBADF;
@@ -1911,6 +2025,15 @@ static int h_write(int fd, unsigned long long *off, const char *buf, int len)
 	if (*off > end)
 		fd_set_end(fd, *off);
 	return n;
+}
+
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_write(int fd, unsigned long long *off, const char *buf, int len)
+{
+	cache_change_begin(0);
+	int r = h_write_1(fd, off, buf, len);
+	cache_change_end();
+	return r;
 }
 
 static int h_fsync(int fd, int datasync)
@@ -2113,11 +2236,10 @@ static int times_on_handle(HANDLE h, const struct lkl_hostfs_iattr *a)
 	return 1;
 }
 
-static int h_setattr(const char *path, struct lkl_hostfs_iattr *a, int fd)
+static int h_setattr_1(const char *path, struct lkl_hostfs_iattr *a, int fd)
 {
 	if (hostfs_broker)
 		return r_setattr(path, a, fd);
-	ro_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -2188,13 +2310,20 @@ static int h_setattr(const char *path, struct lkl_hostfs_iattr *a, int fd)
 	return 0;
 }
 
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_setattr(const char *path, struct lkl_hostfs_iattr *a, int fd)
+{
+	cache_change_begin(0);
+	int r = h_setattr_1(path, a, fd);
+	cache_change_end();
+	return r;
+}
+
 /* --- シンボリックリンク ----------------------------------------------------------- */
-static int h_symlink(const char *path, const char *target)
+static int h_symlink_1(const char *path, const char *target)
 {
 	if (hostfs_broker)
 		return (int)hf_call(HF_SYMLINK, NULL, 0, path, target, NULL, 0, NULL, 0, NULL, NULL);
-	ro_cache_flush();
-	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -2230,6 +2359,15 @@ static int h_symlink(const char *path, const char *target)
 	}
 	CloseHandle(h);
 	return e;
+}
+
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_symlink(const char *path, const char *target)
+{
+	cache_change_begin(1);
+	int r = h_symlink_1(path, target);
+	cache_change_end();
+	return r;
 }
 
 static int h_readlink(const char *path, char *buf, int size)
@@ -2310,36 +2448,48 @@ static int delete_path(const WCHAR *wp, int dir)
 	return e;
 }
 
-static int h_unlink(const char *path)
+static int h_unlink_1(const char *path)
 {
 	if (hostfs_broker)
 		return (int)hf_call(HF_UNLINK, NULL, 0, path, NULL, NULL, 0, NULL, 0, NULL, NULL);
-	ro_cache_flush();
-	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	return e < 0 ? e : delete_path(wp, 0);
 }
 
-static int h_rmdir(const char *path)
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_unlink(const char *path)
+{
+	cache_change_begin(1);
+	int r = h_unlink_1(path);
+	cache_change_end();
+	return r;
+}
+
+static int h_rmdir_1(const char *path)
 {
 	if (hostfs_broker)
 		return (int)hf_call(HF_RMDIR, NULL, 0, path, NULL, NULL, 0, NULL, 0, NULL, NULL);
-	ro_cache_flush();
-	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	return e < 0 ? e : delete_path(wp, 1);
 }
 
-static int h_mkdir(const char *path, int mode)
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_rmdir(const char *path)
+{
+	cache_change_begin(1);
+	int r = h_rmdir_1(path);
+	cache_change_end();
+	return r;
+}
+
+static int h_mkdir_1(const char *path, int mode)
 {
 	if (hostfs_broker) {
 		long long a[1] = {mode};
 		return (int)hf_call(HF_MKDIR, a, 1, path, NULL, NULL, 0, NULL, 0, NULL, NULL);
 	}
-	ro_cache_flush();
-	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -2353,15 +2503,22 @@ static int h_mkdir(const char *path, int mode)
 	return 0;
 }
 
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_mkdir(const char *path, int mode)
+{
+	cache_change_begin(1);
+	int r = h_mkdir_1(path, mode);
+	cache_change_end();
+	return r;
+}
+
 /* mknod: メタデータの下だけ。中身の無いファイルを作り、種類とデバイス番号を拡張属性に書く */
-static int h_mknod(const char *path, int mode, unsigned int major, unsigned int minor)
+static int h_mknod_1(const char *path, int mode, unsigned int major, unsigned int minor)
 {
 	if (hostfs_broker) {
 		long long a[3] = {mode, major, minor};
 		return (int)hf_call(HF_MKNOD, a, 3, path, NULL, NULL, 0, NULL, 0, NULL, NULL);
 	}
-	ro_cache_flush();
-	dir_cache_flush();
 	WCHAR wp[WPATH_MAX];
 	int e = wpath(path, wp);
 	if (e < 0)
@@ -2376,12 +2533,19 @@ static int h_mknod(const char *path, int mode, unsigned int major, unsigned int 
 	return 0;
 }
 
-static int h_link(const char *existing, const char *path)
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_mknod(const char *path, int mode, unsigned int major, unsigned int minor)
+{
+	cache_change_begin(1);
+	int r = h_mknod_1(path, mode, major, minor);
+	cache_change_end();
+	return r;
+}
+
+static int h_link_1(const char *existing, const char *path)
 {
 	if (hostfs_broker)
 		return (int)hf_call(HF_LINK, NULL, 0, existing, path, NULL, 0, NULL, 0, NULL, NULL);
-	ro_cache_flush();
-	dir_cache_flush();
 	WCHAR wo[WPATH_MAX], wn[WPATH_MAX];
 	int e = wpath(existing, wo);
 	if (e == 0)
@@ -2395,7 +2559,16 @@ static int h_link(const char *existing, const char *path)
 	return CreateHardLinkW(wn, wo, NULL) ? 0 : LASTERR();
 }
 
-static int h_rename(const char *from, const char *to, unsigned int flags)
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_link(const char *existing, const char *path)
+{
+	cache_change_begin(1);
+	int r = h_link_1(existing, path);
+	cache_change_end();
+	return r;
+}
+
+static int h_rename_1(const char *from, const char *to, unsigned int flags)
 {
 	if (flags & LX_RENAME_EXCHANGE)
 		return -LX_EINVAL;
@@ -2403,8 +2576,6 @@ static int h_rename(const char *from, const char *to, unsigned int flags)
 		long long a[1] = {flags};
 		return (int)hf_call(HF_RENAME, a, 1, from, to, NULL, 0, NULL, 0, NULL, NULL);
 	}
-	ro_cache_flush();
-	dir_cache_flush();
 	WCHAR wf[WPATH_MAX], wt[WPATH_MAX];
 	int e = wpath(from, wf);
 	if (e == 0)
@@ -2453,6 +2624,15 @@ static int h_rename(const char *from, const char *to, unsigned int flags)
 	return e;
 }
 
+/* キャッシュの世代を前後で進める (cache_change_begin) */
+static int h_rename(const char *from, const char *to, unsigned int flags)
+{
+	cache_change_begin(1);
+	int r = h_rename_1(from, to, flags);
+	cache_change_end();
+	return r;
+}
+
 static int h_statfs(const char *path, struct lkl_hostfs_statfs *st)
 {
 	if (hostfs_broker)
@@ -2491,22 +2671,26 @@ static int h_statfs(const char *path, struct lkl_hostfs_statfs *st)
  */
 hostfs_broker_fn hostfs_broker;
 
-/* 1 つか 2 つのパス (NUL で終わる) と、後ろに付けるもの */
-static unsigned char hf_buf[2 * WPATH_MAX + 256];
+/* 1 つか 2 つのパス (NUL で終わる) と、後ろに付けるもの。呼ぶたびに取る (LKL の CPU が複数だと同時に呼ばれる) */
+#define HF_BUF_MAX (2 * WPATH_MAX + 256)
 
 static long long hf_call(int op, const long long *a, int na, const char *p1, const char *p2, const void *x, unsigned xl,
 			 void *out, unsigned outcap, unsigned *outlen, long long *h)
 {
 	size_t l1 = strlen(p1) + 1, l2 = p2 ? strlen(p2) + 1 : 0;
-	if (l1 + l2 + xl > sizeof hf_buf)
+	if (l1 + l2 + xl > HF_BUF_MAX)
 		return -LX_ENAMETOOLONG;
-	memcpy(hf_buf, p1, l1);
+	unsigned char *buf = malloc(l1 + l2 + xl);
+	if (!buf)
+		return -LX_ENOMEM;
+	memcpy(buf, p1, l1);
 	if (p2)
-		memcpy(hf_buf + l1, p2, l2);
+		memcpy(buf + l1, p2, l2);
 	if (xl)
-		memcpy(hf_buf + l1 + l2, x, xl);
+		memcpy(buf + l1 + l2, x, xl);
 	long long hh[4] = {0};
-	long long r = hostfs_broker(HF_OP | op, a, na, hf_buf, (unsigned)(l1 + l2 + xl), out, outcap, outlen, h ? h : hh);
+	long long r = hostfs_broker(HF_OP | op, a, na, buf, (unsigned)(l1 + l2 + xl), out, outcap, outlen, h ? h : hh);
+	free(buf);
 	return r;
 }
 

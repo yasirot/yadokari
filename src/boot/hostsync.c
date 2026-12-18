@@ -45,6 +45,8 @@ static volatile LONG spinners;
  */
 #define SPIN_FAILS 3
 #define SPIN_PROBE 8
+/* 眠ってからこの倍数 (回る長さの) のうちに取れた待ちは、回れば間に合う受け渡しとみなす (sem_wait) */
+#define SPIN_NEAR 4
 
 /*
  * 1 つずつ別のキャッシュラインに置く (64 バイトにそろえて取る)。12 バイトのまま malloc で取ると、隣のセマフォ (別の
@@ -109,6 +111,7 @@ static void sem_wait(struct lkl_sem *s, int mutex)
 		if (allowed && s->fails < SPIN_FAILS) /* 回る数の上限で回れなかったときは数えない */
 			s->fails++;
 	}
+	unsigned long long t0 = __rdtsc();
 	InterlockedIncrement(&s->sleepers);
 	for (;;) {
 		if (sem_try(s))
@@ -118,6 +121,14 @@ static void sem_wait(struct lkl_sem *s, int mutex)
 		WaitOnAddress(&s->count, &zero, sizeof zero, INFINITE);
 	}
 	InterlockedDecrement(&s->sleepers);
+	/*
+	 * 眠ってすぐ (回る長さの SPIN_NEAR 倍のうち) に取れたなら、待ちは受け渡しで、もう少しで回って取れていた。回らない
+	 * 癖を付けない。LKL の CPU が複数だと、パイプの相手を起こすのが別の CPU を通る (kick スレッドが CPU を取ってから
+	 * 切り替える) 分だけ回る長さを超えやすく、SPIN_FAILS 回で回らなくなったセマフォが、受け渡しのたびに Windows の
+	 * 眠りからの起床を待つ形に入って抜けなかった (同じ ydkd で回を重ねるほど遅くなった)
+	 */
+	if (s->fails && __rdtsc() - t0 < SPIN_NEAR * spin_cycles)
+		s->fails = 0;
 }
 
 /*

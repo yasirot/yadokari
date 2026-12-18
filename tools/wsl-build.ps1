@@ -17,7 +17,11 @@ wsl -d $Distro -u root -e bash "$wroot/tools/build/lkl-build.sh" $lklo
 if ($LASTEXITCODE -ne 0) { throw "カーネルのビルドが失敗しました ($LASTEXITCODE)" }
 # 外部モジュールのビルドに使う linux-headers の .deb (lkl.dll の隣。$env:OUT は host-build.sh と同じ置き場)
 $debArgs = @()
-if ($env:OUT) { $debArgs = @((wsl -d $Distro -u root -e wslpath -a $env:OUT).Trim()) }
+# host-build.sh 向けの MSYS2 の形 (/d/...) は、wslpath に渡す前に D:/... に直す (そのままだと /mnt/d/d/... になる)
+if ($env:OUT) {
+	$out = $env:OUT -replace '^/([a-zA-Z])/', '$1:/'
+	$debArgs = @((wsl -d $Distro -u root -e wslpath -a $out).Trim())
+}
 wsl -d $Distro -u root -e bash "$wroot/tools/build/lkl-extmod.sh" @debArgs
 if ($LASTEXITCODE -ne 0) { throw "linux-headers の .deb を作れません ($LASTEXITCODE)" }
 if ($KernelOnly) { exit 0 }

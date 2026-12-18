@@ -277,9 +277,23 @@ static int64_t call_on(int i, uint32_t op, const int64_t *a, int na, const void 
 	return r;
 }
 
-/* LKL のホスト操作 (LKL の CPU を持ったまま呼ばれ、同時には 1 つ) */
+/* LKL のホスト操作 (LKL の CPU を持ったまま呼ばれる)。枠 0 を使う。CPU が複数だと同時に呼ばれるので 1 つずつにする */
+static SRWLOCK host_slot_lock = SRWLOCK_INIT;
+
+static int64_t bk_call_host_1(uint32_t op, const int64_t *a, int na, const void *in, uint32_t inlen, void *out,
+			      uint32_t outcap, uint32_t *outlen, int64_t *h);
+
 int64_t bk_call_host(uint32_t op, const int64_t *a, int na, const void *in, uint32_t inlen, void *out, uint32_t outcap,
 		     uint32_t *outlen, int64_t *h)
+{
+	AcquireSRWLockExclusive(&host_slot_lock);
+	int64_t r = bk_call_host_1(op, a, na, in, inlen, out, outcap, outlen, h);
+	ReleaseSRWLockExclusive(&host_slot_lock);
+	return r;
+}
+
+static int64_t bk_call_host_1(uint32_t op, const int64_t *a, int na, const void *in, uint32_t inlen, void *out,
+			      uint32_t outcap, uint32_t *outlen, int64_t *h)
 {
 	if (!split_stats)
 		return call_on(0, op, a, na, in, inlen, out, outcap, outlen, h);
@@ -374,8 +388,8 @@ static BOOL WINAPI broker_ctrl(DWORD type)
 /* hostfs: パスの操作 (守りは broker の規則で判定する。src/boot/hostfs.c の hostfs_serve) */
 static void on_hostfs(struct bk_slot *c)
 {
-	/* hostfs.c は LKL の CPU を持ったまま呼ばれる (同時には 1 つ) 前提で書いてある。ふだんカーネル側は枠 0 だけから
-	 * 頼むが、乗っ取られたカーネル側はほかの枠から同時に頼めるので、ここでも 1 つずつにする */
+	/* カーネル側は枠 0 だけから 1 つずつ頼む (bk_call_host) が、乗っ取られたカーネル側はほかの枠から同時に頼めるので、
+	 * ここでも 1 つずつにする (broker の守りの判定を同時に動かすことを考えずに済ませる) */
 	static SRWLOCK lock = SRWLOCK_INIT;
 	void *oh = NULL;
 	long long ov[4] = {0};

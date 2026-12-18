@@ -130,7 +130,7 @@ long long bk_give(HANDLE h, DWORD access);
 HANDLE bk_take(long long kh);
 int bk_handle_type(HANDLE h, const wchar_t *want);
 void split_register(unsigned base, bk_handler fn);
-/* カーネル側: broker に頼む (bk_call_host は LKL のホスト操作だけ。同時には 1 つ)。h には答えのハンドルの値 (4 つ) */
+/* カーネル側: broker に頼む (bk_call_host は LKL のホスト操作だけ。1 つずつ枠 0 で)。h には答えのハンドルの値 (4 つ) */
 long long bk_call(unsigned op, const long long *a, int na, const void *in, unsigned inlen, void *out, unsigned outcap,
 		  unsigned *outlen, long long *h);
 long long bk_call_host(unsigned op, const long long *a, int na, const void *in, unsigned inlen, void *out,

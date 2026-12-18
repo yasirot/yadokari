@@ -43,6 +43,8 @@ const char *boot_gpu_gl(void);
  * memfd や tmpfs など捨てられないもので足りなくなると max まで足す。ページキャッシュでは増えないので、キャッシュを
  * 大きくしたいときは min を上げる。0 は既定 (min 256、max は 4G と RAM の半分の小さいほう) */
 void boot_set_memory_mb(unsigned min_mb, unsigned max_mb);
+/* boot_kernel の前に呼ぶ: LKL の CPU の数 (.ydk.conf の cpus。呼ばなければ物理コアの半分で 1〜4) */
+void boot_set_cpus(unsigned n);
 /* boot_kernel の前に呼ぶ: LKL の空いたページの物理メモリを Windows に返すか (.ydk.conf の memory-return。既定は返さない)。
  * boot_memory_return はその値 (ydkd/shm.c が、区画に写したファイルを LKL のキャッシュから落とすかを決める) */
 void boot_set_memory_return(int on);

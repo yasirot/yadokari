@@ -159,16 +159,33 @@ struct hsock {
 	int connected;
 	struct sockaddr_storage peer;
 	int ttl;
-	int last_ttl;               /* 最後に読んだ応答の TTL (recv_ttl) */
-	/* UDP の IP_PKTINFO / IPV6_RECVPKTINFO: WSARecvMsg で受け、最後のデータグラムの宛先を持つ (recv_dst) */
+	/* UDP の IP_PKTINFO / IPV6_RECVPKTINFO: WSARecvMsg で受け、最後のデータグラムの宛先を recv_last に持つ (recv_dst) */
 	int pktinfo;
-	int last_dst_ok;
-	struct sockaddr_storage last_dst;
 	struct icmp_reply *rq, **rq_tail;
 };
 
 static SRWLOCK lock = SRWLOCK_INIT;
 static struct hsock all = {&all, &all};
+
+/*
+ * 最後に受け取ったもの: ICMP の応答の TTL (recv_ttl) と、データグラムの宛先 (recv_dst)。カーネルは recv の後に同じスレッドで
+ * 聞く。ソケットに持つと、LKL の CPU が複数のとき、ほかのスレッドの受け取りが間で書き換えるので、スレッドごとに持つ
+ */
+static __thread struct {
+	struct hsock *h;
+	int ttl;
+	int dst_ok;
+	struct sockaddr_storage dst;
+} recv_last;
+
+static void recv_last_set(struct hsock *h, const struct sockaddr_storage *dst, int ttl)
+{
+	recv_last.h = h;
+	recv_last.ttl = ttl;
+	recv_last.dst_ok = dst != NULL;
+	if (dst)
+		recv_last.dst = *dst;
+}
 static int irq_no;
 hostfs_broker_fn hostsock_broker; /* 分けたときのカーネル側 (下の new_socket) */
 static SOCKET wake_r, wake_s;
@@ -581,10 +598,14 @@ static long long icmp_send(struct hsock *h, const unsigned char *buf, unsigned l
 			return wl;
 		if (dst.ss_family != h->family)
 			return -LE_AFNOSUPPORT;
-	} else if (h->connected) {
-		dst = h->peer;
 	} else {
-		return -LE_DESTADDRREQ;
+		AcquireSRWLockShared(&lock);
+		int c = h->connected;
+		if (c)
+			dst = h->peer;
+		ReleaseSRWLockShared(&lock);
+		if (!c)
+			return -LE_DESTADDRREQ;
 	}
 	/* エコー要求だけ (Linux の ping のソケットと同じ) */
 	if (len < 8 || len > 65500 || buf[0] != (h->family == AF_INET ? 8 : 128) || buf[1] != 0)
@@ -635,16 +656,19 @@ static long long icmp_recv(struct hsock *h, void *buf, unsigned long long len, i
 		h->rq = r->next;
 		if (!h->rq)
 			h->rq_tail = &h->rq;
+		ReleaseSRWLockExclusive(&lock);
 	}
-	ReleaseSRWLockExclusive(&lock);
+	/* 覗くだけなら、ほかの CPU の受け取りが r を外して解放しうるので、ロックを持ったまま写す */
 	long long n = (unsigned long long)r->len < len ? r->len : (long long)len;
 	memcpy(buf, r->data, n);
-	h->last_ttl = r->ttl;
+	recv_last_set(h, NULL, r->ttl);
 	if (n < r->len)
 		*flags = LX_MSG_TRUNC;
 	if (addr && alen)
 		*alen = addr_to_lx(&r->from, addr, *alen);
-	if (!peek)
+	if (peek)
+		ReleaseSRWLockExclusive(&lock);
+	else
 		free(r);
 	return n;
 }
@@ -851,8 +875,11 @@ static int hs_connect(long long hd, const void *addr, int len)
 	if (wl < 0)
 		return wl;
 	if (h->icmp) {
+		/* icmp_send がほかの CPU から同時に読むので、ロックの下で */
+		AcquireSRWLockExclusive(&lock);
 		h->connected = wa.ss_family == h->family;
 		h->peer = wa;
+		ReleaseSRWLockExclusive(&lock);
 		return 0;
 	}
 	any_to_loopback(&wa);
@@ -956,7 +983,7 @@ static long long hs_send(long long hd, const void *buf, unsigned long long len, 
 
 /*
  * IP_PKTINFO を付けた UDP のソケットの受け取り。WSARecvMsg で受け、制御データの IN_PKTINFO / IN6_PKTINFO から宛先の
- * アドレスを h->last_dst に持つ (カーネルが recv_dst で聞く)。切り詰めたときは *flags に LX_MSG_TRUNC。戻り値は recvfrom と
+ * アドレスを recv_last に持つ (カーネルが recv_dst で聞く)。切り詰めたときは *flags に LX_MSG_TRUNC。戻り値は recvfrom と
  * 同じ (失敗は SOCKET_ERROR と WSAGetLastError)
  */
 static LPFN_WSARECVMSG wsarecvmsg;
@@ -985,29 +1012,31 @@ static int recv_pktinfo(struct hsock *h, char *buf, int n, int wf, struct sockad
 	DWORD got = 0;
 	int r = wsarecvmsg(h->s, &msg, &got, NULL, NULL);
 	if (r == SOCKET_ERROR && WSAGetLastError() != WSAEMSGSIZE) {
-		h->last_dst_ok = 0;
+		recv_last_set(h, NULL, -1);
 		return SOCKET_ERROR;
 	}
-	h->last_dst_ok = 0;
+	struct sockaddr_storage dst;
+	int dst_ok = 0;
 	for (WSACMSGHDR *c = WSA_CMSG_FIRSTHDR(&msg); c; c = WSA_CMSG_NXTHDR(&msg, c)) {
 		if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO) {
 			IN_PKTINFO pi;
 			memcpy(&pi, WSA_CMSG_DATA(c), sizeof pi);
-			struct sockaddr_in *d = (struct sockaddr_in *)&h->last_dst;
-			memset(&h->last_dst, 0, sizeof h->last_dst);
+			struct sockaddr_in *d = (struct sockaddr_in *)&dst;
+			memset(&dst, 0, sizeof dst);
 			d->sin_family = AF_INET;
 			d->sin_addr = pi.ipi_addr;
-			h->last_dst_ok = 1;
+			dst_ok = 1;
 		} else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO) {
 			IN6_PKTINFO pi;
 			memcpy(&pi, WSA_CMSG_DATA(c), sizeof pi);
-			struct sockaddr_in6 *d = (struct sockaddr_in6 *)&h->last_dst;
-			memset(&h->last_dst, 0, sizeof h->last_dst);
+			struct sockaddr_in6 *d = (struct sockaddr_in6 *)&dst;
+			memset(&dst, 0, sizeof dst);
 			d->sin6_family = AF_INET6;
 			d->sin6_addr = pi.ipi6_addr;
-			h->last_dst_ok = 1;
+			dst_ok = 1;
 		}
 	}
+	recv_last_set(h, dst_ok ? &dst : NULL, -1);
 	*wl = msg.namelen;
 	if (r == SOCKET_ERROR || (msg.dwFlags & MSG_TRUNC)) {
 		*flags = LX_MSG_TRUNC;
@@ -1082,12 +1111,17 @@ static int hs_getname(long long hd, void *addr, int len, int peer)
 	memset(&wa, 0, sizeof wa);
 	if (h->icmp) {
 		/* 自分の側は何でもないアドレス (Linux では port が ICMP の識別子) */
-		if (peer && !h->connected)
-			return -LE_NOTCONN;
-		if (peer)
-			wa = h->peer;
-		else
+		if (peer) {
+			AcquireSRWLockShared(&lock);
+			int c = h->connected;
+			if (c)
+				wa = h->peer;
+			ReleaseSRWLockShared(&lock);
+			if (!c)
+				return -LE_NOTCONN;
+		} else {
 			wa.ss_family = (ADDRESS_FAMILY)h->family;
+		}
 		return addr_to_lx(&wa, addr, len);
 	}
 	int r = peer ? getpeername(h->s, (struct sockaddr *)&wa, &wl) : getsockname(h->s, (struct sockaddr *)&wa, &wl);
@@ -1445,16 +1479,16 @@ static int hs_get_event(unsigned int *cookie, unsigned int *events)
 static int hs_recv_ttl(long long hd)
 {
 	struct hsock *h = H(hd);
-	return h->icmp ? h->last_ttl : -1;
+	return h->icmp && recv_last.h == h ? recv_last.ttl : -1;
 }
 
 /* 最後に受け取ったデータグラムの宛先 (IP_PKTINFO / IPV6_PKTINFO の制御データ。カーネルが聞く) */
 static int hs_recv_dst(long long hd, void *addr, int len)
 {
 	struct hsock *h = H(hd);
-	if (h->icmp || !h->last_dst_ok)
+	if (h->icmp || recv_last.h != h || !recv_last.dst_ok)
 		return -LE_NOPROTOOPT;
-	return addr_to_lx(&h->last_dst, addr, len);
+	return addr_to_lx(&recv_last.dst, addr, len);
 }
 
 static struct lkl_hostsock_ops ops = {
