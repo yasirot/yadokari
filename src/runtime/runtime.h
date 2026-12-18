@@ -307,6 +307,13 @@ int ph_demand_ok(void);
 void *ph_demand_reserve(u64 len);
 int ph_demand_map(HANDLE h, u64 addr, u64 off, u64 len, DWORD prot);
 void ph_demand_unmap(u64 base, u64 len);
+/* ph.c: 予備のひな形の複製で動くプロセスの ASLR。lkr_aslr_seed は複製した子で呼び、Linux から見える確保の下限
+ * (lkr_aslr_lo。0 なら Windows に任せる) をランダムに決める。aslr_alloc は VirtualAlloc(NULL, ...) の代わり、aslr_pick は
+ * 番地を指定しないビューに渡す番地 (無ければ NULL) */
+extern u64 lkr_aslr_lo;
+void lkr_aslr_seed(void);
+void *aslr_alloc(u64 len, DWORD type, DWORD prot);
+void *aslr_pick(u64 len);
 
 /* procmaps.c: /proc/self/maps を ydkproc が答える */
 #define MAPS_NOT (1ll << 62)          /* maps_open: 自分の maps ではない (LKL に渡す) */

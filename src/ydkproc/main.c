@@ -155,11 +155,22 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	u64 v[6];
-	if (argc == 5 && !strcmp(argv[1], "spare")) {
+	int spare = argc == 5 && !strcmp(argv[1], "spare");
+	HANDLE ctl = NULL, go = NULL, srv = NULL;
+	if (spare) {
+		ctl = (HANDLE)(uintptr_t)strtoull(argv[2], NULL, 16);
+		go = (HANDLE)(uintptr_t)strtoull(argv[3], NULL, 16);
+		srv = (HANDLE)(uintptr_t)strtoull(argv[4], NULL, 16);
+	} else if (argc == 6 && !strcmp(argv[1], "template")) {
+		/* 予備のひな形 (src/lkp.h の struct lkp_tmpl): 頼まれるたびに複製し、複製した子だけがここから予備として続ける */
+		srv = (HANDLE)(uintptr_t)strtoull(argv[5], NULL, 16);
+		if (tmpl_serve((HANDLE)(uintptr_t)strtoull(argv[2], NULL, 16), (HANDLE)(uintptr_t)strtoull(argv[3], NULL, 16),
+			       (HANDLE)(uintptr_t)strtoull(argv[4], NULL, 16), srv, &ctl, &go) < 0)
+			return 0; /* ydkd が終わった */
+		spare = 1;
+	}
+	if (spare) {
 		/* 予備 (src/lkp.h の struct lkp_spare): スロットが決まるまで待つ */
-		HANDLE ctl = (HANDLE)(uintptr_t)strtoull(argv[2], NULL, 16);
-		HANDLE go = (HANDLE)(uintptr_t)strtoull(argv[3], NULL, 16);
-		HANDLE srv = (HANDLE)(uintptr_t)strtoull(argv[4], NULL, 16);
 		struct lkp_spare *c = MapViewOfFile(ctl, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
 		HANDLE hs[2] = {go, srv};
 		if (c)

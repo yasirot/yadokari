@@ -1154,7 +1154,7 @@ static int load_one(const char *path, int xfd, struct loaded *L, int with_brk)
 	if (eh.type == 2) {
 		base = VirtualAlloc((void *)res_lo, res_size, MEM_RESERVE, PAGE_NOACCESS);
 	} else {
-		base = VirtualAlloc(NULL, res_size, MEM_RESERVE, PAGE_NOACCESS);
+		base = aslr_alloc(res_size, MEM_RESERVE, PAGE_NOACCESS);
 		bias = (u64)base - res_lo;
 	}
 	if (!base) {
@@ -1369,7 +1369,7 @@ static int load_mmap(const char *path, int xfd, struct loaded *L, int with_brk)
 		u64 want = (base + PAGE_UP(maplen) + 0xffff) & ~0xffffull;
 		brk = VirtualAlloc((void *)want, BRK_RESERVE, MEM_RESERVE, PAGE_NOACCESS);
 		if (!brk)
-			brk = VirtualAlloc(NULL, BRK_RESERVE, MEM_RESERVE, PAGE_NOACCESS);
+			brk = aslr_alloc(BRK_RESERVE, MEM_RESERVE, PAGE_NOACCESS);
 		if (!brk)
 			goto out;
 	}

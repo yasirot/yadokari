@@ -734,6 +734,53 @@ i64 lk_fork(u64 flags)
 	return r;
 }
 
+/* --- 予備のひな形 (src/lkp.h の struct lkp_tmpl) --------------------------------------- */
+/*
+ * ひな形は Linux のコードを動かさず、ここで ydkd の頼みを待つだけ。頼みは 1 つずつ来る (ydkd は done を待ってから次を
+ * 出す) ので、複製に渡るのはひな形自身の継承可能なハンドル (制御の区画、req、done、ydkd、標準エラー) と、その頼みの
+ * 制御の区画と go だけ。子はひな形のための 3 つを閉じる。ひな形は Linux のプログラムを動かしていないので、fork の
+ * 前の用意 (lk_fork の錠、スレッドプール) は要らない
+ */
+int tmpl_serve(HANDLE tctl, HANDLE req, HANDLE done, HANDLE srv, HANDLE *ctl, HANDLE *go)
+{
+	RtlCloneUserProcess_t clone = (RtlCloneUserProcess_t)GetProcAddress(GetModuleHandleA("ntdll.dll"),
+									      "RtlCloneUserProcess");
+	struct lkp_tmpl *t = MapViewOfFile(tctl, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
+	if (!clone || !t)
+		return -1;
+	HANDLE hs[2] = {req, srv};
+	while (WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0) {
+		HANDLE c = (HANDLE)(uintptr_t)t->ctl, g = (HANDLE)(uintptr_t)t->go;
+		RTL_USER_PROCESS_INFORMATION_ pi = {sizeof pi};
+		NTSTATUS st = clone(RTL_CLONE_INHERIT_HANDLES, NULL, NULL, NULL, &pi);
+		if (st == STATUS_PROCESS_CLONED) {
+			/* 子 */
+			if (rpc_sandboxed)
+				fork_child_mitigations();
+			lkr_no_throttle(); /* 電力スロットリングを外したのが子に残るかは確かめていない */
+			lkr_aslr_seed();   /* Linux から見える確保の番地をひな形と違えるため (src/runtime/ph.c) */
+			UnmapViewOfFile(t);
+			CloseHandle(tctl);
+			CloseHandle(req);
+			CloseHandle(done);
+			*ctl = c;
+			*go = g;
+			return 0;
+		}
+		CloseHandle(c);
+		CloseHandle(g);
+		if (st == 0) {
+			CloseHandle(pi.Thread);
+			t->proc = (u64)(uintptr_t)pi.Process; /* ydkd が自分に移して閉じる */
+		} else {
+			lkr_log("予備のひな形: RtlCloneUserProcess に失敗しました (0x%08lx)", (unsigned long)st);
+			t->proc = 0;
+		}
+		SetEvent(done);
+	}
+	return -1;
+}
+
 /* --- vfork を同じプロセスの中で (thread.c の thread_vfork) ---------------------------- */
 void *lk_vfork_new(u64 flags, long *tid)
 {

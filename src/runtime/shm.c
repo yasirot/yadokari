@@ -306,6 +306,11 @@ static i64 map_section(HANDLE h, u64 gid, u64 size, u64 off, u64 len, u64 want, 
 		       !writable(wprot) && !exec_prot(wprot);
 	u8 *p;
 	int ro_only = 0;
+	/* 番地の指定が無ければ ASLR の下限より上に置く (ph.c の aslr_pick。置けなければ Windows に任せてやり直す) */
+	void *pick = at ? NULL : aslr_pick(vlen);
+again:
+	if (pick)
+		at = pick;
 	if (hfile_ro) {
 		p = MapViewOfFileEx(h, FILE_MAP_READ, (DWORD)(voff >> 32), (DWORD)voff, vlen, at);
 		ro_only = p != NULL;
@@ -324,6 +329,11 @@ static i64 map_section(HANDLE h, u64 gid, u64 size, u64 off, u64 len, u64 want, 
 		} else if (p && inph) {
 			ro_only = ph_ro;
 		}
+	}
+	if (!p && pick) {
+		pick = NULL;
+		at = NULL;
+		goto again;
 	}
 	DWORD err = GetLastError();
 	if (ro_only && writable(wprot)) {

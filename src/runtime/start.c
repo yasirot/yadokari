@@ -14,6 +14,8 @@ struct start_args {
 	char **argv;
 	char **envp;
 	void *rpc;
+	u8 *stk; /* 自前で取ったスタック (ASLR のとき。NULL なら Windows のスレッドのスタック) */
+	u64 stk_len;
 };
 
 u64 lkr_auxv[64];
@@ -48,7 +50,7 @@ static char *push_str(char **sp, const char *s)
 	return *sp;
 }
 
-static DWORD WINAPI linux_thread(void *arg)
+static LONG linux_main(void *arg)
 {
 	struct start_args *sa = arg;
 	struct linux_image *img = sa->img;
@@ -95,6 +97,10 @@ static DWORD WINAPI linux_thread(void *arg)
 	{
 		ULONG_PTR lo, hi;
 		GetCurrentThreadStackLimits(&lo, &hi);
+		if (sa->stk) {
+			lo = (ULONG_PTR)sa->stk;
+			hi = lo + sa->stk_len;
+		}
 		maps_note_special(lo, hi, img->brk_start, lkr_ia32 ? ia32_vdso_base() : vdso_image());
 	}
 	/* AT_UID などは本当の資格情報 (glibc は AT_SECURE で、ld.so は環境変数の LD_* を捨てるかを決める) */
@@ -190,6 +196,23 @@ static DWORD WINAPI linux_thread(void *arg)
 	__builtin_unreachable();
 }
 
+LONG lkr_call_on_stack(void *arg, LONG (*fn)(void *), u64 sp); /* trap.c */
+
+static DWORD WINAPI linux_thread(void *arg)
+{
+	struct start_args *sa = arg;
+	if (sa->stk) {
+		/* 自前のスタックに移る。Windows には範囲を TEB で知らせる (thread.c の set_stack_bounds と同じ。clone のスレッドが
+		 * glibc の mmap したスタックに移るのと同じ形。DeallocationStack は mem_stack_lazy が最初の syscall で合わせる) */
+		NT_TIB *tib;
+		__asm__("mov %%gs:0x30, %0" : "=r"(tib));
+		tib->StackBase = sa->stk + sa->stk_len;
+		tib->StackLimit = sa->stk;
+		lkr_call_on_stack(sa, linux_main, ((u64)sa->stk + sa->stk_len - 64) & ~15ull);
+	}
+	return (DWORD)linux_main(sa);
+}
+
 void *linux_start(struct linux_image *img, const char *execfn, int argc, char **argv, char **envp, void *rpc)
 {
 	static struct start_args sa;
@@ -209,5 +232,15 @@ void *linux_start(struct linux_image *img, const char *execfn, int argc, char **
 	if (LK4(__lkl__NR_prlimit64, 0, 3 /* RLIMIT_STACK */, 0, rl) == 0)
 		size = rl[0] > (64ull << 20) ? (64ull << 20) : rl[0] < (1 << 20) ? (1 << 20) : rl[0];
 	sys_rlimit_cpu_refresh(); /* RLIMIT_CPU は ydkproc が見る (sys.c) */
+	/* 予備のひな形の複製で動くなら (ph.c の ASLR)、Windows のスレッドのスタックは番地が毎回同じになるので、スタックは
+	 * 下限より上に自前で取る。Windows のスタックは移るまでの間だけ使う */
+	if (lkr_aslr_lo && !lkr_ia32) {
+		/* 大きさは Windows のスタックと同じ (ydkproc.exe の予約の 2MB より小さければ 2MB) */
+		u64 len = PAGE_UP(size) < (2 << 20) ? (2 << 20) : PAGE_UP(size);
+		sa.stk = aslr_alloc(len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+		sa.stk_len = sa.stk ? len : 0;
+	}
+	if (sa.stk)
+		return CreateThread(NULL, 1 << 20, linux_thread, &sa, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
 	return CreateThread(NULL, (SIZE_T)PAGE_UP(size), linux_thread, &sa, 0, NULL);
 }

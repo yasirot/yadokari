@@ -310,6 +310,12 @@ win32-rail の Weston の ydkproc だけは、拡張ポイントを切るポリ�
   `NtSetInformationProcess` で掛け直す（`src/ydkproc/rpc.c`。掛けられなければ終わる）。**残る穴**: すでに乗っ取られた
   ydkproc は、掛け直さない子を作れる。増えるのは「システム以外のフォントを win32k に読み込ませる」口だけで、win32k を
   切ってある GPU なしの段階では関係ない
+- GPU ありの段階では、予備の ydkproc を、DLL を読み込み終えたひな形の ydkproc の複製（fork と同じ RtlCloneUserProcess）
+  で作ることがある（CreateProcess の予備が追いつかないときだけ。`src/ydkd/server.c` の `tmpl_*`）。ひな形は Linux の
+  コードを動かさない。複製した子は fork の子と同じくミティゲーションを掛け直す。同じひな形から作った ydkproc は、
+  Windows の DLL、ヒープ、PEB などの番地と、ユーザー側の乱数の状態（BCryptGenRandom など）がひな形と同じになる。
+  Linux のプログラムから見える番地（スタック、mmap、ELF、brk、vdso）は、複製した子ごとにランダムな下限から置き直す
+  （`src/runtime/ph.c`）。Linux の乱数（AT_RANDOM、getrandom）は LKL から取るので、複製の影響を受けない
 - GPU なしの段階では、ydkproc に `YDK_SANDBOX_GPU=0` を知らせ、/dev/dxg は ENODEV にする（gdi32 を読み込もうとしない）。
   `ydk --import` もこの段階（`--no-gpu --sandbox`）
 - 付けないもの: 子プロセスを作らせないポリシー（fork の RtlCloneUserProcess も `STATUS_CHILD_PROCESS_BLOCKED` で止まった。

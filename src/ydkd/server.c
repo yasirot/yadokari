@@ -1317,6 +1317,154 @@ static void CALLBACK spare_quiet(void *arg, BOOLEAN fired)
 		spare_close(&extra[i]);
 }
 
+/*
+ * 予備のひな形 (src/lkp.h の struct lkp_tmpl)。GPU を使う閉じ込め (YDK_SANDBOX_GPU=1) では、予備を CreateProcess で
+ * 作ると user32 の初期化がセッション全体で順番待ちになり、並列の exec が伸びなかった (/bin/true を 8 本で 800 回が
+ * 2.5〜2.75 秒、gdi32 を読まなければ 1.64〜1.68 秒)。そこで予備はひな形の複製で作る。複製は 1 回 4〜5ms かかるが、
+ * CPU を使うのは約 1ms で、ひな形を分ければ並列に伸びる (8 個で 0.8ms/回)。そこで、ひな形は同時に予備を作る数 (ふだん
+ * 2、バーストで 4。YDK_SPARE_MAX を 16 にすると 8) まで、要るときに起動し、ydkd が終わるまで残す。ひな形が起動できない、
+ * 複製に失敗するなどのときは CreateProcess の予備に戻る。複製した子は番地の決まり方もひな形と同じなので、Linux から
+ * 見える確保の番地は子でランダムに決め直す (src/runtime/ph.c の ASLR)。
+ * 複製で作るのは、CreateProcess の予備が追いつかない間だけ (起動し終えた予備が無いまま exec された。起動直後を除く。
+ * 最後にそうなってから TMPL_HOLD_MS)。1 本ずつ fork して exec するとき (シェルのスクリプト) は CreateProcess で間に合い、
+ * 複製で作ると遅くなった (/bin/true を 800 回が 6.5〜7.3 秒から 8.6〜10.5 秒。予備はどちらも起動し終えていたので、待った
+ * のは予備ではない。理由は分かっていない)。並列の後に 30 秒続けていたときは、その間の 1 本ずつが同じく遅くなった。
+ * native_gpu と kvm は fork の子で Windows の DLL を読む用意が要る (src/runtime/dxg.c) ので、ひな形を使わない。
+ * YDK_SPARE_CLONE=0 で使わない、2 でいつも使う (比べるため)
+ */
+#define TMPL_MAX ((SPARE_CAP + 1) / 2)
+struct tmpl {
+	HANDLE proc, req, done, sec;
+	struct lkp_tmpl *ctl;
+	int busy;
+};
+static struct tmpl tmpls[TMPL_MAX]; /* busy と proc は spare_lock で守る */
+/* 複製で作るのはこの時刻 (GetTickCount64) まで。use_spare が、起動し終えた予備が無いとき (起動直後を除く) に
+ * TMPL_HOLD_MS 先まで延ばす。並列の exec の間は、複製で作っていても 10 回に 1 回ほど足りなくなるので続く */
+#define TMPL_HOLD_MS 1000
+static ULONGLONG tmpl_until;
+static int spare_warm; /* 予備が 1 度でもそろった (起動直後の、まだ作っている途中の不足は数えない) */
+static int tmpl_fails;              /* 失敗が続いたら使わない */
+
+static int is_forked_child(HANDLE h, HANDLE parent);
+
+static int tmpl_always; /* YDK_SPARE_CLONE=2: 追いつかないときに限らず、いつも複製で作る (試すため) */
+
+static int tmpl_wanted(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		char g[4] = "", n[4] = "", k[4] = "", c[4] = "", d[8];
+		int cl = GetEnvironmentVariableA("YDK_SPARE_CLONE", c, sizeof c) == 1 ? c[0] : 0;
+		on = !split_is_kernel() && GetEnvironmentVariableA("YDK_SANDBOX_GPU", g, sizeof g) == 1 && g[0] == '1' &&
+		     !(GetEnvironmentVariableA("YDK_NATIVE_GPU", n, sizeof n) == 1 && n[0] == '1') &&
+		     !(GetEnvironmentVariableA("YDK_KVM", k, sizeof k) == 1 && k[0] == '1') &&
+		     !GetEnvironmentVariableA("YDK_DBG", d, sizeof d) && cl != '0';
+		tmpl_always = on && cl == '2';
+	}
+	return on;
+}
+
+static void tmpl_close(struct tmpl *t)
+{
+	if (t->proc) {
+		TerminateProcess(t->proc, 1);
+		CloseHandle(t->proc);
+	}
+	if (t->ctl)
+		UnmapViewOfFile(t->ctl);
+	if (t->sec)
+		CloseHandle(t->sec);
+	if (t->req)
+		CloseHandle(t->req);
+	if (t->done)
+		CloseHandle(t->done);
+	t->proc = t->req = t->done = t->sec = NULL;
+	t->ctl = NULL;
+}
+
+/* ひな形を起動する (t は使用中にしてある)。できなければ負 */
+static int tmpl_start(struct tmpl *t)
+{
+	SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+	t->sec = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL);
+	t->req = CreateEventA(&sa, FALSE, FALSE, NULL);
+	t->done = CreateEventA(&sa, FALSE, FALSE, NULL);
+	t->ctl = t->sec ? MapViewOfFile(t->sec, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
+	PROCESS_INFORMATION pi;
+	HANDLE list[5] = {t->sec, t->req, t->done};
+	u64 v[3] = {(u64)(uintptr_t)t->sec, (u64)(uintptr_t)t->req, (u64)(uintptr_t)t->done};
+	int ok = t->ctl && t->req && t->done && spawn_ydkproc("template", v, 3, list, 3, &pi) == 0;
+	/* ydkd の手元の分は、ほかの子に渡らないように継承しないものに戻す */
+	for (int i = 0; i < 3; i++)
+		if (list[i])
+			SetHandleInformation(list[i], HANDLE_FLAG_INHERIT, 0);
+	if (!ok) {
+		tmpl_close(t);
+		return -1;
+	}
+	ResumeThread(pi.hThread);
+	CloseHandle(pi.hThread);
+	t->proc = pi.hProcess;
+	return 0;
+}
+
+/* 予備 (制御の区画 sec と go) をひな形の複製で作り、pi に入れる。できなければ負 (CreateProcess で作る) */
+static int tmpl_clone(HANDLE sec, HANDLE go, PROCESS_INFORMATION *pi)
+{
+	struct tmpl *t = NULL;
+	AcquireSRWLockExclusive(&spare_lock);
+	for (int i = 0; i < TMPL_MAX && !t; i++)
+		if (!tmpls[i].busy && (tmpls[i].proc || i == 0 || tmpls[i - 1].proc))
+			t = &tmpls[i]; /* 起動してあるものか、次に起動するもの */
+	if (t)
+		t->busy = 1;
+	ReleaseSRWLockExclusive(&spare_lock);
+	if (!t)
+		return -1;
+	int ok = t->proc || tmpl_start(t) == 0;
+	HANDLE cur = GetCurrentProcess(), dsec = NULL, dgo = NULL, child = NULL;
+	if (ok && (!DuplicateHandle(cur, sec, t->proc, &dsec, 0, TRUE, DUPLICATE_SAME_ACCESS) ||
+		   !DuplicateHandle(cur, go, t->proc, &dgo, 0, TRUE, DUPLICATE_SAME_ACCESS)))
+		ok = 0;
+	if (ok) {
+		t->ctl->ctl = (u64)(uintptr_t)dsec;
+		t->ctl->go = (u64)(uintptr_t)dgo;
+		t->ctl->proc = 0;
+		SetEvent(t->req);
+		/* 起動したばかりのひな形は、DLL を読み込み終えてから受ける */
+		HANDLE hs[2] = {t->done, t->proc};
+		ok = WaitForMultipleObjects(2, hs, FALSE, 10000) == WAIT_OBJECT_0 && t->ctl->proc &&
+		     DuplicateHandle(t->proc, (HANDLE)(uintptr_t)t->ctl->proc, cur, &child, 0, FALSE,
+				     DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE);
+		if (ok && !is_forked_child(child, t->proc)) {
+			lkr_log("予備のひな形が知らせたプロセスは、ひな形の複製ではありません");
+			TerminateProcess(child, 1);
+			CloseHandle(child);
+			ok = 0;
+		}
+	}
+	if (!ok)
+		tmpl_close(t); /* 複製のハンドルがひな形に残っているかもしれないので、ひな形ごと終わらせる */
+	AcquireSRWLockExclusive(&spare_lock);
+	t->busy = 0;
+	int off = 0;
+	if (!ok && ++tmpl_fails == 4)
+		off = 1;
+	else if (ok)
+		tmpl_fails = 0;
+	ReleaseSRWLockExclusive(&spare_lock);
+	if (off)
+		lkr_log("予備のひな形を作れないか複製できないことが続いたので、予備は CreateProcess で作ります");
+	if (!ok)
+		return -1;
+	pi->hProcess = child;
+	pi->hThread = NULL;
+	pi->dwProcessId = GetProcessId(child);
+	pi->dwThreadId = 0;
+	return 0;
+}
+
 static void refill_spare(void);
 
 static DWORD WINAPI make_spare(void *arg)
@@ -1329,7 +1477,9 @@ static DWORD WINAPI make_spare(void *arg)
 	PROCESS_INFORMATION pi;
 	HANDLE list[4] = {sec, go};
 	u64 v[2] = {(u64)(uintptr_t)sec, (u64)(uintptr_t)go};
-	if (!ctl || !go || spawn_ydkproc("spare", v, 2, list, 2, &pi) < 0) {
+	int cloned = ctl && go && tmpl_wanted() && tmpl_fails < 4 && (tmpl_always || GetTickCount64() < tmpl_until) &&
+		     tmpl_clone(sec, go, &pi) == 0;
+	if (!cloned && (!ctl || !go || spawn_ydkproc("spare", v, 2, list, 2, &pi) < 0)) {
 		if (ctl)
 			UnmapViewOfFile(ctl);
 		if (sec)
@@ -1341,13 +1491,17 @@ static DWORD WINAPI make_spare(void *arg)
 		ReleaseSRWLockExclusive(&spare_lock);
 		return 1; /* 作り直しは次に使ったとき */
 	}
-	/* 予備は動き出して (DLL を読み込み)、ready を立てて go を待つ */
-	ResumeThread(pi.hThread);
-	CloseHandle(pi.hThread);
+	/* 予備は動き出して (DLL を読み込み)、ready を立てて go を待つ。ひな形の複製はもう動いている */
+	if (!cloned) {
+		ResumeThread(pi.hThread);
+		CloseHandle(pi.hThread);
+	}
 	AcquireSRWLockExclusive(&spare_lock);
 	int put = spare_n < spare_target;
 	if (put)
 		spares[spare_n++] = (struct spare){pi.hProcess, go, pi.dwProcessId, ctl, sec};
+	if (spare_n >= SPARE_MIN)
+		spare_warm = 1;
 	spare_making--;
 	ReleaseSRWLockExclusive(&spare_lock);
 	if (!put) {
@@ -1403,6 +1557,8 @@ static int use_spare(struct server *s, PROCESS_INFORMATION *pi)
 			ready = 1;
 			break;
 		}
+	if (!ready && spare_warm)
+		tmpl_until = GetTickCount64() + TMPL_HOLD_MS; /* CreateProcess で作るのが追いつかない間は複製で作る */
 	if (!ready && SPARE_BURST > SPARE_MIN) {
 		/* 起動し終えた予備が無い: 作るのが追いついていないので、しばらく数を増やす */
 		spare_target = SPARE_BURST;

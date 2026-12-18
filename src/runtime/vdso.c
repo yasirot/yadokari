@@ -342,7 +342,7 @@ u64 vdso_image(void)
 {
 	if (image)
 		return (u64)image;
-	u8 *p = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+	u8 *p = aslr_alloc(4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	if (!p)
 		return 0;
 	/* 配置: ヘッダ、プログラムヘッダ 2つ、動的セクション、ハッシュ、版の番号 (記号ごと)、版の定義、

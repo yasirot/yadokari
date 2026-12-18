@@ -1746,7 +1746,7 @@ static int split_on(void)
 static void *va_alloc(u64 at, u64 len, DWORD type, DWORD prot, int split)
 {
 	void *p = split && type == MEM_RESERVE && split_on() ? ph_reserve_split(at, len) : NULL;
-	return p ? p : VirtualAlloc((void *)at, len, type, prot);
+	return p ? p : at ? VirtualAlloc((void *)at, len, type, prot) : aslr_alloc(len, type, prot);
 }
 
 /*
@@ -3344,8 +3344,7 @@ static i64 do_mremap_(u64 addr, u64 old_len, u64 new_len, i64 flags, u64 new_add
 				memset(p, 0, new_len);
 		}
 	} else {
-		p = VirtualAlloc(NULL, new_len, lz ? MEM_RESERVE : MEM_RESERVE | MEM_COMMIT,
-				 lz ? PAGE_NOACCESS : PAGE_READWRITE);
+		p = aslr_alloc(new_len, lz ? MEM_RESERVE : MEM_RESERVE | MEM_COMMIT, lz ? PAGE_NOACCESS : PAGE_READWRITE);
 	}
 	if (!p)
 		return E(ENOMEM);

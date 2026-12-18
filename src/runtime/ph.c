@@ -32,6 +32,8 @@
  */
 #include <windows.h>
 #include <string.h>
+#include <cpuid.h>
+#include <x86intrin.h>
 #include "runtime.h"
 
 #ifndef MEM_RESERVE_PLACEHOLDER
@@ -86,6 +88,76 @@ static int ph_api(void)
 	return s > 0;
 }
 
+/*
+ * 予備のひな形の複製 (ydkproc の rpc.c の tmpl_serve) で動くプロセスの ASLR。Windows は番地を指定しない確保を、
+ * プロセスを作るときにランダムに決めた所から順に置く。複製はその状態ごとひな形を受け継ぐので、同じひな形の子は
+ * Linux のプログラムのスタックや mmap の番地が毎回同じになった。そこで複製した子では、Linux から見える確保 (mmap、
+ * ELF、brk、vdso、最初のスレッドのスタック) に、子ごとにランダムな下限を VirtualAlloc2 の MEM_ADDRESS_REQUIREMENTS で
+ * 渡す。下限が Windows の置く所より下だと Windows は自分の始まりから置く (下限は効かない) ので、下限はいまの Windows の
+ * 置く所の 64GB 上から、64KB 単位で 1TB の幅に取る。そこより上は空いていて、下限の番地から順に置かれる (Linux の
+ * mmap_base と同じく、始まりだけがランダム)。乱数は、ユーザー側に状態を持つもの (BCryptGenRandom など。複製で写る) を
+ * 使わず、RDRAND と TSC と pid から作る。fork の子は下限を受け継ぐ (Linux と同じ)。0 なら Windows に任せる
+ */
+u64 lkr_aslr_lo;
+
+void lkr_aslr_seed(void)
+{
+	u64 x = __rdtsc() ^ ((u64)GetCurrentProcessId() << 32);
+	unsigned a, b, c, d;
+	__cpuid(1, a, b, c, d);
+	for (int i = 0; i < 10 && (c & (1u << 30)) /* RDRAND */; i++) {
+		u64 r;
+		unsigned char ok;
+		__asm__ volatile("rdrand %0; setc %1" : "=r"(r), "=qm"(ok));
+		if (ok) {
+			x ^= r;
+			break;
+		}
+	}
+	x += 0x9e3779b97f4a7c15ull; /* splitmix64 */
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+	x ^= x >> 31;
+	void *probe = ph_api() ? VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS) : NULL;
+	if (!probe)
+		return;
+	VirtualFree(probe, 0, MEM_RELEASE);
+	lkr_aslr_lo = (((u64)probe + (64ull << 30)) & ~0xffffull) + ((x & ((1ull << 24) - 1)) << 16);
+}
+
+struct va_req { /* MEM_ADDRESS_REQUIREMENTS */
+	void *lo, *hi;
+	SIZE_T align;
+};
+struct va_ext { /* MEM_EXTENDED_PARAMETER (Type は下位 8 ビット) */
+	DWORD64 type;
+	void *ptr;
+};
+
+static void *va_alloc_lo(HANDLE proc, u64 len, ULONG type, ULONG prot)
+{
+	struct va_req r = {(void *)lkr_aslr_lo, NULL, 0};
+	struct va_ext e = {1 /* MemExtendedParameterAddressRequirements */, &r};
+	return p_VirtualAlloc2(proc, NULL, len, type, prot, &e, 1);
+}
+
+/* VirtualAlloc(NULL, ...) の代わり (Linux から見える確保) */
+void *aslr_alloc(u64 len, DWORD type, DWORD prot)
+{
+	void *p = lkr_aslr_lo ? va_alloc_lo(GetCurrentProcess(), len, type, prot) : NULL;
+	return p ? p : VirtualAlloc(NULL, len, type, prot);
+}
+
+/* 番地を指定しないビュー (MapViewOfFileEx) に渡す番地: 下限より上の空き。予約して確かめてから解くので、ほかのスレッドが
+ * 先に使うことがある (そのときは呼ぶ側が NULL でやり直す)。下限が無ければ NULL */
+void *aslr_pick(u64 len)
+{
+	void *p = lkr_aslr_lo ? va_alloc_lo(GetCurrentProcess(), len, MEM_RESERVE, PAGE_NOACCESS) : NULL;
+	if (p)
+		VirtualFree(p, 0, MEM_RELEASE);
+	return p;
+}
+
 void ph_enable(void)
 {
 	if (ph_on)
@@ -109,7 +181,9 @@ void *ph_reserve_split(u64 at, u64 len)
 	if (!ph_api())
 		return NULL;
 	HANDLE me = GetCurrentProcess();
-	void *p = p_VirtualAlloc2(me, (void *)at, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+	void *p = !at && lkr_aslr_lo ? va_alloc_lo(me, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS) : NULL;
+	if (!p)
+		p = p_VirtualAlloc2(me, (void *)at, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
 	if (!p)
 		return NULL;
 	if (!p_VirtualAlloc2(me, p, len, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0)) {
@@ -260,6 +334,8 @@ void *ph_reserve(u64 hint, u64 len)
 		if (hint)
 			p = p_VirtualAlloc2(GetCurrentProcess(), (void *)hint, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
 					    PAGE_NOACCESS, NULL, 0);
+		if (!p && lkr_aslr_lo)
+			p = va_alloc_lo(GetCurrentProcess(), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS);
 		if (!p)
 			p = p_VirtualAlloc2(GetCurrentProcess(), NULL, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
 					    PAGE_NOACCESS, NULL, 0);
@@ -553,8 +629,10 @@ void *ph_demand_reserve(u64 len)
 {
 	if (!ph_api())
 		return NULL;
-	return p_VirtualAlloc2(GetCurrentProcess(), NULL, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
-			       NULL, 0);
+	void *p = lkr_aslr_lo ? va_alloc_lo(GetCurrentProcess(), len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS) : NULL;
+	return p ? p
+		 : p_VirtualAlloc2(GetCurrentProcess(), NULL, len, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+				   NULL, 0);
 }
 
 int ph_demand_map(HANDLE h, u64 addr, u64 off, u64 len, DWORD prot)

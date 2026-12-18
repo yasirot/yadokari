@@ -154,6 +154,20 @@ struct lkp_spare {
 	volatile uint64_t ready;               /* 予備が書く。ydkd は使う順を決めるのにだけ見る */
 };
 
+/*
+ * 予備のひな形 (ydkd の server.c の tmpl_*)。GPU を使う閉じ込めでは、ydkproc は起動時に gdi32 を読み込み (/dev/dxg)、
+ * それが引き込む user32 の初期化は Windows のセッション全体で 1 つずつしか進まない。並列に exec すると予備の起動が
+ * そこで順番待ちになるので、DLL を読み込み終えた ydkproc (ひな形) を「ydkproc.exe template 制御 req done ydkd」で
+ * 起動しておき、予備はその複製 (RtlCloneUserProcess。fork と同じ) で作る。
+ * ydkd は予備の制御の区画と go のイベントをひな形に継承可能なハンドルとして複製し、その値を ctl と go に書いて req を
+ * 鳴らす。ひな形は自分を複製し、手元の 2 つのハンドルを閉じ、子のプロセスのハンドル (ひな形の中の値) を proc に書いて
+ * done を鳴らす (失敗なら 0)。ydkd はそれを自分に移す。子は予備として、ふつうに起動した予備と同じく go を待つ
+ */
+struct lkp_tmpl {
+	uint64_t ctl, go; /* ydkd が書く */
+	uint64_t proc;    /* ひな形が書く */
+};
+
 /* LKP_REQ_PTRACE: syscall の入口 (args[0] = LKL_PTRACE_REPORT_ENTRY) / 出口 (EXIT) の報告。データ部に
  * x86-64 の struct user_regs_struct (216 バイト) を置く。ydkd は host_task_ptrace (patches/lkl/0008) を呼び
  * (トレーサーが続けるまで止まる)、トレーサーが書き換えたレジスタをデータ部に戻して、LKL_PTRACE_* を返す */

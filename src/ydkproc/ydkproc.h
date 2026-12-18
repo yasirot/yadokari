@@ -17,6 +17,9 @@ extern int rpc_sandboxed;
 void *rpc_init(struct lkp_slot *slot, HANDLE section, HANDLE req, HANDLE resp, HANDLE sig, HANDLE srv);
 /* 詰め替え済みの引数で ydkd に1往復する */
 i64 rpc_call(long nr, const i64 *args);
+/* 予備のひな形 (src/lkp.h の struct lkp_tmpl): ydkd に頼まれるたびに自分を複製する。複製した子では 0 を返し、*ctl と
+ * *go に予備の制御の区画と go のイベントを入れる (子はそのまま予備として続ける)。ydkd が終わったら負を返す */
+int tmpl_serve(HANDLE tctl, HANDLE req, HANDLE done, HANDLE srv, HANDLE *ctl, HANDLE *go);
 
 /* tpfork.c: fork の子で Windows の既定のスレッドプールを使えるようにする (native_gpu のとき。親は複製の前、子は複製の直後に
  * 呼ぶ。親で調べた値は lk_fork の手元の変数で子に渡す) */
