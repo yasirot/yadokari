@@ -1,6 +1,6 @@
 #!/bin/sh
 # システムディストリの起動のスクリプト (tools/image/mksystem.sh が /usr/local/sbin に置く)。ydkd が起動のときに root で、
-# /mnt/ydkg/distro に chroot して動かす (src/ydkd/system.c)。出力は ydkd のログに出る。
+# /mnt/ydkg/distro に chroot して動かす (src/ydkd/serve.c の session_run_system)。出力は ydkd のログに出る。
 #   YDKG_AUDIO_SOCK  音を Windows に渡す unix ソケット (このディストリから見たパス)。ydkd (src/ydkd/audio.c) が LKL の
 #                    中でつないで WASAPI で鳴らす
 #

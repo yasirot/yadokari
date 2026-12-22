@@ -1189,7 +1189,7 @@ static void many_shared_maps(const char *dir)
 	if (write(fd, buf, SZ) != SZ)
 		check(0, "many_shared_maps: 書ける");
 	/* Go の試験と同じく、範囲を探して外してから MAP_FIXED で埋める (ydkproc は placeholder でない予約の途中には
-	 * 共有の写像を置けない。internal/TODO.md) */
+	 * 共有の写像を置けない。internal/backlog.md の「小さいもの・決めること」) */
 	char *base = mmap(NULL, (size_t)N * SZ, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (base != MAP_FAILED)
 		munmap(base, (size_t)N * SZ);

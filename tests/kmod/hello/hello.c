@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * カーネルモジュールの試し (internal/TODO.md の「カーネルモジュール」)。カーネルの変数 (jiffies)、current、THIS_MODULE、
+ * カーネルモジュールの試し (internal/backlog.md の「カーネルモジュール」)。カーネルの変数 (jiffies)、current、THIS_MODULE、
  * 静的な配列の添字、関数のポインタの初期値、モジュールの引数を使い、ローダーが扱うリロケーションの種類を一通り出す。
  * /proc/kmod_hello を読むと、それらを使った値を返す
  */

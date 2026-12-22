@@ -14,7 +14,8 @@
  *   出してフォーカスを NULL にするので、ti->focus は解放されたものを指さない)
  * - 入れ子のコンポジタ (Hyprland) は Weston の text-input を使わないので、その親か子のプロセス (ydk-nest) が
  *   ydk_nest_v1 で、そのコンポジタ (関係のあるクライアント) のサーフェスのための入力 (ydk_ime_input_v1) を作る。
- *   中身は text-input-v3 と同じで、サーフェスの引数が無いだけ。関係は pid の親子と uid で確かめる
+ *   中身は text-input-v3 と同じで、サーフェスの引数が無いだけ。関係は pid の親子と uid で確かめる。クリップボードの中継
+ *   (get_clipboard) の中身は clip.c
  *
  * Copyright © 2026 yasirot and the yadokari contributors
  * SPDX-License-Identifier: MIT
@@ -33,6 +34,7 @@
 #include "shared/helpers.h"
 #include "text-input-unstable-v3-server-protocol.h"
 #include "ydk-nest-v1-server-protocol.h"
+#include "clip.h"
 #include "textinput.h"
 
 struct ti_state {
@@ -64,6 +66,7 @@ struct framed {
 
 struct w32_ti {
 	struct weston_seat *seat;
+	struct w32_clip *clip; /* ydk_nest_v1.get_clipboard (NULL もある) */
 	struct wl_global *global;
 	struct wl_global *nest_global; /* ydk_nest_v1 */
 	struct wl_list framed;
@@ -384,6 +387,7 @@ static void focus_changed(struct wl_listener *l, void *data)
 		t->focus = NULL;
 	}
 	ti->focus = s;
+	w32_clip_focus(ti->clip, s && s->resource ? wl_resource_get_client(s->resource) : NULL);
 	if (s && s->resource) {
 		struct wl_client *c = wl_resource_get_client(s->resource);
 		wl_list_for_each(t, &ti->inputs, link)
@@ -476,7 +480,7 @@ static void nest_get_input(struct wl_client *client, struct wl_resource *resourc
 	}
 	struct text_input *t = zalloc(sizeof *t);
 	if (t)
-		t->resource = wl_resource_create(client, &ydk_ime_input_v1_interface, 1, id);
+		t->resource = wl_resource_create(client, &ydk_ime_input_v1_interface, wl_resource_get_version(resource), id);
 	if (!t || !t->resource) {
 		free(t);
 		wl_client_post_no_memory(client);
@@ -529,10 +533,24 @@ static void nest_set_frame(struct wl_client *client, struct wl_resource *resourc
 	wl_list_insert(&ti->framed, &f->link);
 }
 
+static void nest_get_clipboard(struct wl_client *client, struct wl_resource *resource, uint32_t id,
+			       struct wl_resource *seat)
+{
+	struct w32_ti *ti = wl_resource_get_user_data(resource);
+	struct wl_client *rel = ti ? related_client(ti, client) : NULL;
+	if (!rel) {
+		wl_resource_post_error(resource, YDK_NEST_V1_ERROR_NO_RELATED_CLIENT,
+				       "no client is the parent or a child of the caller");
+		return;
+	}
+	w32_clip_nest_create(ti->clip, client, rel, wl_resource_get_version(resource), id);
+}
+
 static const struct ydk_nest_v1_interface nest_impl = {
 	.destroy = nest_destroy,
 	.get_input = nest_get_input,
 	.set_frame = nest_set_frame,
+	.get_clipboard = nest_get_clipboard,
 };
 
 static void nest_resource_destroyed(struct wl_resource *resource)
@@ -549,7 +567,7 @@ static void nest_resource_destroyed(struct wl_resource *resource)
 static void nest_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id)
 {
 	struct w32_ti *ti = data;
-	struct wl_resource *r = wl_resource_create(client, &ydk_nest_v1_interface, 1, id);
+	struct wl_resource *r = wl_resource_create(client, &ydk_nest_v1_interface, version, id);
 	if (!r) {
 		wl_client_post_no_memory(client);
 		return;
@@ -686,12 +704,13 @@ void w32_ti_window_destroyed(struct w32_ti *ti, w32_handle hwnd)
 
 /* --- 作る、壊す ---------------------------------------------------------------------------------------- */
 
-struct w32_ti *w32_ti_create(struct weston_seat *seat, w32_ti_window_fn window, void *data)
+struct w32_ti *w32_ti_create(struct weston_seat *seat, struct w32_clip *clip, w32_ti_window_fn window, void *data)
 {
 	struct w32_ti *ti = zalloc(sizeof *ti);
 	if (!ti)
 		return NULL;
 	ti->seat = seat;
+	ti->clip = clip;
 	ti->window = window;
 	ti->data = data;
 	wl_list_init(&ti->inputs);
@@ -705,7 +724,7 @@ struct w32_ti *w32_ti_create(struct weston_seat *seat, w32_ti_window_fn window, 
 		free(ti);
 		return NULL;
 	}
-	ti->nest_global = wl_global_create(seat->compositor->wl_display, &ydk_nest_v1_interface, 1, ti, nest_bind);
+	ti->nest_global = wl_global_create(seat->compositor->wl_display, &ydk_nest_v1_interface, 2, ti, nest_bind);
 	ti->focus_listener.notify = focus_changed;
 	wl_signal_add(&kb->focus_signal, &ti->focus_listener);
 	ti->focus_listening = true;

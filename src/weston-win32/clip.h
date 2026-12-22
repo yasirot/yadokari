@@ -18,5 +18,9 @@ struct w32_clip *w32_clip_create(struct weston_seat *seat, w32_handle hwnd);
 /* WM_CLIPBOARDUPDATE を受けたとき (回しの上で、Weston の処理の外から) */
 void w32_clip_windows_changed(struct w32_clip *clip);
 void w32_clip_destroy(struct w32_clip *clip);
+/* 入れ子のコンポジタ rel の選択との中継 (ydk_nest_clipboard_v1) を、caller (ydk-nest) の id に作る */
+void w32_clip_nest_create(struct w32_clip *clip, struct wl_client *caller, struct wl_client *rel, uint32_t version, uint32_t id);
+/* キーボードのフォーカスのあるサーフェスのクライアントが変わった (無ければ NULL) */
+void w32_clip_focus(struct w32_clip *clip, struct wl_client *client);
 
 #endif

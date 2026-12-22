@@ -1,6 +1,6 @@
 /*
  * /dev/kvm (LKL のパッチ 0039 の misc デバイス 10:232) の ioctl を、ydkproc が Windows ハイパーバイザー プラットフォーム
- * (WHP) で答える (internal/TODO.md の「/dev/kvm（WHP）」)。.ydk.conf の kvm = true のときだけ (ydkd が YDK_KVM=1 で
+ * (WHP) で答える (internal/backlog.md の「/dev/kvm（WHP）」)。.ydk.conf の kvm = true のときだけ (ydkd が YDK_KVM=1 で
  * 知らせる。トークンを native_gpu の形にし、能力 hypervisorPlatform を足す。ydkd の sandbox.c)。
  *
  * - fd: /dev/kvm (システムの fd) は fstat の rdev で見分ける。VM の fd と vCPU の fd は、KVM_CREATE_VM と KVM_CREATE_VCPU

@@ -5,7 +5,7 @@
     SPDX-License-Identifier: MIT
   </copyright>
 
-  <interface name="ydk_nest_v1" version="1">
+  <interface name="ydk_nest_v1" version="2">
     <description summary="Windows features for the windows of a nested compositor">
       This protocol exists only on yadokari (Linux on Windows), with the win32-rail mode of Weston, which
       shows each toplevel surface as a Windows window and attaches the Windows IME to the window of a surface
@@ -44,9 +44,68 @@
         The helper should end the nested compositor, which may keep running without an output.
       </description>
     </event>
+
+    <request name="get_clipboard" since="2">
+      <description summary="the selection of Weston for the related client">
+        See ydk_nest_clipboard_v1.
+      </description>
+      <arg name="id" type="new_id" interface="ydk_nest_clipboard_v1"/>
+      <arg name="seat" type="object" interface="wl_seat"/>
+    </request>
   </interface>
 
-  <interface name="ydk_ime_input_v1" version="1">
+  <interface name="ydk_nest_clipboard_v1" version="2">
+    <description summary="relay between the selections of Weston and of the related client">
+      A nested compositor keeps its own selection and does not use wl_data_device of Weston. The helper
+      connects the two with this object and with ext-data-control-v1 of the nested compositor. Weston's
+      selection includes the text of the Windows clipboard.
+
+      As with wl_data_device, the selection of Weston is announced only while a surface of the related client
+      has the keyboard focus: when it gains the focus, if the selection changed since the last announcement,
+      and when the selection changes while it has the focus. The selection made with set_selection is not
+      announced back. The data goes directly through the passed file descriptors.
+    </description>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="offer">
+      <description summary="add a MIME type to the next set_selection"/>
+      <arg name="mime_type" type="string"/>
+    </request>
+    <request name="set_selection">
+      <description summary="make the offered types the selection of Weston">
+        The types given with offer since the last set_selection become the selection. Without any, nothing
+        happens. The serial is chosen by the helper and comes back in the send event.
+      </description>
+      <arg name="serial" type="uint"/>
+    </request>
+    <request name="receive">
+      <description summary="read the announced selection">
+        The serial is that of the selection event. If it is not the current selection any more, the file
+        descriptor is closed without any data.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="mime_type" type="string"/>
+      <arg name="fd" type="fd"/>
+    </request>
+
+    <event name="offer">
+      <description summary="a MIME type of the next selection event"/>
+      <arg name="mime_type" type="string"/>
+    </event>
+    <event name="selection">
+      <description summary="the selection of Weston has the types of the preceding offer events"/>
+      <arg name="serial" type="uint"/>
+    </event>
+    <event name="send">
+      <description summary="write the data of the selection made with set_selection(serial) to fd and close it"/>
+      <arg name="serial" type="uint"/>
+      <arg name="mime_type" type="string"/>
+      <arg name="fd" type="fd"/>
+    </event>
+  </interface>
+
+  <interface name="ydk_ime_input_v1" version="2">
     <description summary="text input for the surfaces of the related client">
       The requests and the events are those of zwp_text_input_v3 without the surface arguments: enter and
       leave tell that a surface of the related client gains or loses the keyboard focus. While it is enabled

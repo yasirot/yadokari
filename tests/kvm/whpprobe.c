@@ -1,5 +1,5 @@
 /*
- * /dev/kvm (WHP) の下調べ (docs/TODO.md の「/dev/kvm（WHP）」)。閉じ込めた ydkproc と同じ形で WHP を呼べるか、どの持ち方の
+ * /dev/kvm (WHP) の下調べ (internal/backlog.md の「/dev/kvm（WHP）」)。閉じ込めた ydkproc と同じ形で WHP を呼べるか、どの持ち方の
  * メモリを WHvMapGpaRange に渡せるかを見る。
  *
  *   clang -O2 -fuse-ld=lld -o whpprobe.exe tests/kvm/whpprobe.c -lwinhvplatform -Wl,-delayload=winhvplatform.dll

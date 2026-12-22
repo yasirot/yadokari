@@ -1,6 +1,6 @@
 /*
- * ウイルス対策 (Defender、ESET の HIPS) の下での、yadokari が使う Windows の操作ごとの重さ (docs/TODO.md の
- * 「ウイルス対策（Defender、ESET）」の 1)。保護の無いときの値と桁が違うものが保護の分。
+ * ウイルス対策 (Defender、ESET の HIPS) の下での、yadokari が使う Windows の操作ごとの重さ (結果は
+ * internal/history/perf-log.md の「Defender の下での操作ごとの重さ」)。保護の無いときの値と桁が違うものが保護の分。
  *
  *   clang -O2 -o avbench.exe tests/perf/avbench.c        (MSYS2 の clang64)
  *   avbench [-n 回数] [-d フォルダ] [項目...]            (項目を省くと全部。-d はファイルの項目の置き場で、既定は

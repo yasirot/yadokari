@@ -82,8 +82,9 @@ flowchart TB
 ```
 
 ydkd は ydk.conf の名前ごとに 1 つ動く。一時実行（最初のプロセスが終わると全体が終わる）と、常駐（`ydkd serve`）の
-2 通りがある。LKL は Linux 6.12 を nommu、CPU 1 つで動かしている。ydk.conf の `split = true` では、LKL を動かす側を
-別の ydkd.exe に分けてサンドボックスに入れ、Windows に触る操作は仲介役（broker）の ydkd が行う（[ydkd-split.md](ydkd-split.md)）。
+2 通りがある。LKL は Linux 6.12 を nommu で動かしている。LKL の CPU は既定で物理コアの数の半分（1〜4。.ydk.conf の
+`cpus`）。ydk.conf の `split = true` では、LKL を動かす側を別の ydkd.exe に分けてサンドボックスに入れ、Windows に触る
+操作は仲介役（broker）の ydkd が行う（[ydkd-split.md](ydkd-split.md)）。
 
 | 部品 | 役目 | ソース |
 |---|---|---|

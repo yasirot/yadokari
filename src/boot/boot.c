@@ -440,7 +440,7 @@ static void winenv_fetch(void)
 	}
 }
 
-/* LKL のメモリ (boot_set_memory_mb)。0 は既定: 最初は 256M、上限は 4G (RAM の半分のほうが小さければそれ) */
+/* LKL のメモリ (boot_set_memory_mb)。0 は既定 (memory_defaults): 最初は 1G、上限は 4G (RAM の半分のほうが小さければそれ) */
 static unsigned memory_min_mb, memory_max_mb;
 
 void boot_set_memory_mb(unsigned min_mb, unsigned max_mb)

@@ -19,6 +19,11 @@
  * 見てから手放す (seat は cancel を呼んだ後に destroy_signal の listener を外すので、cancel の中で解放すると
  * 外す前の listener を回すことになる)
  *
+ * 入れ子のコンポジタ (sway など) は自分の選択を持ち、Weston の wl_data_device を使わない。ydk-nest が ydk_nest_clipboard_v1
+ * (ydk-nest-v1.xml) と子の ext-data-control-v1 で両方をつなぐ。ここでは中身を読まず、fd を渡すだけにする (Windows の
+ * クリップボードは、子の中のアプリが貼り付けるときに初めて読む)。Weston の選択を知らせるのは、wl_data_device と同じく、その
+ * コンポジタの窓にキーボードのフォーカスがある間だけ
+ *
  * Copyright © 2026 yasirot and the yadokari contributors
  * SPDX-License-Identifier: MIT
  */
@@ -38,6 +43,7 @@
 #include <libweston/libweston.h>
 #include <libweston/zalloc.h>
 #include "shared/helpers.h"
+#include "ydk-nest-v1-server-protocol.h"
 #include "clip.h"
 
 #define CLIP_MAX (16u << 20) /* これより大きい文字はやり取りしない */
@@ -75,6 +81,31 @@ struct w32_clip {
 	struct weston_data_source *in_from;
 	struct wl_list writers;
 	struct wl_list drains;
+	struct wl_list nests;
+	struct wl_client *focus; /* キーボードのフォーカスのあるクライアント (比べるだけ) */
+	uint32_t gen;            /* 選択が変わるたびに増える */
+};
+
+#define NEST_MIMES 64     /* 中継する形の数 */
+#define NEST_MIME_MAX 256 /* 形の名前の長さ (Wayland の 1 つのメッセージは 4096 バイトまで) */
+
+/* ydk-nest が子のコンポジタの選択を表すデータソース */
+struct nest_source {
+	struct weston_data_source base;
+	struct nest_clip *nc;
+	uint32_t serial;
+};
+
+/* ydk_nest_clipboard_v1 */
+struct nest_clip {
+	struct wl_list link;
+	struct wl_resource *resource;
+	struct w32_clip *clip;   /* 壊した後は NULL */
+	struct wl_client *owner; /* 入れ子のコンポジタ (無くなったら NULL) */
+	struct wl_listener owner_destroy;
+	struct wl_array pending;    /* offer で受けた形 (char *) */
+	struct nest_source *source; /* 今の選択 (ほかのものに変わったら NULL) */
+	uint32_t sent;              /* 最後に知らせた選択 (clip->gen)。自分の選択のときも進める */
 };
 
 /* 読むのをやめたパイプ: 閉じると、書いている側が Weston の中 (clipboard.c の控え、XWM) なら SIGPIPE で Weston ごと
@@ -459,6 +490,203 @@ static void read_start(struct w32_clip *clip, struct weston_data_source *src)
 	src->send(src, mime, p[1]); /* p[1] は send が持つ (閉じる) */
 }
 
+/* --- 入れ子のコンポジタとの中継 (ydk_nest_clipboard_v1) ------------------------------------------------- */
+
+static void mimes_free(struct wl_array *a)
+{
+	char **m;
+	wl_array_for_each(m, a)
+		free(*m);
+	wl_array_release(a);
+	wl_array_init(a);
+}
+
+static void nest_src_accept(struct weston_data_source *base, uint32_t serial, const char *mime_type)
+{
+}
+
+static void nest_src_cancel(struct weston_data_source *base)
+{
+	/* 手放すのは selection_changed で (頭の説明) */
+}
+
+static void nest_src_send(struct weston_data_source *base, const char *mime_type, int32_t fd)
+{
+	struct nest_source *s = container_of(base, struct nest_source, base);
+	ydk_nest_clipboard_v1_send_send(s->nc->resource, s->serial, mime_type, fd);
+	close(fd);
+}
+
+static void nest_source_free(struct nest_source *s)
+{
+	wl_signal_emit(&s->base.destroy_signal, &s->base);
+	mimes_free(&s->base.mime_types);
+	free(s);
+}
+
+/* 今の選択を、まだ知らせていなければ ydk-nest に知らせる */
+static void nest_announce(struct nest_clip *nc)
+{
+	struct w32_clip *clip = nc->clip;
+	struct weston_data_source *src = clip->seat->selection_data_source;
+	if (src && nc->source && src == &nc->source->base) {
+		nc->sent = clip->gen; /* 子のコンポジタのもの */
+		return;
+	}
+	/* 選択が空になっただけなら子のものは変えない (GTK はコピーのたびに一度空にする) */
+	if (!src || !nc->owner || clip->focus != nc->owner || nc->sent == clip->gen)
+		return;
+	char **m;
+	int n = 0;
+	wl_array_for_each(m, &src->mime_types)
+		if (*m && strlen(*m) <= NEST_MIME_MAX && n < NEST_MIMES) {
+			ydk_nest_clipboard_v1_send_offer(nc->resource, *m);
+			n++;
+		}
+	if (!n)
+		return;
+	nc->sent = clip->gen;
+	ydk_nest_clipboard_v1_send_selection(nc->resource, nc->sent);
+}
+
+static void nest_clip_destroy(struct wl_client *client, struct wl_resource *resource)
+{
+	wl_resource_destroy(resource);
+}
+
+static void nest_clip_offer(struct wl_client *client, struct wl_resource *resource, const char *mime_type)
+{
+	struct nest_clip *nc = wl_resource_get_user_data(resource);
+	if (strlen(mime_type) > NEST_MIME_MAX || nc->pending.size / sizeof(char *) >= NEST_MIMES)
+		return;
+	char *d = strdup(mime_type);
+	char **m = d ? wl_array_add(&nc->pending, sizeof *m) : NULL;
+	if (m)
+		*m = d;
+	else
+		free(d);
+}
+
+static void nest_clip_set_selection(struct wl_client *client, struct wl_resource *resource, uint32_t serial)
+{
+	struct nest_clip *nc = wl_resource_get_user_data(resource);
+	struct w32_clip *clip = nc->clip;
+	if (!clip || !nc->pending.size)
+		return;
+	struct nest_source *s = zalloc(sizeof *s);
+	if (!s) {
+		wl_client_post_no_memory(client);
+		return;
+	}
+	wl_signal_init(&s->base.destroy_signal);
+	s->base.resource = NULL; /* data-device.c は wl_data_source とみる */
+	s->base.accept = nest_src_accept;
+	s->base.send = nest_src_send;
+	s->base.cancel = nest_src_cancel;
+	s->base.mime_types = nc->pending;
+	wl_array_init(&nc->pending);
+	s->nc = nc;
+	s->serial = serial;
+	struct nest_source *old = nc->source;
+	nc->source = s;
+	weston_seat_set_selection(clip->seat, &s->base, wl_display_next_serial(clip->display));
+	if (clip->seat->selection_data_source != &s->base) {
+		/* 断られた (seat は s を持っていない) */
+		nc->source = old;
+		nest_source_free(s);
+		return;
+	}
+	if (old)
+		nest_source_free(old);
+}
+
+static void nest_clip_receive(struct wl_client *client, struct wl_resource *resource, uint32_t serial,
+			      const char *mime_type, int32_t fd)
+{
+	struct nest_clip *nc = wl_resource_get_user_data(resource);
+	struct w32_clip *clip = nc->clip;
+	struct weston_data_source *src = clip ? clip->seat->selection_data_source : NULL;
+	if (src && serial == nc->sent && serial == clip->gen && !(nc->source && src == &nc->source->base))
+		src->send(src, mime_type, fd); /* fd は send が持つ (閉じる) */
+	else
+		close(fd);
+}
+
+static const struct ydk_nest_clipboard_v1_interface nest_clip_impl = {
+	.destroy = nest_clip_destroy,
+	.offer = nest_clip_offer,
+	.set_selection = nest_clip_set_selection,
+	.receive = nest_clip_receive,
+};
+
+static void nest_owner_destroyed(struct wl_listener *l, void *data)
+{
+	struct nest_clip *nc = container_of(l, struct nest_clip, owner_destroy);
+	wl_list_remove(&nc->owner_destroy.link);
+	wl_list_init(&nc->owner_destroy.link);
+	nc->owner = NULL;
+}
+
+static void nest_clip_resource_destroyed(struct wl_resource *resource)
+{
+	struct nest_clip *nc = wl_resource_get_user_data(resource);
+	wl_list_remove(&nc->link);
+	wl_list_remove(&nc->owner_destroy.link);
+	if (nc->source)
+		nest_source_free(nc->source); /* 選択なら空になり、clipboard.c が控えを選択にする */
+	mimes_free(&nc->pending);
+	free(nc);
+}
+
+void w32_clip_nest_create(struct w32_clip *clip, struct wl_client *caller, struct wl_client *rel, uint32_t version, uint32_t id)
+{
+	struct nest_clip *nc = zalloc(sizeof *nc);
+	if (nc)
+		nc->resource = wl_resource_create(caller, &ydk_nest_clipboard_v1_interface, version, id);
+	if (!nc || !nc->resource) {
+		free(nc);
+		wl_client_post_no_memory(caller);
+		return;
+	}
+	wl_resource_set_implementation(nc->resource, &nest_clip_impl, nc, nest_clip_resource_destroyed);
+	wl_array_init(&nc->pending);
+	wl_list_init(&nc->link);
+	nc->owner = rel;
+	nc->owner_destroy.notify = nest_owner_destroyed;
+	wl_client_add_destroy_listener(rel, &nc->owner_destroy);
+	if (!clip)
+		return;
+	nc->clip = clip;
+	nc->sent = clip->gen - 1;
+	wl_list_insert(&clip->nests, &nc->link);
+	weston_log("win32: 入れ子のコンポジタとクリップボードをつなぎました (ydk_nest_clipboard_v1)\n");
+	nest_announce(nc);
+}
+
+void w32_clip_focus(struct w32_clip *clip, struct wl_client *client)
+{
+	struct nest_clip *nc;
+	if (!clip)
+		return;
+	clip->focus = client;
+	wl_list_for_each(nc, &clip->nests, link)
+		nest_announce(nc);
+}
+
+static void nests_selection_changed(struct w32_clip *clip, struct weston_data_source *src)
+{
+	struct nest_clip *nc;
+	clip->gen++;
+	wl_list_for_each(nc, &clip->nests, link) {
+		if (nc->source && src != &nc->source->base) {
+			struct nest_source *old = nc->source;
+			nc->source = NULL;
+			nest_source_free(old);
+		}
+		nest_announce(nc);
+	}
+}
+
 static void selection_changed(struct wl_listener *l, void *data)
 {
 	struct w32_clip *clip = container_of(l, struct w32_clip, selection_listener);
@@ -469,6 +697,7 @@ static void selection_changed(struct wl_listener *l, void *data)
 		clip->source = NULL;
 		src_unref(old);
 	}
+	nests_selection_changed(clip, src);
 	if (!src || src->accept == src_accept)
 		return;
 	/* 同じ相手をもう読んでいる: Linux のアプリが前の選択を捨ててから新しいものを選ぶと (GTK の Wayland)、選択が一度
@@ -513,6 +742,7 @@ struct w32_clip *w32_clip_create(struct weston_seat *seat, w32_handle hwnd)
 	clip->in_fd = -1;
 	wl_list_init(&clip->writers);
 	wl_list_init(&clip->drains);
+	wl_list_init(&clip->nests);
 	clip->listening = w32.AddClipboardFormatListener(hwnd) != 0;
 	weston_log("win32: Windows のクリップボードの変化を%s\n", clip->listening ? "受けます" : "受けられません");
 	if (!clip->listening)
@@ -529,6 +759,17 @@ void w32_clip_destroy(struct w32_clip *clip)
 	if (!clip)
 		return;
 	wl_list_remove(&clip->selection_listener.link);
+	/* 残っている resource は後で壊れる (クライアントが切れるとき)。clip を指さないようにする */
+	struct nest_clip *nc, *ncn;
+	wl_list_for_each_safe(nc, ncn, &clip->nests, link) {
+		struct nest_source *s = nc->source;
+		nc->source = NULL;
+		nc->clip = NULL;
+		wl_list_remove(&nc->link);
+		wl_list_init(&nc->link);
+		if (s)
+			nest_source_free(s);
+	}
 	if (clip->listening)
 		w32.RemoveClipboardFormatListener(clip->hwnd);
 	read_cancel_(clip, true);

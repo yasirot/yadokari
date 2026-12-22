@@ -138,7 +138,7 @@ struct w32_window {
 	bool moving;          /* ボタンを押したまま窓の位置が変わった (動かしている間はカーソルのあるモニターにする) */
 	pixman_box32_t lbox;  /* ビューを合わせた四角 (論理の画素。sync_windows が作る) */
 	/* win32-gpu-rail: 段ごとに今出しているもの。段が減ったり中身が替わったりしたら weston.log に出す (中身の段が抜けて
-	 * 窓が透ける件の調べ。TODO.md) */
+	 * 窓が透ける件の調べ。internal/history/win32-rail-log.md) */
 	struct w32_layer_note {
 		uintptr_t surface; /* 比べるだけ (指す先は見ない)。0 なら段が無い */
 		int w, h;
@@ -2922,7 +2922,7 @@ static void w32_run(struct weston_compositor *c)
 	struct w32_backend *b = to_w32_backend(c);
 	seat_create(b);
 	b->clip = w32_clip_create(&b->seat, b->msg_hwnd);
-	b->ti = w32_ti_create(&b->seat, ti_window, b);
+	b->ti = w32_ti_create(&b->seat, b->clip, ti_window, b);
 	weston_log("win32: 日本語入力 (text-input-v3) %s\n", b->ti ? "を出します" : "を出せません");
 	b->frac = w32_frac_create(c, frac_initial, b);
 	weston_log("win32: 表示スケール (wp_fractional_scale_v1) %s\n", b->frac ? "を知らせます" : "を知らせられません");

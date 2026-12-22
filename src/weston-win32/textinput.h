@@ -13,12 +13,15 @@
 #include "w32api.h"
 
 struct w32_ti;
+struct w32_clip;
 
 /* s を出している Windows の窓と、s の原点の、その窓のクライアントの座標 (画面の画素) での位置、論理の画素から画面の
  * 画素への倍率 (HiDPI)。窓が無ければ NULL */
 typedef w32_handle (*w32_ti_window_fn)(void *data, struct weston_surface *s, int32_t *ox, int32_t *oy, double *scale);
 
-struct w32_ti *w32_ti_create(struct weston_seat *seat, w32_ti_window_fn window, void *data);
+/* clip は入れ子のコンポジタとの中継 (ydk_nest_v1.get_clipboard) に使う (NULL でもよい)。ti より先に壊してよいが、その間に
+ * Wayland の処理を回さないこと */
+struct w32_ti *w32_ti_create(struct weston_seat *seat, struct w32_clip *clip, w32_ti_window_fn window, void *data);
 void w32_ti_destroy(struct w32_ti *ti);
 /* WM_IME_COMPOSITION から (回しの上で、Weston の処理の外から)。s は UTF-16 で n 単位。attr は 1 単位に 1 バイト
  * (GCS_COMPATTR。無ければ NULL)、cursor は GCS_CURSORPOS */

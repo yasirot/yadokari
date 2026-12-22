@@ -197,7 +197,9 @@ AppContainer は、制限トークンだけではネットワークを閉じら�
   `tests\win32rail-check.ps1 -Gpu` で見る）
 - **win32-rail（`gui = win32-rail`）**: Weston の ydkproc だけ、ユーザーのデスクトップに置き、サンドボックスを緩める
   （win32k、制限の SID、グループ、拡張ポイントの禁止、クリップボードの制限）。Weston を乗っ取られると、画面のキャプチャ、
-  ほかのアプリのウィンドウのタイトル、クリップボードが読める
+  ほかのアプリのウィンドウのタイトル、クリップボードが読める。入れ子のコンポジタ（sway など）には、ydk-nest が Weston の
+  選択を中継する。知らせるのは、ふつうの Wayland のアプリと同じく、そのウィンドウにキーボードのフォーカスがある間だけ。
+  コンポジタの中では、ext-data-control を使うプログラム（wl-paste など）がどれでも読める
 - **native_gpu（ydk.conf の `native_gpu = true`、既定 false）**: Linux のプログラムに Windows の d3d12.dll を直接呼ばせる
   ディストリは、ydkproc のトークンを UWP のアプリと同じ形にする（グループは有効、管理者系とログオンの SID は deny-only、
   制限の SID は無し）。d3d12.dll と UMD は使い始めたときに読み込まれるため。AppContainer、Low、別のウィンドウステーション、

@@ -13,8 +13,9 @@ yadokari のファイルは、下の表に挙げたものを除いて MIT（ル�
 | `tests/kmod/hello/hello.c` | GPL-2.0 | 試験用のカーネルモジュール |
 | `tests/linux/dxgtest.c` | GPL-2.0 WITH Linux-syscall-note | `/dev/dxg` の試験。構造体を WSL2 のカーネルの `include/uapi/misc/d3dkmthk.h` からコピーした。元のファイルの著作権表示は「Copyright (c) 2019, Microsoft Corporation」 |
 
-`src/ydk-nest/input-method-unstable-v2.xml` は wayland-protocols のファイルで、MIT。著作権は Kristian Høgsberg、
-Intel Corporation などにあり、その表示はファイルの中にある。
+`src/ydk-nest/input-method-unstable-v2.xml` と `src/ydk-nest/ext-data-control-v1.xml` は wayland-protocols のファイルで、MIT と、
+それに近い緩いライセンス（HPND の形）。著作権は、前のものが Kristian Høgsberg、Intel Corporation など、後のものが Simon Ser、
+Ivan Molodetskikh、Neal Gompa にあり、その表示はファイルの中にある。
 
 `patches/` の下のパッチと `tests/gpu/psoreplay/mesa-psodump.patch` は、前後の行に元のコードを含む。その行は元の
 プロジェクトのライセンスに従う。LKL は GPL-2.0、Mesa は MIT など、weston-mirror は MIT である。

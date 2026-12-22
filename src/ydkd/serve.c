@@ -63,7 +63,7 @@ struct opts {
 	const char *envs[MAX_LIST]; /* ydk.conf の env、env2… */
 	int nenvs;
 	/* --memory-min / --memory-max か ydk.conf の memory-min / memory-max (LKL のメモリ。例 1G、512M。最初に min を
-	 * コミットし、足りなければ max まで足す。省くと 256M と 4G)。--memory か ydk.conf の memory (前の書き方) は、
+	 * コミットし、足りなければ max まで足す。省くと 1G と 4G。boot.c の memory_defaults)。--memory か ydk.conf の memory (前の書き方) は、
 	 * 書いていないほうの min と max を両方その値にする (前と同じく、起動の時にその大きさを全部取る) */
 	const char *memory_min, *memory_max, *memory;
 	/* --cpus か ydk.conf の cpus: LKL の CPU の数 (1〜8。省くと物理コアの半分で 1〜4。boot.c の boot_cpus_auto)。2 以上なら、ホストタスクは

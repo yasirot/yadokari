@@ -269,7 +269,7 @@ static int build_tokens(void)
 			goto out;
 	}
 	/* native_gpu の ydkproc の主のトークン (上の sb_native_primary の注釈)。kvm も同じ形にする: WHP の \\.\VidExo は
-	 * 制限の SID が NULL SID の sb_primary では、能力を足しても開けなかった (internal/TODO.md の「/dev/kvm」) */
+	 * 制限の SID が NULL SID の sb_primary では、能力を足しても開けなかった (internal/backlog.md の「/dev/kvm（WHP）」) */
 	if (((sb_native && sb_gpu) || sb_kvm) &&
 	    (!CreateRestrictedToken(me, DISABLE_MAX_PRIVILEGE, ndn, deny_native, 0, NULL, 0, NULL, &sb_native_primary) ||
 	     !SetTokenInformation(sb_native_primary, TokenDefaultDacl, &dd, sizeof dd) || set_low(sb_native_primary) < 0))

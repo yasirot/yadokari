@@ -15,6 +15,9 @@
  * - 日本語入力: 子のコンポジタは Weston の text-input-v3 を使わないので、Windows の IME が付かない。ydk-nest が
  *   子の中で input-method-v2 の IME になり、Weston の ydk_nest_v1 (yadokari だけのプロトコル) で受けた Windows の
  *   IME の変換中と確定の文字を、子の中のアプリの入力欄に渡す。Weston は ydk-nest の子のプロセスの窓だけに付ける
+ * - クリップボード: 子のコンポジタは自分の選択を持ち、Weston の選択 (Windows のクリップボードの文字もここに入る) とは
+ *   つながらない。子の ext-data-control-v1 と Weston の ydk_nest_clipboard_v1 の間で、形の一覧と fd を渡す (中身は読まない)。
+ *   --x11 ではつながない
  * - 窓の枠: ydk_nest_v1.set_frame で、子の窓に Windows の枠 (閉じる、最小化、移動) を付けてもらう
  * - 子が終われば、同じ終了コードで終わる
  *
@@ -38,6 +41,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include "ext-data-control-v1-client-protocol.h"
 #include "input-method-unstable-v2-client-protocol.h"
 #include "ydk-gpu-v1-client-protocol.h"
 #include "ydk-nest-v1-client-protocol.h"
@@ -187,6 +191,7 @@ struct parent {
 	struct wl_seat *seat;
 	struct ydk_nest_v1 *nest;
 	struct ydk_ime_input_v1 *input;
+	struct ydk_nest_clipboard_v1 *clip;
 	/* Weston から: 次の done で子に渡す */
 	char *preedit;
 	int pb, pe;
@@ -203,6 +208,8 @@ struct child {
 	bool active, pending_active;
 	uint32_t hint, purpose;
 	bool available;
+	struct ext_data_control_manager_v1 *dcm;
+	struct ext_data_control_device_v1 *dev;
 };
 
 static struct parent P;
@@ -211,7 +218,7 @@ static struct child C;
 static void parent_global(void *data, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver)
 {
 	if (!strcmp(iface, ydk_nest_v1_interface.name))
-		P.nest = wl_registry_bind(r, name, &ydk_nest_v1_interface, 1);
+		P.nest = wl_registry_bind(r, name, &ydk_nest_v1_interface, ver < 2 ? ver : 2);
 	else if (!strcmp(iface, wl_seat_interface.name) && !P.seat)
 		P.seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
 }
@@ -220,6 +227,8 @@ static void child_global(void *data, struct wl_registry *r, uint32_t name, const
 {
 	if (!strcmp(iface, zwp_input_method_manager_v2_interface.name))
 		C.mgr = wl_registry_bind(r, name, &zwp_input_method_manager_v2_interface, 1);
+	else if (!strcmp(iface, ext_data_control_manager_v1_interface.name))
+		C.dcm = wl_registry_bind(r, name, &ext_data_control_manager_v1_interface, 1);
 	else if (!strcmp(iface, wl_seat_interface.name) && !C.seat)
 		C.seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
 }
@@ -397,6 +406,174 @@ static const struct zwp_input_method_v2_listener im_listener = {
 	im_activate, im_deactivate, im_surrounding, im_cause, im_content_type, im_done, im_unavailable,
 };
 
+/* --- クリップボードの中継 ------------------------------------------------------------------------------------
+ *
+ * 中身は読まず、貼り付ける側の fd をコピーした側に渡す。Weston との間では、選択を serial で区別する。
+ */
+
+/* ydk-nest が子に付けた選択の印 (子から返ってきたものを Weston に戻さないため) */
+static const char NEST_MIME[] = "application/x-yadokari-nest-clipboard";
+#define MAX_MIMES 64
+#define MIME_MAX 256 /* これより長い名前の形は渡さない */
+
+/* 形の一覧 */
+struct mimes {
+	int n;
+	char *m[MAX_MIMES];
+};
+
+static void mimes_add(struct mimes *l, const char *m)
+{
+	if (l->n < MAX_MIMES && strlen(m) <= MIME_MAX && (l->m[l->n] = strdup(m)))
+		l->n++;
+}
+
+static void mimes_clear(struct mimes *l)
+{
+	while (l->n)
+		free(l->m[--l->n]);
+}
+
+/* 子のコンポジタの選択 */
+struct child_offer {
+	struct ext_data_control_offer_v1 *o;
+	struct mimes mimes;
+	bool ours;
+	uint32_t serial; /* Weston に知らせた番号 (0 なら知らせていない) */
+};
+static struct child_offer *cur_offer;
+static uint32_t offer_serial;
+
+static struct mimes parent_mimes; /* Weston から、次の selection の形 */
+
+static void child_offer_free(struct child_offer *co)
+{
+	if (!co)
+		return;
+	ext_data_control_offer_v1_destroy(co->o);
+	mimes_clear(&co->mimes);
+	free(co);
+}
+
+static void co_offer(void *data, struct ext_data_control_offer_v1 *o, const char *mime)
+{
+	struct child_offer *co = data;
+	if (!strcmp(mime, NEST_MIME))
+		co->ours = true;
+	else
+		mimes_add(&co->mimes, mime);
+}
+
+static const struct ext_data_control_offer_v1_listener co_listener = {co_offer};
+
+static void dev_data_offer(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *o)
+{
+	struct child_offer *co = calloc(1, sizeof *co);
+	if (!co) {
+		ext_data_control_offer_v1_destroy(o);
+		return;
+	}
+	co->o = o;
+	ext_data_control_offer_v1_add_listener(o, &co_listener, co);
+}
+
+/* 子の中でコピーされた。つないだときにもうあった選択 (P.clip がまだ無い) と、空になっただけのものは渡さない */
+static void dev_selection(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *o)
+{
+	child_offer_free(cur_offer);
+	cur_offer = o ? ext_data_control_offer_v1_get_user_data(o) : NULL;
+	if (!P.clip || !cur_offer || cur_offer->ours || !cur_offer->mimes.n)
+		return;
+	if (!++offer_serial)
+		offer_serial = 1;
+	cur_offer->serial = offer_serial;
+	for (int i = 0; i < cur_offer->mimes.n; i++)
+		ydk_nest_clipboard_v1_offer(P.clip, cur_offer->mimes.m[i]);
+	ydk_nest_clipboard_v1_set_selection(P.clip, cur_offer->serial);
+}
+
+static void dev_finished(void *data, struct ext_data_control_device_v1 *dev)
+{
+	child_offer_free(cur_offer);
+	cur_offer = NULL;
+	ext_data_control_device_v1_destroy(dev);
+	C.dev = NULL;
+}
+
+/* 選択した文字 (中クリックで貼るもの) は Windows に無いので使わない */
+static void dev_primary(void *data, struct ext_data_control_device_v1 *dev, struct ext_data_control_offer_v1 *o)
+{
+	if (o)
+		child_offer_free(ext_data_control_offer_v1_get_user_data(o));
+}
+
+static const struct ext_data_control_device_v1_listener dev_listener = {dev_data_offer, dev_selection, dev_finished,
+									 dev_primary};
+
+/* 子の中で、Weston の選択 (data は番号) が貼り付けられた */
+static void cs_send(void *data, struct ext_data_control_source_v1 *s, const char *mime, int32_t fd)
+{
+	if (P.clip && strcmp(mime, NEST_MIME))
+		ydk_nest_clipboard_v1_receive(P.clip, (uint32_t)(uintptr_t)data, mime, fd);
+	close(fd);
+}
+
+static void cs_cancelled(void *data, struct ext_data_control_source_v1 *s)
+{
+	ext_data_control_source_v1_destroy(s);
+}
+
+static const struct ext_data_control_source_v1_listener cs_listener = {cs_send, cs_cancelled};
+
+static void pc_offer(void *data, struct ydk_nest_clipboard_v1 *c, const char *mime)
+{
+	mimes_add(&parent_mimes, mime);
+}
+
+/* Weston の選択が変わった (か、変わった後で子の窓にフォーカスが来た) */
+static void pc_selection(void *data, struct ydk_nest_clipboard_v1 *c, uint32_t serial)
+{
+	if (C.dev && parent_mimes.n) {
+		struct ext_data_control_source_v1 *s = ext_data_control_manager_v1_create_data_source(C.dcm);
+		ext_data_control_source_v1_add_listener(s, &cs_listener, (void *)(uintptr_t)serial);
+		for (int i = 0; i < parent_mimes.n; i++)
+			ext_data_control_source_v1_offer(s, parent_mimes.m[i]);
+		ext_data_control_source_v1_offer(s, NEST_MIME);
+		ext_data_control_device_v1_set_selection(C.dev, s);
+	}
+	mimes_clear(&parent_mimes);
+}
+
+/* 子の中でコピーしたものが、外で貼り付けられた */
+static void pc_send(void *data, struct ydk_nest_clipboard_v1 *c, uint32_t serial, const char *mime, int32_t fd)
+{
+	if (C.dev && cur_offer && cur_offer->serial == serial)
+		ext_data_control_offer_v1_receive(cur_offer->o, mime, fd);
+	close(fd);
+}
+
+static const struct ydk_nest_clipboard_v1_listener pc_listener = {pc_offer, pc_selection, pc_send};
+
+/* 子の側と Weston の側をつなぐ (どちらかに口が無ければつながない) */
+static void connect_clipboard(void)
+{
+	if (!C.dcm || !C.seat) {
+		LOG("子のコンポジタに ext-data-control-v1 がありません。クリップボードはつなぎません\n");
+		return;
+	}
+	if (ydk_nest_v1_get_version(P.nest) < YDK_NEST_V1_GET_CLIPBOARD_SINCE_VERSION) {
+		LOG("Weston が古く、クリップボードの中継 (ydk_nest_v1 の版 2) がありません。クリップボードはつなぎません\n");
+		return;
+	}
+	C.dev = ext_data_control_manager_v1_get_data_device(C.dcm, C.seat);
+	ext_data_control_device_v1_add_listener(C.dev, &dev_listener, NULL);
+	if (wl_display_roundtrip(C.d) < 0 || !C.dev)
+		return;
+	P.clip = ydk_nest_v1_get_clipboard(P.nest, P.seat);
+	ydk_nest_clipboard_v1_add_listener(P.clip, &pc_listener, NULL);
+	LOG("クリップボードをつなぎました\n");
+}
+
 /* --- 起動と回し ------------------------------------------------------------------------------------------- */
 
 static pid_t child_pid;
@@ -506,6 +683,7 @@ static bool connect_child(const char *name)
 	struct wl_registry *r = wl_display_get_registry(C.d);
 	wl_registry_add_listener(r, &child_reg, NULL);
 	wl_display_roundtrip(C.d);
+	connect_clipboard();
 	if (!C.mgr || !C.seat) {
 		LOG("子のコンポジタに input-method-v2 がありません。日本語入力はつなぎません\n");
 		return true;
@@ -554,7 +732,13 @@ int main(int argc, char **argv)
 	snprintf(pname, sizeof pname, "%s", parent_name ? parent_name : "wayland-0");
 	if (mesa && setup_mesa(rt))
 		setup_gpu(pname);
-	list_sockets(rt, before, &nbefore);
+	/* つながらないものは数えない: 前のコンポジタ (sway など) が終わるときに残したソケットで、次のコンポジタが同じ名前を使う */
+	char all[MAX_SOCK][64];
+	int nall;
+	list_sockets(rt, all, &nall);
+	for (int i = 0; i < nall; i++)
+		if (can_connect(rt, all[i]))
+			snprintf(before[nbefore++], sizeof before[0], "%s", all[i]);
 
 	child_pid = fork();
 	if (child_pid < 0) {
