@@ -38,6 +38,9 @@ int boot_gpu_needs_ldconfig(void);
 /* boot_kernel の後: d3d12 の OpenGL を既定にするなら、Mesa に選ばせる GPU の名前 (要らなければ "")。しないなら NULL
  * (session.c が GALLIUM_DRIVER=d3d12 と MESA_D3D12_DEFAULT_ADAPTER_NAME を付ける) */
 const char *boot_gpu_gl(void);
+/* boot_kernel の前に呼ぶ: native_gpu (ydk.conf) か。そのときだけ、ユーザーのディストリの glvnd と GBM の置き場に
+ * system.img の yadokari の Mesa (/opt/ydk-mesa-native) を差し込む。違えば前に置いたものを外す (boot.c の boot_mesa_native) */
+void boot_set_native_gpu(int on);
 
 /* boot_kernel の前に呼ぶ: LKL のメモリの大きさ (MB。.ydk.conf の memory-min と memory-max)。最初に min をコミットし、
  * memfd や tmpfs など捨てられないもので足りなくなると max まで足す。ページキャッシュでは増えないので、キャッシュを

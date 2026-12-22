@@ -264,21 +264,37 @@ static const char systemd_start[] =
 	"[ \"$(cat $p/comm 2>/dev/null)\" = systemd ] && grep -qE '^NSpid:[[:space:]]+[0-9]+[[:space:]]+1$' $p/status "
 	"2>/dev/null && echo ${p#/proc/} > " SYSTEMD_PID_FILE " && break 2; done; i=$((i+1)); sleep 0.1; done\n";
 
+/*
+ * systemd の無いとき: D-Bus の system bus (/run/dbus/system_bus_socket) を起こす。Debian の service dbus start や
+ * Alpine の OpenRC と同じく dbus-daemon --system (system.conf の <fork/> で、待ち受けができてから戻る)。無いと
+ * system bus につなぐものが起動してすぐ落ち、起こす側が起こし直し続ける (KDE の bluedevil と obexd の
+ * 「Activating service name='org.bluez.obex'」が続く)。polkitd や upowerd などは、頼まれたときに起動される
+ * ようになる。dbus-daemon が無いディストリや、もう動いているときは何もしない。/run は起動のたびに作り直す tmpfs
+ */
+static const char sysbus_start[] =
+	"if [ ! -S /run/dbus/system_bus_socket ] && command -v dbus-daemon >/dev/null 2>&1; then "
+	"mkdir -p /run/dbus && rm -f /run/dbus/pid && dbus-daemon --system </dev/null >/dev/null; fi\n";
+
 char *session_linux_conf(void)
 {
-	char *buf, boot[4096], sd[16];
-	if (read_lkl_file("/etc/ydk.conf", &buf) < 0)
-		return NULL;
-	wslconf_get(buf, "user", "default", conf_default_user, sizeof conf_default_user);
-	wslconf_get(buf, "boot", "command", boot, sizeof boot);
-	wslconf_get(buf, "boot", "systemd", sd, sizeof sd);
-	free(buf);
+	char *buf, boot[4096] = "", sd[16] = "";
+	if (read_lkl_file("/etc/ydk.conf", &buf) >= 0) {
+		wslconf_get(buf, "user", "default", conf_default_user, sizeof conf_default_user);
+		wslconf_get(buf, "boot", "command", boot, sizeof boot);
+		wslconf_get(buf, "boot", "systemd", sd, sizeof sd);
+		free(buf);
+	}
 	if (conf_default_user[0])
 		lkr_log("/etc/ydk.conf: 既定のユーザーは %s です", conf_default_user);
 	int systemd = !_stricmp(sd, "true") || !strcmp(sd, "1") || !_stricmp(sd, "yes");
 	conf_systemd = systemd;
-	if (!systemd)
-		return boot[0] ? strdup(boot) : NULL;
+	if (!systemd) {
+		/* system bus を [boot] command より先に (そのコマンドが D-Bus を使うものを起動してもよいように) */
+		size_t n = sizeof sysbus_start + strlen(boot);
+		char *cmd = malloc(n);
+		snprintf(cmd, n, "%s%s", sysbus_start, boot);
+		return cmd;
+	}
 	lkr_log("/etc/ydk.conf: systemd を PID 1 として起動します");
 	/*
 	 * 既定のユーザーのユーザーの systemd (user@<uid>.service) も起動する。WSL は systemd のとき、シェルを開くとログインの
@@ -428,7 +444,8 @@ static void find_groups(const struct pwent *pw, struct server_cred *c)
 }
 
 /* /usr/lib/wsl/lib は GPU の部品 (nvidia-smi。boot.c の boot_gpu)。WSL2 も最後に足す */
-#define SESSION_PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib"
+/* 最後の /mnt/ydkg/distro/opt/ydk/bin は system.img の道具 (ydk-start-session。tools/image/system-setup.sh) */
+#define SESSION_PATH "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/lib/wsl/lib:/mnt/ydkg/distro/opt/ydk/bin"
 
 /* "PATH=" SESSION_PATH と、interop を入れたときは Windows の PATH (interop.c の interop_winpath。WSL の
  * appendWindowsPath)。interop_start の後で 1 度だけ作る */
@@ -471,6 +488,70 @@ const char *session_conf_env(const char *name)
 		if (!strncmp(conf_env[i], name, n) && conf_env[i][n] == '=')
 			v = conf_env[i] + n + 1;
 	return v;
+}
+
+/*
+ * /etc/profile.d/ydk-gpu.sh: ydk のセッションに付ける GPU の環境変数 (start_process の GALLIUM_DRIVER など) を、ログイン
+ * シェルにも付ける。su -l (term の端末など) や環境を作り直すログインでは、ydk が付けた値が消える。消えると Mesa は
+ * llvmpipe になり (GALLIUM_DRIVER が無い)、d3d12 を既定にする ydk-mesa は内蔵の GPU を選ぶ。デスクトップの PC の
+ * 使っていない Intel の iGPU で入れ子の KWin が描き、ドライバーがタイムアウトして Windows の画面ごと止まった。
+ * 値は ydk.conf の env を先に使う (セッションと同じ)。すでに付いている変数は変えない (ydk -e や自分で付けたもの)。
+ * d3d12 の OpenGL を既定にしない起動では消す
+ */
+#define GPU_PROFILE "/etc/profile.d/ydk-gpu.sh"
+
+void session_gpu_profile(void)
+{
+	if (L(__lkl__NR_faccessat, LKL_AT_FDCWD, "/etc/profile.d", 0, 0) < 0)
+		return;
+	const char *gl = boot_gpu_gl();
+	if (!gl) {
+		L(__lkl__NR_unlinkat, LKL_AT_FDCWD, GPU_PROFILE, 0, 0);
+		return;
+	}
+	static const char *const names[] = {"GALLIUM_DRIVER", "GALLIUM_THREAD", "MESA_D3D12_DEFAULT_ADAPTER_NAME"};
+	const char *vals[] = {"d3d12", "0", gl[0] ? gl : NULL};
+	char prof[4096];
+	size_t len = (size_t)snprintf(prof, sizeof prof,
+				      "# yadokari: GPU の OpenGL の既定 (ydkd が起動のたびに書く)。ydk で入ったときと同じ値を、su -l などで\n"
+				      "# 環境変数が消えたログインシェルにも付ける。付いているものは変えない (ydk.conf の env で値を替えられる)\n");
+	for (int i = 0; i < 3; i++) {
+		const char *c = session_conf_env(names[i]);
+		const char *v = c ? c : vals[i];
+		if (!v)
+			continue;
+		/* ' で囲む (中の ' は '\'') */
+		char q[1024];
+		size_t ql = 0;
+		q[ql++] = '\'';
+		for (const char *s = v; *s && ql < sizeof q - 6; s++) {
+			if (*s == '\'' || *s == '\n') {
+				if (*s == '\n')
+					continue;
+				memcpy(q + ql, "'\\''", 4);
+				ql += 4;
+			} else
+				q[ql++] = *s;
+		}
+		q[ql++] = '\'';
+		q[ql] = 0;
+		if (len < sizeof prof)
+			len += (size_t)snprintf(prof + len, sizeof prof - len, "[ -n \"${%s+x}\" ] || export %s=%s\n", names[i],
+						names[i], q);
+	}
+	if (len >= sizeof prof)
+		return;
+	char *cur = NULL;
+	long long n = read_lkl_file(GPU_PROFILE, &cur);
+	int same = n >= 0 && !strcmp(cur, prof);
+	free(cur);
+	if (same)
+		return;
+	long long fd = L(__lkl__NR_openat, LKL_AT_FDCWD, GPU_PROFILE, LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC | LKL_O_CLOEXEC, 0644);
+	if (fd < 0 || L(__lkl__NR_write, fd, prof, len, 0) != (long long)len)
+		lkr_log("%s を書けません", GPU_PROFILE);
+	if (fd >= 0)
+		L(__lkl__NR_close, fd, 0, 0, 0);
 }
 
 /* 環境変数を足す。同じ名前があれば置き換える */
@@ -920,6 +1001,8 @@ static int start_process(struct session *s, const struct lkc_start *st, uint32_t
 			/* d3d12 を Mesa の threaded context で動かすと、GPU の WebRender の Firefox が解放した GPU のメモリを読み、
 			 * 絵が崩れ、GPU がタイムアウトしてデバイスを失う (WSLg でも同じ。Mesa 25.2.8。internal/history/win32-rail-log.md) */
 			env_put(env, &ec, "GALLIUM_THREAD=0");
+			/* native_gpu で差し込んだ yadokari の Mesa は、この名前より Weston が絵を出す GPU を先に選ぶ (patches/mesa-android
+			 * の 0004)。名前はディストリの Mesa (X のアプリ) のため */
 			if (gl[0]) {
 				snprintf(e_gpuname, sizeof e_gpuname, "MESA_D3D12_DEFAULT_ADAPTER_NAME=%s", gl);
 				env_put(env, &ec, e_gpuname);

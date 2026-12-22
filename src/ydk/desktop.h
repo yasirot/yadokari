@@ -38,5 +38,16 @@ int desktop_rail_ensure(const char *name);
  * 同じ名前があれば足さない。100% なら何もしない。新しい envc を返す
  */
 int desktop_rail_scale_env(const char *name, const char **env, int envc, int max);
+/*
+ * gui = win32-rail (win32-gpu-rail) のとき、動かすコマンドがデスクトップのセッション (Hyprland、sway などの
+ * コンポジタや startxfce4 などの X のセッション) なら、ydk-start-session --exec を前に付けて、Weston のウィンドウ 1 枚の中で
+ * 動かす (internal/gui.md の「セッションをウィンドウで」)。ydk.conf の gui-session = off ならしない。付けたら 1
+ */
+int desktop_session_wrap(const char *name, char ***cmdv, int *cmdc);
+/*
+ * gui = win32-rail (win32-gpu-rail) のとき、セッションに表示倍率 (%) を YDK_GUI_SCALE として足す。ydk.conf の gui-scale が
+ * 数ならそれ、ほかは主モニターの表示倍率。ydk-start-session が X のセッションの大きさと DPI に使う。新しい envc を返す
+ */
+int desktop_scale_env(const char *name, const char **env, int envc, int max);
 
 #endif

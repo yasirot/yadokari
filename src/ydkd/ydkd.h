@@ -182,6 +182,8 @@ int sandbox_limit_gui_job(HANDLE job);
 int session_run_detached(const char *cmd);
 /* ydk.conf の env で付けた値 (session.c。無ければ NULL) */
 const char *session_conf_env(const char *name);
+/* /etc/profile.d/ydk-gpu.sh に、セッションと同じ GPU の環境変数を書く (su -l などで消えたログインシェルのため) */
+void session_gpu_profile(void);
 /* Waydroid の overlay に GPU の部品を置く / 外す (waydroid.c) */
 void waydroid_gpu_sync(int on, const char *adapter);
 /* システムディストリ (boot_set_system) に chroot して root で /bin/sh -c cmd を動かす。envs は NULL で終わる
@@ -191,7 +193,8 @@ int session_run_system(const char *cmd, const char *const *envs);
 int session_add_env(const char *kv);
 /* ydk.conf の upper を --no-upper で外して動いている。LKC_F_NOUPPER の無いセッションを断る (lkc.h) */
 void session_set_upper_skipped(int on);
-/* Linux 側の /etc/ydk.conf を読む ([user] default を覚える)。[boot] command を返す (malloc。無ければ NULL) */
+/* Linux 側の /etc/ydk.conf を読む ([user] default を覚える)。起動時に root で動かすものを返す (malloc。systemd の
+ * 無いときは D-Bus の system bus を起こすものと [boot] command、[boot] systemd = true なら systemd を起動するもの) */
 char *session_linux_conf(void);
 /* main の wait4 が受け取ったプロセスの終了を知らせる */
 void session_exited(long pid, int status);

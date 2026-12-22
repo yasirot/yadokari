@@ -138,6 +138,22 @@ int desktop_rail_scale_env(const char *name, const char **env, int envc, int max
 	return envc;
 }
 
+int desktop_scale_env(const char *name, const char **env, int envc, int max)
+{
+	static char e[32];
+	if (envc >= max || env_given(name, env, envc, "YDK_GUI_SCALE"))
+		return envc;
+	char v[16];
+	int pct = 0;
+	if (ydkconf_get(name, "gui-scale", v, sizeof v) && _stricmp(v, "auto"))
+		pct = atoi(v);
+	if (pct < 100 || pct > 500)
+		pct = primary_scale_percent();
+	snprintf(e, sizeof e, "YDK_GUI_SCALE=%d", pct);
+	env[envc++] = e;
+	return envc;
+}
+
 int desktop_rail_ensure(const char *name)
 {
 	if (rail_connected())
@@ -485,6 +501,52 @@ int desktop_start(const char *name, const char *mode, const char **user, char **
 	*cmdv = v;
 	*cmdc = 3 + n;
 	return 0;
+}
+
+/* ydk-start-session (system.img の /opt/ydk/bin。tools/image/system-setup.sh) が窓 1 枚で動かすセッションのコマンド。
+ * 最初の語の名前 (パスを除いたもの) で見る。Wayland か X かは ydk-start-session がセッションの .desktop から決める */
+static const char *const session_cmds[] = {
+	/* Wayland のコンポジタ */
+	"Hyprland", "hyprland", "start-hyprland", "sway", "labwc", "niri", "niri-session", "river", "wayfire", "cage",
+	"kwin_wayland", "startplasma-wayland", "weston", "hikari", "dwl", "mango",
+	/* X のセッションとウィンドウマネージャ */
+	"startxfce4", "xfce4-session", "startplasma-x11", "startlxde", "lxsession", "startlxqt", "lxqt-session",
+	"mate-session", "cinnamon-session", "openbox-session", "i3", "awesome", "startfluxbox", "icewm-session", "jwm",
+	"xmonad", "dwm", "bspwm", "herbstluftwm", "spectrwm", "fvwm3", "enlightenment_start",
+};
+
+#define YDK_SESSION "/mnt/ydkg/distro/opt/ydk/bin/ydk-start-session"
+
+int desktop_session_wrap(const char *name, char ***cmdv, int *cmdc)
+{
+	if (*cmdc < 1)
+		return 0;
+	char v[16];
+	if (ydkconf_get(name, "gui-session", v, sizeof v)) {
+		if (!strcmp(v, "off"))
+			return 0;
+		if (strcmp(v, "auto"))
+			fprintf(stderr, "ydk: ydk.conf の gui-session には auto か off を書いてください (%s)。auto にします\n", v);
+	}
+	const char *c = (*cmdv)[0], *b = strrchr(c, '/');
+	b = b ? b + 1 : c;
+	int hit = 0;
+	for (size_t i = 0; i < sizeof session_cmds / sizeof session_cmds[0] && !hit; i++)
+		hit = !strcmp(b, session_cmds[i]);
+	if (!hit)
+		return 0;
+	char **nv = malloc((size_t)(*cmdc + 3) * sizeof *nv);
+	if (!nv)
+		return 0;
+	nv[0] = YDK_SESSION, nv[1] = "--exec";
+	for (int i = 0; i < *cmdc; i++)
+		nv[2 + i] = (*cmdv)[i];
+	nv[*cmdc + 2] = NULL;
+	*cmdv = nv;
+	*cmdc += 2;
+	fprintf(stderr, "ydk: %s をデスクトップのセッションとして、Weston のウィンドウ 1 枚の中で動かします (ydk-start-session。"
+			"やめるなら ydk.conf に gui-session = off)\n", b);
+	return 1;
 }
 
 /* ydkrdp.exe -r は窓を出さず、Linux のアプリの窓を 1 枚ずつ出す。mstsc で RemoteApp の形にするには .rdp ファイルが

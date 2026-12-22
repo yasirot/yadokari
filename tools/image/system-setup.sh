@@ -69,6 +69,21 @@ if [ -f "$M" ]; then
 else
 	echo "system-setup: $M が無いので、読み戻さない Mesa は入りません (先に tools/build/mesa-ydk.sh を動かしてください)" >&2
 fi
+# native_gpu のディストリに ydkd が差し込む Mesa (Windows の d3d12.dll を直接呼ぶ。tools/build/mesa-ydk-native.sh が作る)。
+# ユーザーのディストリからは /mnt/ydkg/distro/opt/ydk-mesa-native に見え、ydkd が glvnd と GBM の置き場から指す
+# (src/boot/boot.c の boot_mesa_native)
+M=$(dirname "$0")/../../build/ydk-mesa-native.tar
+rm -rf /opt/ydk-mesa-native
+if [ -f "$M" ]; then
+	tar -C / --no-same-owner -xf "$M" opt/ydk-mesa-native
+	chmod -R a+rX /opt/ydk-mesa-native
+else
+	echo "system-setup: $M が無いので、native_gpu の Mesa は入りません (先に tools/build/mesa-ydk-native.sh を動かしてください)" >&2
+fi
+# ユーザーのディストリで使う道具 (ydk-start-session)。ユーザーのディストリからは /mnt/ydkg/distro/opt/ydk/bin に見え、ydkd が
+# PATH の最後に足す (src/ydkd/session.c の SESSION_PATH)
+rm -rf /opt/ydk
+install -D -m 755 "$(dirname "$0")/../../src/ydk-start-session/ydk-start-session" /opt/ydk/bin/ydk-start-session
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 # ydkd は書ける / で起動すると /etc/localtime を Windows のタイムゾーンにする (src/boot/boot.c の boot_timezone)。

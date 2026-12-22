@@ -68,6 +68,7 @@
 #include "textinput.h"
 #include "gpubuf.h"
 #include "fracscale.h"
+#include "singlepix.h"
 #include "monitors.h"
 #include "frame.h"
 
@@ -94,9 +95,22 @@ struct w32_window {
 	unsigned gpu_frames; /* 出したアプリの GPU の絵の数 (1、120、600 枚目の点をログに出す) */
 	bool iconic; /* Windows の側で最小化されている (WM_SIZE で覚える) */
 	int px_logged_w; /* window_update_px_scale が最後に記録した面の幅 */
+	int px_scale_logged; /* buffer_scale のために画素で描く形にしないことを記録した (1。小数の倍率とみて 1:1 なら 2) */
+	int frac_kicked;     /* この buffer_scale で描き始めたので configure を送り直した (window_update_px_scale) */
+	uint32_t self_scale120; /* 倍率を自分で見る入れ子のコンポジタに、この倍率で configure を送り直した (同じ所) */
 	bool framed;   /* Windows の枠を付けた (window_update_frame)。x、y、w、h は中身 (クライアントの四角) */
-	bool nest;     /* 入れ子のコンポジタの窓 (ydk_nest_v1.set_frame。枠のほか、画素で描かせ、Windows キーを渡す) */
+	bool nest;     /* 入れ子のコンポジタの窓 (ydk_nest_v1.set_frame か gui-frame の +app_id。枠のほか、画素で描かせ、
+	                * Windows キーを渡す) */
+	bool nest_by_app_id; /* nest は gui-frame の +app_id による (ydk-nest がいない。閉じたら xdg_toplevel.close だけ) */
+	char app_id_logged[256]; /* weston.log に最後に出した app_id (window_update_frame の app_id と同じ大きさ。短いと
+	                          * 長い app_id で毎回出る) */
 	bool sizemove; /* Windows の移動か大きさの変更のループの中 (WM_ENTERSIZEMOVE から WM_EXITSIZEMOVE まで) */
+	bool size_dirty;      /* ループの中で大きさが変わり、まだ頼んでいない (入れ子のコンポジタの窓。live_resize) */
+	uint64_t size_sent_ms; /* ループの中で最後に大きさを頼んだとき */
+	/* 全画面 (入れ子のコンポジタの窓。Alt+Enter とシステムメニュー。window_set_fullscreen) と、戻す窓の四角 */
+	bool fullscreen;
+	struct w32_rect restore_rect;
+	bool sysmenu_added;
 	bool self_pos; /* 自分で SetWindowPos している (その WM_MOVE を Weston に返さない) */
 	unsigned size_logs; /* 枠を付けた窓の大きさが変わったときに weston.log に出した回数 (log_frame_size) */
 	uint64_t size_sig;  /* 前に出したときのビューの大きさと位置の印 (log_frame_size) */
@@ -219,6 +233,7 @@ struct w32_backend {
 	bool ptr_seen;
 	bool dpi_logged, display_logged;
 	struct w32_frac *frac; /* wp_fractional_scale_v1 (fracscale.c) */
+	struct wl_global *singlepix; /* wp_single_pixel_buffer_manager_v1 (singlepix.c) */
 	struct w32_frame *frame; /* どの窓に Windows の枠を付けるか (frame.c) */
 	/* カーソル (Linux 側の pointer の sprite から作る) */
 	w32_handle cursor;
@@ -230,6 +245,10 @@ struct w32_backend {
 	bool waker_started;
 	int ack[2], stop[2];
 	bool wake_pending, quit;
+	/* Windows の移動のループ (題の帯や枠の端をつかんでいる間) の中の窓の数と、回しの 1 回分を行っている間 (pump)。
+	 * ループの中は w32_run が回らないので、起こされたときとタイマーで pump を呼ぶ */
+	int modal;
+	bool in_pump;
 	void (*prev_exit)(struct weston_compositor *);
 	/* WndProc が積んだ出来事 */
 	struct w32_event *ev;
@@ -554,6 +573,28 @@ static void push_resized(struct w32_backend *b, struct w32_window *win, w32_hand
 	}
 }
 
+/*
+ * Windows の移動のループ: 題の帯や枠の端をつかむと、Windows は離すまで自分のループでメッセージを回すので、w32_run は
+ * 回らない (前は離すまで Weston ごと止まり、どの窓の絵も止まった)。ループの中では、起こし役の WM_APP_WAKE と、つかんだ
+ * 窓のタイマー (TIMER_MODAL) で pump を呼ぶ。入れ子のコンポジタの窓は、つかんでいる間も大きさを間引いて頼む (live_resize)。
+ * ほかの窓 (Waydroid など) は離したときに 1 回 (Android は configure のたびにディスプレイを作り直すので)
+ */
+#define TIMER_MODAL 0x59444bu
+#define LIVE_RESIZE_MS 50
+static void pump(struct w32_backend *b);
+static void window_set_fullscreen(struct w32_window *win, bool on);
+#define SC_YDK_FULLSCREEN 0x1010 /* システムメニューの「全画面」(0xf000 より小さい 16 の倍数) */
+
+static void live_resize(struct w32_backend *b, struct w32_window *win)
+{
+	uint64_t now = mono_ms();
+	if (win->size_dirty && win->nest && now - win->size_sent_ms >= LIVE_RESIZE_MS) {
+		win->size_dirty = false;
+		win->size_sent_ms = now;
+		push_resized(b, win, win->hwnd);
+	}
+}
+
 static int64_t W32 wndproc(w32_handle hwnd, uint32_t m, uint64_t wp, int64_t lp)
 {
 	struct w32_backend *b = the_backend;
@@ -562,6 +603,8 @@ static int64_t W32 wndproc(w32_handle hwnd, uint32_t m, uint64_t wp, int64_t lp)
 	if (hwnd == b->msg_hwnd) {
 		if (m == WM_APP_WAKE) {
 			b->wake_pending = true;
+			if (b->modal)
+				pump(b);
 			return 0;
 		}
 		if (m == W32_WM_CLIPBOARDUPDATE) {
@@ -652,6 +695,12 @@ static int64_t W32 wndproc(w32_handle hwnd, uint32_t m, uint64_t wp, int64_t lp)
 				e->win = win->id;
 			return 0;
 		}
+		if (m == W32_WM_SYSKEYDOWN && wp == W32_VK_RETURN && win->nest && win->framed) {
+			/* Alt+Enter: 入れ子のコンポジタの窓の全画面を切り替える (Enter は Linux に渡さない。離しは key_track が捨てる) */
+			if (!((lp >> 30) & 1))
+				window_set_fullscreen(win, !win->fullscreen);
+			return 0;
+		}
 		/* キーの繰り返しは Wayland のアプリが自分で行う (wl_keyboard.repeat_info) */
 		if (down && ((lp >> 30) & 1))
 			return 0;
@@ -715,14 +764,33 @@ static int64_t W32 wndproc(w32_handle hwnd, uint32_t m, uint64_t wp, int64_t lp)
 		}
 		break;
 	case W32_WM_ENTERSIZEMOVE:
-		win->sizemove = true;
+		/* 移動のループに入った (上の「Windows の移動のループ」) */
+		if (!win->sizemove) {
+			win->sizemove = true;
+			win->size_dirty = false;
+			b->modal++;
+			w32.SetTimer(hwnd, TIMER_MODAL, 16, NULL);
+		}
 		break;
 	case W32_WM_EXITSIZEMOVE:
-		/* 枠の端で大きさを変え終わった。中身の四角 (画面の画素) を Weston に知らせる (ループの中は Weston が止まって
-		 * いるので、離したときにまとめて) */
-		win->sizemove = false;
+		/* 移動のループを出た。中身の四角 (画面の画素) を Weston に知らせる (入れ子のコンポジタでない窓は、ここで初めて) */
+		if (win->sizemove) {
+			win->sizemove = false;
+			win->size_dirty = false;
+			b->modal--;
+			w32.KillTimer(hwnd, TIMER_MODAL);
+		}
 		if (win->framed)
 			push_resized(b, win, hwnd);
+		break;
+	case W32_WM_TIMER:
+		if (wp == TIMER_MODAL) {
+			if (win->sizemove)
+				live_resize(b, win);
+			if (b->modal)
+				pump(b);
+			return 0;
+		}
 		break;
 	case W32_WM_MOVE: {
 		/* 枠を付けた窓をユーザーが題の帯で動かした。中身の左上 (画面の画素) を Weston に知らせる。最小化の WM_MOVE
@@ -748,6 +816,9 @@ static int64_t W32 wndproc(w32_handle hwnd, uint32_t m, uint64_t wp, int64_t lp)
 		 * 最大化)。ループの中のものは WM_EXITSIZEMOVE で知らせる */
 		if (win->framed && !min && !win->sizemove && !win->self_pos && !b->self_show && win->w > 0)
 			push_resized(b, win, hwnd);
+		/* ループの中: 入れ子のコンポジタの窓は、タイマーで間引いて頼む (live_resize) */
+		if (win->framed && !min && win->sizemove)
+			win->size_dirty = true;
 		break;
 	}
 	case W32_WM_CLOSE:
@@ -761,6 +832,10 @@ static int64_t W32 wndproc(w32_handle hwnd, uint32_t m, uint64_t wp, int64_t lp)
 		if ((wp & 0xfff0) == W32_SC_CLOSE) {
 			if ((e = push(b, E_CLOSE)))
 				e->win = win->id;
+			return 0;
+		}
+		if ((wp & 0xfff0) == SC_YDK_FULLSCREEN) {
+			window_set_fullscreen(win, !win->fullscreen);
 			return 0;
 		}
 		break;
@@ -894,8 +969,11 @@ static void drain(struct w32_backend *b)
 		case E_CLOSE:
 			if (win && b->shell_api && b->shell_api->request_window_close)
 				b->shell_api->request_window_close(win->surface);
-			/* 入れ子のコンポジタの窓: その親か子 (ydk-nest) にも知らせ、コンポジタごと終わらせる */
-			if (win && win->nest && win->surface->resource)
+			/* 入れ子のコンポジタの窓: その親か子 (ydk-nest) にも知らせ、コンポジタごと終わらせる。ydk-nest がいない
+			 * (gui-frame の +app_id) ときは、上の xdg_toplevel.close だけ。Aquamarine (Hyprland) は出力を捨てるので、
+			 * 終わらせるのはコンポジタの設定 (Hyprland の monitor.removed。internal/gui.md)。Weston は ydkg の uid
+			 * なので signal を送れない。Wayland のつながりを切ると、Hyprland は終わらずに CPU を 1 つ使い切って回った */
+			if (win && win->nest && !win->nest_by_app_id && win->surface->resource)
 				w32_ti_frame_closed(b->ti, wl_resource_get_client(win->surface->resource));
 			break;
 		case E_RESIZED:
@@ -921,6 +999,10 @@ static void drain(struct w32_backend *b)
 				b->shell_api->request_window_snap(win->surface, iround(w32_mon_lg_x(m, e->x)) - g.x,
 								  iround(w32_mon_lg_y(m, e->y)) - g.y,
 								  lw + (win->surface->width - g.width), lh + (win->surface->height - g.height));
+				/* 窓を別のモニターへ一度に移すと (試験は SetWindowPos。150% と 100% の行き来)、ビューを動かしただけでは
+				 * 移った先の出力が描かれず、マウスが動くまで倍率の切り替えも絵も止まることがあった (入れ子の KWin 6.8)。全部の
+				 * 出力を描き直させる */
+				weston_compositor_schedule_repaint(b->compositor);
 			}
 			break;
 		case E_MOVED:
@@ -934,6 +1016,7 @@ static void drain(struct w32_backend *b)
 				b->shell_api->request_window_move(win->surface, iround(w32_mon_lg_x(m, e->x)) - g.x,
 								  iround(w32_mon_lg_y(m, e->y)) - g.y, win->surface->width,
 								  win->surface->height);
+				weston_compositor_schedule_repaint(b->compositor); /* E_RESIZED と同じ */
 			}
 			break;
 		case E_MINIMIZE:
@@ -1002,6 +1085,11 @@ static void window_destroy(struct w32_window *win)
 	pixman_region32_fini(&win->input);
 	if (win->b->ti && win->hwnd)
 		w32_ti_window_destroyed(win->b->ti, win->hwnd);
+	/* 移動のループの中で壊れた (アプリが閉じた)。この窓の WM_EXITSIZEMOVE はもう受けられない */
+	if (win->sizemove) {
+		win->sizemove = false;
+		win->b->modal--;
+	}
 	if (win->hwnd)
 		w32.DestroyWindow(win->hwnd);
 	if (win->icon)
@@ -1208,7 +1296,7 @@ static void window_take_pending_icon(struct w32_backend *b, struct w32_window *w
 
 static void outer_rect(struct w32_window *win, int *x, int *y, int *w, int *h)
 {
-	if (!win->framed)
+	if (!win->framed || win->fullscreen) /* 全画面は枠の無い WS_POPUP */
 		return;
 	struct w32_rect r = {*x, *y, *x + *w, *y + *h};
 	uint32_t dpi = w32.GetDpiForWindow(win->hwnd);
@@ -1216,12 +1304,121 @@ static void outer_rect(struct w32_window *win, int *x, int *y, int *w, int *h)
 		*x = r.left, *y = r.top, *w = r.right - r.left, *h = r.bottom - r.top;
 }
 
+/*
+ * 入れ子のコンポジタの窓の全画面 (Alt+Enter と、システムメニューの「全画面」)。枠を外した WS_POPUP にして窓のモニター
+ * いっぱいに置き、中身の大きさを snap で頼む (最大化と同じ道)。戻すときは枠を付け直して前の四角に置く。クライアントの
+ * xdg_toplevel.set_fullscreen は見ない
+ */
+static void window_set_fullscreen(struct w32_window *win, bool on)
+{
+	if (on == win->fullscreen || !win->framed || win->popup)
+		return;
+	w32_handle h = win->hwnd;
+	uint32_t vis = w32.IsWindowVisible(h) ? 0x10000000u /* WS_VISIBLE */ : 0;
+	if (on) {
+		struct w32_monitorinfo mi = {sizeof mi};
+		if (w32.IsIconic(h) || !w32.GetWindowRect(h, &win->restore_rect) ||
+		    !w32.GetMonitorInfoW(w32.MonitorFromWindow(h, W32_MONITOR_DEFAULTTONEAREST), &mi))
+			return;
+		win->fullscreen = true;
+		w32.SetWindowLongPtrW(h, W32_GWL_STYLE, (int64_t)((uint32_t)W32_WS_POPUP | W32_WS_SYSMENU | W32_WS_MINIMIZEBOX | vis));
+		w32.SetWindowPos(h, NULL /* HWND_TOP */, mi.mon.left, mi.mon.top, mi.mon.right - mi.mon.left,
+				 mi.mon.bottom - mi.mon.top, W32_SWP_FRAMECHANGED | W32_SWP_NOOWNERZORDER);
+	} else {
+		win->fullscreen = false;
+		struct w32_rect r = win->restore_rect;
+		w32.SetWindowLongPtrW(h, W32_GWL_STYLE, (int64_t)(FRAME_STYLE | vis));
+		w32.SetWindowPos(h, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top,
+				 W32_SWP_FRAMECHANGED | W32_SWP_NOZORDER | W32_SWP_NOOWNERZORDER);
+	}
+	push_resized(win->b, win, h);
+	weston_log("win32: ウィンドウ %u の全画面を%s\n", win->id, on ? "始めました" : "やめました");
+}
+
+/* 入れ子のコンポジタの窓のシステムメニュー (Alt+Space、題の帯の右クリック) に「全画面」を足す */
+static void window_add_sysmenu(struct w32_window *win)
+{
+	w32_handle menu = w32.GetSystemMenu(win->hwnd, 0);
+	if (!menu)
+		return;
+	w32.AppendMenuW(menu, W32_MF_SEPARATOR, 0, NULL);
+	w32.AppendMenuW(menu, W32_MF_STRING, SC_YDK_FULLSCREEN, u"全画面\tAlt+Enter");
+	win->sysmenu_added = true;
+}
+
 /* 入れ子のコンポジタ (Aquamarine) は倍率を見ず、configure の大きさの画素で描く。枠を付けた窓だけ、Weston が configure を
- * 画面の画素で送り、受けた絵を論理の大きさとして扱う (weston-mirror のパッチ 0014)。絵は窓に 1:1 で出る */
+ * 画面の画素で送り、受けた絵を論理の大きさとして扱う (weston-mirror のパッチ 0014)。絵は窓に 1:1 で出る。
+ * 自分で buffer_scale を付ける入れ子のコンポジタ (KWin 5.27 の wayland backend は wl_output の倍率 2 で描く) は倍率を
+ * 見ているので、この形にしない。画素の configure を論理の大きさと受け取り、さらに倍率を掛けて描くので、窓と中の画面の
+ * 大きさが食い違い、絵とカーソルがずれる (パッチ 0014 の viewport も buffer_scale 1 のときだけ)。ふつうの窓と同じく
+ * 論理の configure を送り、Weston が倍率を合わせて出す */
+/* 今の窓 (中身の四角 = 窓の幾何) の論理の大きさで configure を送る。シェルの snap は、サーフェスと同じ大きさなら何も送らない
+ * ので、libweston-desktop の ydk_set_size (weston-mirror のパッチ 0016) で頼む */
+static void window_request_current_size(struct w32_window *win)
+{
+	struct weston_surface *s = win->surface;
+	if (!s->ydk_set_size)
+		return;
+	const struct w32_mon *m = win_mon(win);
+	int lw = iround(win->w / m->scale), lh = iround(win->h / m->scale);
+	weston_log("win32: ウィンドウ %u は buffer_scale %d で描き始めたので、今の大きさ (論理 %dx%d) で configure を送り直します\n",
+		   win->id, s->buffer_viewport.buffer.scale, lw, lh);
+	s->ydk_set_size(s, lw, lh);
+}
+
+/* 倍率を自分で見る入れ子のコンポジタ (KWin 6.8) の窓か: 主のサーフェスに wp_fractional_scale_v1 を作り、wp_viewport で論理の
+ * 大きさを付けている (パッチ 0014 と 0016 が付けた暗黙の viewport は数えない)。configure は論理の大きさと受け取り、知らせた
+ * 倍率を自分で掛けて描く */
+static bool window_self_scaled(const struct w32_window *win)
+{
+	struct weston_surface *s = win->surface;
+	return win->nest && !s->ydk_px_applied && !s->ydk_frac_applied && s->buffer_viewport.surface.width != -1 &&
+	       w32_frac_has(win->b->frac, s);
+}
+
 static void window_update_px_scale(struct w32_window *win)
 {
 	struct weston_surface *s = win->surface;
-	uint32_t want = win->nest ? win_mon(win)->scale120 : 0;
+	int32_t bscale = s->buffer_viewport.buffer.scale;
+	bool self = window_self_scaled(win);
+	uint32_t scale120 = win_mon(win)->scale120;
+	uint32_t want = win->nest && bscale == 1 && !self ? scale120 : 0;
+	/* KWin 6.8 は、知らせた倍率を次の configure から使う。初めの絵は倍率 1 で描くので、窓ができたときと、倍率の違うモニターに
+	 * 移ったときに、最後に頼んだ大きさ (まだ頼んでいなければ今のサーフェスの大きさ) の configure を 1 度送る (パッチ 0017 の
+	 * ydk_force_configure。論理の大きさは同じで、描く画素だけが変わる) */
+	if (self && win->framed && win->w > 0 && win->h > 0 && win->self_scale120 != scale120) {
+		bool first = !win->self_scale120;
+		win->self_scale120 = scale120;
+		weston_log("win32: ウィンドウ %u は wp_fractional_scale_v1 を見て自分で倍率を掛けるので、論理の大きさで頼みます (%d%%)\n",
+			   win->id, (int)(scale120 * 100 / 120));
+		if ((!first || scale120 != 120) && s->ydk_px_reconfigure) {
+			s->ydk_force_configure = true;
+			s->ydk_px_reconfigure(s);
+		}
+	}
+	/* KWin の小数の倍率 (150% など) は、configure の大きさに倍率 r を掛けた画素で描き、buffer_scale には切り上げの 2 を付ける。
+	 * 絵が最後の configure の r 倍 (1 < r < buffer_scale) なら、libweston が buffer_scale を見ずに configure の大きさとして
+	 * 出す (weston-mirror のパッチ 0016。モニターの倍率と KWin の倍率が同じなら 1:1)。200% など整数の倍率の絵は
+	 * buffer_scale に合うので今まで通り */
+	s->ydk_frac_enabled = win->nest;
+	if (win->nest && bscale != 1 && win->px_scale_logged != (s->ydk_frac_applied ? 2 : 1)) {
+		win->px_scale_logged = s->ydk_frac_applied ? 2 : 1;
+		weston_log("win32: ウィンドウ %u は buffer_scale %d で描くので、画素で描く形にしません%s\n", win->id, bscale,
+			   s->ydk_frac_applied ? "。絵は configure の大きさの小数倍なので、その大きさとして出します" : "");
+		if (s->ydk_frac_applied)
+			weston_log("win32: ウィンドウ %u: 絵 %dx%d、configure %dx%d (倍率 %.3f)、面 %dx%d\n", win->id,
+				   s->ydk_px_buffer_width, s->ydk_px_buffer_height, s->ydk_cfg_width, s->ydk_cfg_height,
+				   s->ydk_frac_r1000 / 1000.0, s->width, s->height);
+	}
+	/* 自分で大きさを決めたクライアントの初めの絵には、比べる configure が無い (窓はその絵の論理の大きさ、小数の倍率なら 3/4 で
+	 * 作られ、そのままになる)。buffer_scale 2 以上で描き始めたら、今の窓の論理の大きさで configure を 1 度送る。小数の倍率
+	 * なら、それに倍率を掛けた絵が来て上の形になり、整数の倍率なら同じ大きさで描き直すだけ */
+	if (win->nest && win->framed && bscale > 1 && !s->ydk_frac_applied && win->frac_kicked != bscale &&
+	    s->ydk_px_buffer_width > 0 && win->w > 0 && win->h > 0) {
+		win->frac_kicked = bscale;
+		window_request_current_size(win);
+	} else if (bscale == 1)
+		win->frac_kicked = 0;
 	if (want && s->width != win->px_logged_w) {
 		win->px_logged_w = s->width;
 		weston_log("win32: ウィンドウ %u はピクセルで描く: 面 %dx%d、バッファ %dx%d (viewport %s)\n", win->id, s->width, s->height,
@@ -1239,19 +1436,36 @@ static void window_update_frame(struct w32_window *win)
 	struct w32_backend *b = win->b;
 	struct wl_client *client = win->surface->resource ? wl_resource_get_client(win->surface->resource) : NULL;
 	bool nest = !win->popup && b->ti && client && w32_ti_framed(b->ti, client);
-	bool want = nest;
-	if (!want && !win->popup && b->frame) {
+	bool want = nest, by_app_id = false;
+	if (!win->popup && b->frame) {
 		/* app_id はシェルのラベル (「top-level window 'Title' of AppId」。子の窓は popup) から取る */
 		char label[512], app_id[256];
-		want = label_of(win->surface, label, sizeof label) && !strncmp(label, "top-level", 9) &&
-		       w32_frame_wanted(b->frame, client, app_id_from_label(label, app_id, sizeof app_id));
+		if (label_of(win->surface, label, sizeof label) && !strncmp(label, "top-level", 9)) {
+			const char *id = app_id_from_label(label, app_id, sizeof app_id);
+			if (id && strcmp(id, win->app_id_logged)) {
+				/* gui-frame に書く app_id を調べられるように、変わったときだけ出す */
+				snprintf(win->app_id_logged, sizeof win->app_id_logged, "%s", id);
+				weston_log("win32: ウィンドウ %u の app_id は '%s'\n", win->id, id);
+			}
+			/* gui-frame の +app_id: ydk-nest 無しで起動した入れ子のコンポジタ (internal/gui.md) */
+			if (!nest && w32_frame_nest(b->frame, id))
+				nest = by_app_id = true;
+			want = nest || w32_frame_wanted(b->frame, client, id);
+		}
 	}
+	win->nest_by_app_id = by_app_id;
 	if (nest != win->nest) {
 		win->nest = nest;
 		window_update_px_scale(win);
+		if (nest)
+			weston_log("win32: ウィンドウ %u を入れ子のコンポジタの窓とみる (%s)\n", win->id,
+				   by_app_id ? "gui-frame の +app_id" : "ydk_nest_v1.set_frame");
 	}
-	if (want == win->framed)
+	if (want == win->framed) {
+		if (win->nest && win->framed && !win->sysmenu_added)
+			window_add_sysmenu(win);
 		return;
+	}
 	win->framed = want;
 	/* win32-rail: 枠を付ける間は layered window をやめる (Windows が枠を描かない)。外したら戻す */
 	if (!win->pw) {
@@ -1543,6 +1757,31 @@ static void window_paint(struct w32_window *win, int bx, int by, int bw, int bh)
 	}
 }
 
+/*
+ * 窓を中身の四角 (画面の画素) に置く (枠を付けた窓は枠の分だけ広げる)。枠を付けた窓の題の帯が、窓のモニターの作業領域の
+ * 上にはみ出すときは下へずらし、ずらした中身の左上を Weston に知らせる (E_MOVED)。シェルは新しい窓の中身を画面の上の
+ * 端の近くに置くことがあり、題の帯がつかめなかった (X のセッションの窓で 21 画素)。最大化と全画面の窓はずらさない
+ */
+static void place_window(struct w32_window *win, int bx, int by, int bw, int bh)
+{
+	int ox = bx, oy = by, ow = bw, oh = bh;
+	outer_rect(win, &ox, &oy, &ow, &oh);
+	int dy = 0;
+	if (win->framed && !win->popup && !win->fullscreen && !w32.IsZoomed(win->hwnd)) {
+		const struct w32_mon *m = win_mon(win);
+		if (oy < m->wy && oy + oh > m->wy)
+			dy = m->wy - oy;
+	}
+	win->self_pos = true;
+	w32.SetWindowPos(win->hwnd, NULL, ox, oy + dy, ow, oh, W32_SWP_NOZORDER | W32_SWP_NOACTIVATE | W32_SWP_NOOWNERZORDER);
+	win->self_pos = false;
+	struct w32_event *e;
+	if (dy && (e = push(win->b, E_MOVED))) {
+		e->win = win->id;
+		e->x = bx, e->y = by + dy;
+	}
+}
+
 static void window_present(struct w32_window *win, int bx, int by, int bw, int bh, bool paint)
 {
 	struct w32_point dst = {bx, by}, src = {0, 0};
@@ -1551,12 +1790,9 @@ static void window_present(struct w32_window *win, int bx, int by, int bw, int b
 	if (win->framed) {
 		/* 枠を付けた窓 (layered window でない): 窓の四角を枠の分だけ広げて置き、中身を GDI で写す */
 		bool placed = false;
-		if (bx != win->x || by != win->y || bw != win->w || bh != win->h) {
-			int ox = bx, oy = by, ow = bw, oh = bh;
-			outer_rect(win, &ox, &oy, &ow, &oh);
-			win->self_pos = true;
-			w32.SetWindowPos(win->hwnd, NULL, ox, oy, ow, oh, W32_SWP_NOZORDER | W32_SWP_NOACTIVATE | W32_SWP_NOOWNERZORDER);
-			win->self_pos = false;
+		/* 移動のループの中は、窓の四角はユーザーのドラッグに任せる (置き直すと取り合う) */
+		if (!win->sizemove && (bx != win->x || by != win->y || bw != win->w || bh != win->h)) {
+			place_window(win, bx, by, bw, bh);
 			placed = true;
 		}
 		if (paint && win->dc) {
@@ -1794,12 +2030,9 @@ static bool window_present_gpu(struct w32_window *win, int bx, int by, int bw, i
 		note_layers(win, now, idx, win->nviews, ev);
 		changed = true;
 	}
-	if (bx != win->x || by != win->y || bw != win->w || bh != win->h) {
-		int ox = bx, oy = by, ow = bw, oh = bh;
-		outer_rect(win, &ox, &oy, &ow, &oh);
-		win->self_pos = true;
-		w32.SetWindowPos(win->hwnd, NULL, ox, oy, ow, oh, W32_SWP_NOZORDER | W32_SWP_NOACTIVATE | W32_SWP_NOOWNERZORDER);
-		win->self_pos = false;
+	/* 移動のループの中は、窓の四角はユーザーのドラッグに任せる (置き直すと取り合う) */
+	if (!win->sizemove && (bx != win->x || by != win->y || bw != win->w || bh != win->h)) {
+		place_window(win, bx, by, bw, bh);
 		changed = true;
 	}
 	window_set_input_shape(win, bx, by);
@@ -2657,16 +2890,45 @@ static w32_handle ti_window(void *data, struct weston_surface *s, int32_t *ox, i
 	return win->hwnd;
 }
 
+/*
+ * 回しの 1 回分: WndProc が積んだ出来事を渡し、起こされていれば Weston の待ちを回して起こし役に返し、描いて送る。
+ * w32_run のほか、Windows の移動のループの中 (wndproc の WM_APP_WAKE と TIMER_MODAL) から呼ぶ。この中から同期で呼ばれた
+ * WndProc (自分の SetWindowPos の WM_SIZE など) では回さない (in_pump)
+ */
+static void pump(struct w32_backend *b)
+{
+	if (b->in_pump)
+		return;
+	b->in_pump = true;
+	struct weston_compositor *c = b->compositor;
+	struct wl_event_loop *loop = wl_display_get_event_loop(c->wl_display);
+	drain(b);
+	if (b->wake_pending) {
+		b->wake_pending = false;
+		wl_event_loop_dispatch(loop, 0);
+		char one = 1;
+		if (write(b->ack[1], &one, 1) < 0)
+			weston_log("win32: 起こし役に返せません\n");
+	}
+	wl_event_loop_dispatch_idle(loop);
+	drain(b); /* Weston の処理の中で WndProc が積んだもの (窓を出したときのフォーカスなど) */
+	sync_cursor(b);
+	wl_display_flush_clients(c->wl_display);
+	b->in_pump = false;
+}
+
 static void w32_run(struct weston_compositor *c)
 {
 	struct w32_backend *b = to_w32_backend(c);
-	struct wl_event_loop *loop = wl_display_get_event_loop(c->wl_display);
 	seat_create(b);
 	b->clip = w32_clip_create(&b->seat, b->msg_hwnd);
 	b->ti = w32_ti_create(&b->seat, ti_window, b);
 	weston_log("win32: 日本語入力 (text-input-v3) %s\n", b->ti ? "を出します" : "を出せません");
 	b->frac = w32_frac_create(c, frac_initial, b);
 	weston_log("win32: 表示スケール (wp_fractional_scale_v1) %s\n", b->frac ? "を知らせます" : "を知らせられません");
+	b->singlepix = w32_singlepix_create(c);
+	if (!b->singlepix)
+		weston_log("win32: wp_single_pixel_buffer_manager_v1 を出せません (入れ子の KWin 6.8 は起動しません)\n");
 	b->frame = w32_frame_create(c, getenv("YDK_W32_FRAME"));
 	b->prev_exit = c->exit;
 	c->exit = w32_exit;
@@ -2693,18 +2955,7 @@ static void w32_run(struct weston_compositor *c)
 			w32.TranslateMessage(&m);
 			w32.DispatchMessageW(&m);
 		}
-		drain(b);
-		if (b->wake_pending) {
-			b->wake_pending = false;
-			wl_event_loop_dispatch(loop, 0);
-			char one = 1;
-			if (write(b->ack[1], &one, 1) < 0)
-				weston_log("win32: 起こし役に返せません\n");
-		}
-		wl_event_loop_dispatch_idle(loop);
-		drain(b); /* Weston の処理の中で WndProc が積んだもの (窓を出したときのフォーカスなど) */
-		sync_cursor(b);
-		wl_display_flush_clients(c->wl_display);
+		pump(b);
 		/* WaitMessage は使わない: ほかの関数が PeekMessage で見ただけの (取り出していない) メッセージでは戻らないので、
 		 * 起こし役の WM_APP_WAKE がそうなると、起こし役は ack を、主のスレッドはメッセージを待って両方が止まる
 		 * (win32rail-check で、窓を全部閉じた後に出したアプリの窓が出なかった。外から WM_NULL を送ると動き出した)。
@@ -2788,6 +3039,9 @@ static void w32_destroy(struct weston_compositor *ec)
 	b->ti = NULL;
 	w32_frac_destroy(b->frac);
 	b->frac = NULL;
+	if (b->singlepix)
+		wl_global_destroy(b->singlepix);
+	b->singlepix = NULL;
 	w32_frame_destroy(b->frame);
 	b->frame = NULL;
 	for (int i = 0; i < b->nev; i++) {
@@ -2887,13 +3141,7 @@ static void gpubuf_start(struct w32_backend *b)
 
 /* --- モニター (HiDPI) ------------------------------------------------------------------------------------ */
 
-struct w32_monitorinfo {
-	uint32_t size;
-	struct w32_rect mon, work;
-	uint32_t flags; /* 1 は主モニター (MONITORINFOF_PRIMARY) */
-};
-_Static_assert(sizeof(struct w32_monitorinfo) == 40, "MONITORINFO");
-
+/* MONITORINFO は w32api.h (flags の 1 は主モニター、MONITORINFOF_PRIMARY) */
 struct mon_enum {
 	struct w32_backend *b;
 	int32_t (W32 *get_info)(w32_handle, struct w32_monitorinfo *);

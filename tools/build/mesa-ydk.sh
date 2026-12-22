@@ -42,7 +42,7 @@ cp "$ROOT/src/weston-win32/ydk-gpu-v1.xml" $R/root/patches-mesa-ydk/
 # 入れ子のコンポジタを動かす ydk-nest (src/ydk-nest)。同じ Ubuntu 24.04 で作り、$P/bin に入れる
 rm -rf $R/root/ydk-nest-src && mkdir -p $R/root/ydk-nest-src/ydk-nest $R/root/ydk-nest-src/weston-win32
 cp "$ROOT"/src/ydk-nest/* $R/root/ydk-nest-src/ydk-nest/
-cp "$ROOT/src/weston-win32/ydk-nest-v1.xml" $R/root/ydk-nest-src/weston-win32/
+cp "$ROOT/src/weston-win32/ydk-nest-v1.xml" "$ROOT/src/weston-win32/ydk-gpu-v1.xml" $R/root/ydk-nest-src/weston-win32/
 $C bash -ec "
 cd /root
 [ -d mesa-ydk ] || git clone -q --depth 1 -b $MESA_TAG https://gitlab.freedesktop.org/mesa/mesa.git mesa-ydk

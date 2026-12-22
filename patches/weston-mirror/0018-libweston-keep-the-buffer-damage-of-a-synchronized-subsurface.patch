@@ -1,0 +1,41 @@
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Subject: [PATCH] libweston: keep the buffer damage of a synchronized subsurface
+
+A commit of a synchronized subsurface is cached until its parent
+commits. wl_surface.damage_buffer was converted to surface coordinates
+while caching, with the buffer attached before. After a repaint
+surface->buffer_ref is NULL (the renderer holds its own reference), and
+apply_damage_buffer then drops the damage. The new buffer was attached
+without any damage, so the win32 backend did not paint the window until
+something else changed.
+
+KWin 6.8's wayland backend shows its screen this way and uses only
+damage_buffer: after a click on a launcher the cursor with the startup
+icon stayed where it was clicked until the application opened, and the
+clock stopped.
+
+Cache the buffer damage as it is. weston_surface_commit_state converts
+it after attaching the cached buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/libweston/compositor.c b/libweston/compositor.c
+index 1076b4e..bc9c24e 100644
+--- a/libweston/compositor.c
++++ b/libweston/compositor.c
+@@ -4119,7 +4119,14 @@ weston_subsurface_commit_to_cache(struct weston_subsurface *sub)
+ 	sub->cached.sx += surface->pending.sx;
+ 	sub->cached.sy += surface->pending.sy;
+ 
+-	apply_damage_buffer(&sub->cached.damage_surface, surface, &surface->pending);
++	/* yadokari: in the coordinates of the pending buffer, so convert it when
++	 * that buffer is attached (weston_surface_commit_state). Here buffer_ref
++	 * is the previous buffer, or NULL once it was repainted: the damage was
++	 * thrown away. */
++	pixman_region32_union(&sub->cached.damage_buffer,
++			      &sub->cached.damage_buffer,
++			      &surface->pending.damage_buffer);
++	pixman_region32_clear(&surface->pending.damage_buffer);
+ 
+ 	sub->cached.buffer_viewport.changed |=
+ 		surface->pending.buffer_viewport.changed;

@@ -59,6 +59,13 @@ for t in $LXTOOLS; do
 	printf '\t.section .rdata,"dr"\n\t.p2align 4\n\t.globl lxbin_%s\nlxbin_%s:\n\t.incbin "%s"\n\t.globl lxbin_%s_end\nlxbin_%s_end:\n' \
 		"$t" "$t" "$(cygpath -m "$LX/$t")" "$t" "$t" >> "$LXASM"
 done
+# libdxcore.so の代わり (src/lx/dxcore.c。libc を使わない共有ライブラリ。boot_gpu が /usr/lib/wsl/lib の上の層に置く。
+# internal/ideas/dxcore.md)
+clang --target=x86_64-linux-gnu -O2 -Wall -Wextra -shared -fPIC -nostdlib -ffreestanding -fno-stack-protector \
+	-fno-asynchronous-unwind-tables -fvisibility=hidden -fuse-ld=lld -Wl,--build-id=none -Wl,-soname,libdxcore.so \
+	-o "$LX/libdxcore.so" "$ROOT/src/lx/dxcore.c" || exit 1
+printf '\t.section .rdata,"dr"\n\t.p2align 4\n\t.globl lxbin_libdxcore\nlxbin_libdxcore:\n\t.incbin "%s"\n\t.globl lxbin_libdxcore_end\nlxbin_libdxcore_end:\n' \
+	"$(cygpath -m "$LX/libdxcore.so")" >> "$LXASM"
 $CC -c "$LXASM" -o "$W/obj/lxbin.o" || exit 1
 
 RUNTIME=$(objs runtime)

@@ -7,6 +7,7 @@
 #ifndef YDK_W32_FRACSCALE_H
 #define YDK_W32_FRACSCALE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <libweston/libweston.h>
 
@@ -20,5 +21,8 @@ void w32_frac_destroy(struct w32_frac *fs);
 
 /* s に wp_fractional_scale_v1 があり、送った倍率と違えば scale120 を送る (fs が NULL なら何もしない) */
 void w32_frac_set(struct w32_frac *fs, struct weston_surface *s, uint32_t scale120);
+
+/* s に wp_fractional_scale_v1 があるか (fs が NULL なら false) */
+bool w32_frac_has(struct w32_frac *fs, struct weston_surface *s);
 
 #endif

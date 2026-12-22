@@ -1,0 +1,375 @@
+#!/bin/sh
+# ydk-start-session: ディストリに入れたデスクトップのセッション (ログイン画面で選ぶもの) を、win32-rail の Weston の
+# ウィンドウ 1 枚の中で動かす。internal/gui.md の「セッションをウィンドウで (ydk-start-session)」
+#
+#   ydk-start-session [--size 幅x高さ]        自分の起動の台本 (~/.config/ydk/xstartup、~/.xsession、~/.xinitrc の
+#                                             最初にあるもの) を X のセッションとして動かす (VNC の xstartup、startx と同じ)
+#   ydk-start-session 名前 [--size 幅x高さ]    そのセッション。名前は .desktop のファイル名 (hyprland) か Name= (大文字小文字は見ない)
+#   ydk-start-session --list                  動かせるセッションの一覧 (wayland-sessions と xsessions の .desktop)
+#   ydk-start-session --exec コマンド [引数...]  コマンドをセッションとして動かす (ydk.exe が、知っているコンポジタに使う)
+#   --wayland / --x11 で形を決める (--exec と起動の台本のとき)。--size は X のセッションの画面の画素 (既定は
+#   1600x900 に表示倍率を掛けたもの)
+#
+# - Wayland のセッション: ydk-nest で動かす (GPU の Mesa、Windows の枠、日本語入力、閉じたら終わる)
+# - X のセッション: rootful の Xwayland のウィンドウを 1 枚立て (ydk-nest --x11 が Windows の枠を付け、画面の画素で
+#   描かせる)、その中で動かす。文字の DPI は表示倍率から (Xft.dpi、xrandr --dpi)。ウィンドウを閉じると Xwayland が
+#   終わり、セッションも終わる
+# - どちらも Alt+Enter (とウィンドウのメニュー) で全画面
+#
+# Copyright © 2026 yasirot and the yadokari contributors
+# SPDX-License-Identifier: MIT
+set -u
+
+die() {
+	echo "ydk-start-session: $*" >&2
+	exit 1
+}
+
+SIZE= # 空なら 1600x900 に表示倍率を掛けたもの (run_x11)
+TYPE=
+# X のセッションとみるコマンド (xsessions の .desktop に無いときの手がかり)
+X_CMDS="startxfce4 xfce4-session startplasma-x11 startlxde lxsession startlxqt lxqt-session mate-session cinnamon-session
+openbox-session openbox i3 i3-with-shmlog awesome startfluxbox fluxbox icewm-session icewm jwm xmonad dwm bspwm
+herbstluftwm spectrwm fvwm3 twm enlightenment_start"
+
+session_dirs() {
+	echo "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" | tr ':' '\n' | while read -r d; do
+		[ -n "$d" ] || continue
+		[ -d "$d/wayland-sessions" ] && echo "wayland $d/wayland-sessions"
+		[ -d "$d/xsessions" ] && echo "x11 $d/xsessions"
+	done
+}
+
+# .desktop の [Desktop Entry] の キー の値
+key() {
+	awk -v k="$2" '
+		/^\[/ { g = ($0 == "[Desktop Entry]"); next }
+		g && index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$1"
+}
+
+# TryExec と Hidden を見て、動かせるか
+usable() {
+	[ "$(key "$1" Hidden)" = true ] && return 1
+	_try=$(key "$1" TryExec)
+	[ -z "$_try" ] && return 0
+	case $_try in
+	/*) [ -x "$_try" ] ;;
+	*) command -v "$_try" >/dev/null 2>&1 ;;
+	esac
+}
+
+# Exec のフィールドコード (%f %U など) を外す
+exec_of() {
+	key "$1" Exec | sed 's/%[fFuUdDnNickvm]//g; s/%%/%/g'
+}
+
+list() {
+	session_dirs | while read -r t d; do
+		for f in "$d"/*.desktop; do
+			[ -f "$f" ] && usable "$f" || continue
+			printf '%-20s %-8s %-28s %s\n' "$(basename "$f" .desktop)" "$t" "$(key "$f" Name)" "$(exec_of "$f")"
+		done
+	done
+}
+
+# 名前 → "形 ファイル" (見つからなければ空)
+find_session() {
+	want=$(printf %s "$1" | tr '[:upper:]' '[:lower:]')
+	session_dirs | while read -r t d; do
+		for f in "$d"/*.desktop; do
+			[ -f "$f" ] && usable "$f" || continue
+			b=$(basename "$f" .desktop | tr '[:upper:]' '[:lower:]')
+			n=$(key "$f" Name | tr '[:upper:]' '[:lower:]')
+			if [ "$b" = "$want" ] || [ "$n" = "$want" ]; then
+				echo "$t $f"
+				exit 0 # パイプの中の subshell を終わる
+			fi
+		done
+	done | head -n 1
+}
+
+# コマンドの名前 (basename) を Exec の最初の語に持つセッションの形
+type_of_cmd() {
+	c=$(basename "$1")
+	session_dirs | while read -r t d; do
+		for f in "$d"/*.desktop; do
+			[ -f "$f" ] || continue
+			e=$(exec_of "$f" | awk '{ print $1 }')
+			[ -n "$e" ] && [ "$(basename "$e")" = "$c" ] && { echo "$t"; exit 0; }
+		done
+	done | head -n 1
+}
+
+# sh -c に渡すために ' で囲む
+quote() {
+	printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"
+}
+
+find_nest() {
+	s=$(dirname "$(readlink -f "$0")")
+	for n in "$s/../../ydk-mesa/bin/ydk-nest" /opt/ydk-mesa/bin/ydk-nest /mnt/ydkg/distro/opt/ydk-mesa/bin/ydk-nest; do
+		[ -x "$n" ] && { echo "$n"; return 0; }
+	done
+	command -v ydk-nest
+}
+
+# KDE: kscreen (kded のモジュール) を既定で読まない。セッションの画面は窓 1 枚で、大きさは窓が決める (rootful の
+# Xwayland は configure で X の画面を変え、入れ子の KWin は出力を変える)。kscreen は初めて見る画面に「おすすめ」の
+# 解像度 (Xwayland が出す Windows のモニターの大きさ、5120x2880 など) を当てて ~/.local/share/kscreen に覚え、窓の
+# 大きさを変えるたびにそこへ戻すので、窓と画面が食い違い、絵とカーソルがずれる。既定の設定を $XDG_RUNTIME_DIR に作り
+# XDG_CONFIG_DIRS の先頭に置く (ディストリのファイルとユーザーの設定は変えない。~/.config/kded5rc に autoload を書けば
+# そちらが勝つ)
+kde_defaults() {
+	case "$EXEC $DESKTOP" in
+	*startplasma* | *kwin* | *KDE*) ;;
+	*) return 0 ;;
+	esac
+	d=${XDG_RUNTIME_DIR:-/tmp}/ydk-xdg
+	mkdir -p "$d" || return 0
+	for f in kded5rc kded6rc; do
+		printf '[Module-kscreen]\nautoload=false\n' >"$d/$f"
+	done
+	export XDG_CONFIG_DIRS="$d:${XDG_CONFIG_DIRS:-/etc/xdg}"
+	echo "ydk-start-session: KDE の kscreen を読まないようにします (画面の大きさは窓が決めます)" >&2
+}
+
+need_weston() {
+	[ -n "${WAYLAND_DISPLAY:-}" ] || die "Weston の Wayland のソケットが見えません (.ydk.conf の節に gui = win32-gpu-rail と書いて、ydk で入ってください)"
+}
+
+run_wayland() {
+	need_weston
+	nest=$(find_nest) || die "ydk-nest が見つかりません (system.img に build/ydk-mesa.tar が入っていません。tools/build/mesa-ydk.sh)"
+	# 中のアプリが Weston の Xwayland (:0) に出ないように。コンポジタが自分の Xwayland を立てれば付け直す
+	unset DISPLAY
+	export XDG_SESSION_TYPE=wayland
+	[ -n "$DESKTOP" ] && export XDG_CURRENT_DESKTOP="$DESKTOP"
+	[ -n "$NAME" ] && export XDG_SESSION_DESKTOP="$NAME"
+	# コンポジタにファイルのケーパビリティがある (Arch の kwin_wayland は cap_sys_nice=ep) と、root でないユーザーの
+	# 実行は「安全のための実行」(AT_SECURE) になり、glibc が LD_LIBRARY_PATH を捨てて ydk-mesa の GBM が読めない (KWin は
+	# 「Failed to create gbm device」で 10 回起動し直して終わる。no_new_privs でも同じ)。ケーパビリティの付かない写し
+	# (user の cp は拡張属性を写さない) を $XDG_RUNTIME_DIR/ydk-nocap に作り、PATH の前に置く (kwin_wayland_wrapper は
+	# kwin_wayland を PATH で探す)。ディストリのファイルは変えない
+	if command -v getcap >/dev/null 2>&1; then
+		nocap=$XDG_RUNTIME_DIR/ydk-nocap
+		first=$(eval "set -- $EXEC"; basename "$1")
+		for b in "$first" kwin_wayland gnome-shell; do
+			p=$(command -v "$b" 2>/dev/null) || continue
+			case $p in "$nocap"/*) continue ;; esac
+			getcap "$p" 2>/dev/null | grep -q '=' || continue
+			mkdir -p "$nocap" && cp "$p" "$nocap/$b.tmp" && mv -f "$nocap/$b.tmp" "$nocap/$b" || continue
+			echo "ydk-start-session: $p にファイルのケーパビリティ ($(getcap "$p" | sed 's/^[^ ]* //')) があり、ydk-mesa が読めないので、付かない写しを使います" >&2
+			case :$PATH: in *:"$nocap":*) ;; *) PATH=$nocap:$PATH ;; esac
+		done
+		export PATH
+	fi
+	# KWin 5 の入れ子 (wayland backend) は linux-dmabuf の main device に dev_t 0 を送る (EglWaylandBackend が
+	# AbstractEglBackend を dev_t 0 で作る。5.27.11 まで)。Xwayland 23.2 はそれを drmDevice にできず、glamor の用意で
+	# NULL を読んで落ち (xwl_glamor_gbm_init_main_dev。「main_device: Failed to fetch DRM device」の後の
+	# Segmentation fault)、KWin が起こし直し続けてセッションが始まらない。Xwayland の glamor を切る (Weston の
+	# Xwayland の :0 と同じ。X のアプリの EGL と GLX は、それぞれの Mesa で GPU を使う)
+	case "$EXEC $DESKTOP" in
+	*startplasma-wayland* | *kwin_wayland* | *KDE*)
+		case $(kwin_wayland --version 2>/dev/null) in
+		"kwin 5."*)
+			export XWAYLAND_NO_GLAMOR=1
+			echo "ydk-start-session: KWin 5 の入れ子では Xwayland の glamor が落ちるので切ります (XWAYLAND_NO_GLAMOR=1)" >&2
+			# KWin 5 の入れ子の出力の倍率: configure の大きさに倍率を掛けた画素で描き、buffer_scale には倍率の切り上げを
+			# 付ける (wayland_output.cpp の handleConfigure、wayland_egl_backend.cpp)。1.5 などの小数だと画素と
+			# buffer_scale が食い違い、窓と中の画面がずれる。Weston の wl_output と同じ整数 (表示倍率の切り上げ。150% なら
+			# 2) を --scale で渡す (見た目は Weston が表示倍率に合わせる)。kwin_wayland_wrapper は kwin_wayland を PATH で
+			# 探すので、--scale を足して本物 (上の写しか、ディストリのもの) を起こす台本を PATH の前に置く。
+			# KWin は起動のときに ~/.local/share/kscreen の出力の設定も自分で読んで当てる (KScreenIntegration。
+			# QStandardPaths の GenericDataLocation)。前の入れ子のセッションで kscreen が覚えた WL-0 の倍率 (1.5 など) が
+			# あるとそちらが勝つので、KWin にだけ別の XDG_DATA_HOME を渡す。中身は ~/.local/share の各項目への
+			# リンクで、kscreen だけ外す (カーソルのテーマや飾りなど、ほかのユーザーのデータはそのまま。ファイルは変えない)
+			ks=${YDK_GUI_SCALE:-100}
+			case $ks in '' | *[!0-9]*) ks=100 ;; esac
+			ks=$(((ks + 99) / 100))
+			real=$(command -v kwin_wayland)
+			kw=$XDG_RUNTIME_DIR/ydk-kwin
+			case $real in
+			"$kw"/*) ;;
+			/*)
+				mkdir -p "$kw" && cat >"$kw/kwin_wayland.tmp" <<EOF &&
+#!/bin/sh
+# ydk-start-session が作る (KWin 5 の入れ子の倍率と、覚えた出力の設定を読ませないため)
+d=\$XDG_RUNTIME_DIR/ydk-kwin/data
+src=\${XDG_DATA_HOME:-\$HOME/.local/share}
+rm -rf "\$d" && mkdir -p "\$d" || exit 1
+for e in "\$src"/* "\$src"/.[!.]*; do
+	[ -e "\$e" ] || continue
+	[ "\${e##*/}" = kscreen ] || ln -s "\$e" "\$d/"
+done
+XDG_DATA_HOME=\$d exec $(quote "$real") --scale $ks "\$@"
+EOF
+					chmod +x "$kw/kwin_wayland.tmp" && mv -f "$kw/kwin_wayland.tmp" "$kw/kwin_wayland" &&
+					PATH=$kw:$PATH && export PATH &&
+					echo "ydk-start-session: KWin 5 の入れ子の倍率を整数の $ks にします (kwin_wayland --scale $ks)" >&2
+				;;
+			esac
+			;;
+		"kwin 6."*)
+			# KWin 6.8 は、よく描き変わるウィンドウを別のサブサーフェス (オーバーレイ) に分けて出し、止まると 1 枚に戻す。
+			# Weston の win32-gpu-rail は、段の中身 (Present) と段の増減 (DirectComposition の Commit) を同時には出せないので、
+			# 分けたり戻したりするときに、前の段に新しい中身だけが先に出てちらつきうる (src/ydkproc/present.cpp)。KWin に
+			# 1 枚にまとめさせる。自分で KWIN_USE_OVERLAYS を決めていれば変えない
+			export KWIN_USE_OVERLAYS="${KWIN_USE_OVERLAYS-0}"
+			;;
+		esac
+		;;
+	esac
+	echo "ydk-start-session: $EXEC を Weston のウィンドウ 1 枚で動かします (ydk-nest)" >&2
+	exec "$nest" -- /bin/sh -c "exec $EXEC"
+}
+
+run_x11() {
+	need_weston
+	for c in Xwayland xauth; do
+		command -v $c >/dev/null 2>&1 || die "ディストリに $c がありません (Debian、Ubuntu: xwayland xauth。Arch: xorg-xwayland xorg-xauth)"
+	done
+	n=1
+	while [ -e /tmp/.X$n-lock ] || [ -e /tmp/.X11-unix/X$n ]; do n=$((n + 1)); done
+	export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+	xauth -f "$XAUTHORITY" add ":$n" MIT-MAGIC-COOKIE-1 "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" ||
+		die "xauth で $XAUTHORITY に書けません"
+	# 表示倍率 (%。ydk.exe が付ける YDK_GUI_SCALE)。X の画面は画面の画素なので、大きさと DPI に掛ける
+	scale=${YDK_GUI_SCALE:-100}
+	case $scale in '' | *[!0-9]*) scale=100 ;; esac
+	[ -n "$SIZE" ] || SIZE="$((1600 * scale / 100))x$((900 * scale / 100))"
+	dpi=$((96 * scale / 100))
+	# ydk-nest --x11 が Weston に Windows の枠を頼む (枠、画面の画素で描かせる、Windows キー、閉じたら終わる、Alt+Enter の
+	# 全画面)。ydk-nest が無ければ Xwayland の libdecor の枠 (-decorate。倍率は見ない)
+	# -noreset: X のサーバーは、最後のクライアントが離れるとリセットし、rootful の窓を作り直す。下の xrdb と xrandr
+	# (セッションより先につなぐ) が離れたときにそうなると、作り直した窓には ydk-nest の set_frame が効かず、枠も
+	# 画素で描くこともなくなる (倍率で引き伸ばされ、大きさを変えると X の画面とずれる)。セッションの間は 1 つのまま
+	if nest=$(find_nest); then
+		"$nest" --x11 -- Xwayland ":$n" -geometry "$SIZE" -dpi "$dpi" -noreset -nolisten tcp -auth "$XAUTHORITY" &
+	else
+		Xwayland ":$n" -geometry "$SIZE" -decorate -noreset -nolisten tcp -auth "$XAUTHORITY" &
+		dpi=96
+	fi
+	xw=$!
+	cleanup() {
+		kill $xw 2>/dev/null
+		xauth -f "$XAUTHORITY" remove ":$n" 2>/dev/null
+	}
+	trap 'cleanup; exit 130' INT TERM HUP
+	i=0
+	until [ -S "/tmp/.X11-unix/X$n" ]; do
+		if ! kill -0 $xw 2>/dev/null || [ $i -ge 100 ]; then
+			cleanup
+			die "Xwayland :$n が起動しません"
+		fi
+		i=$((i + 1))
+		sleep 0.1
+	done
+	unset WAYLAND_DISPLAY
+	# GTK は WAYLAND_DISPLAY を外しても $XDG_RUNTIME_DIR/wayland-0 を見つけて Weston に出るので、X を選ばせる
+	export DISPLAY=":$n" GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb XDG_SESSION_TYPE=x11
+	[ -n "$DESKTOP" ] && export XDG_CURRENT_DESKTOP="$DESKTOP"
+	[ -n "$NAME" ] && export XDG_SESSION_DESKTOP="$NAME"
+	# HiDPI: 文字の大きさを表示倍率に合わせる。X の画面の DPI は Xwayland の -dpi で渡す (Xft.dpi が無いときの Xft の文字と
+	# XFCE などが見る)。あれば Xft.dpi (GTK、Qt、xterm の Xft の文字) と xrandr --dpi も
+	if [ "$dpi" != 96 ]; then
+		command -v xrdb >/dev/null 2>&1 && echo "Xft.dpi: $dpi" | xrdb -merge 2>/dev/null
+		command -v xrandr >/dev/null 2>&1 && xrandr --dpi "$dpi" 2>/dev/null
+		export QT_FONT_DPI="$dpi"
+	fi
+	echo "ydk-start-session: $EXEC を Xwayland (:$n、$SIZE、DPI $dpi) のウィンドウで動かします。ウィンドウを閉じると終わります (Alt+Enter で全画面)" >&2
+	if command -v dbus-run-session >/dev/null 2>&1; then
+		dbus-run-session -- /bin/sh -c "exec $EXEC"
+	elif command -v dbus-launch >/dev/null 2>&1; then
+		dbus-launch --exit-with-session /bin/sh -c "exec $EXEC"
+	else
+		/bin/sh -c "exec $EXEC"
+	fi
+	st=$?
+	cleanup
+	exit $st
+}
+
+NAME= DESKTOP= EXEC= mode=
+while [ $# -gt 0 ]; do
+	case $1 in
+	--size)
+		[ $# -ge 2 ] || die "--size には 幅x高さ を書いてください"
+		echo "$2" | grep -qE '^[0-9]+x[0-9]+$' || die "--size には 幅x高さ を書いてください ($2)"
+		SIZE=$2
+		shift 2
+		;;
+	--wayland) TYPE=wayland; shift ;;
+	--x11) TYPE=x11; shift ;;
+	--list) mode=list; shift ;;
+	-h | --help)
+		sed -n '2,/^# Copyright/p' "$0" | sed '$d; s/^# \{0,1\}//'
+		exit 0
+		;;
+	--exec)
+		shift
+		[ $# -ge 1 ] || die "--exec の後にコマンドを書いてください"
+		mode=exec
+		for a in "$@"; do EXEC="$EXEC${EXEC:+ }$(quote "$a")"; done
+		[ -n "$TYPE" ] || TYPE=$(type_of_cmd "$1")
+		if [ -z "$TYPE" ]; then
+			TYPE=wayland
+			for c in $X_CMDS; do [ "$(basename "$1")" = "$c" ] && TYPE=x11; done
+		fi
+		break
+		;;
+	-*) die "知らないオプション: $1 (ydk-start-session --help)" ;;
+	*)
+		[ -z "$mode" ] || die "セッションの名前は 1 つだけ書いてください"
+		mode=name
+		NAME=$1
+		shift
+		;;
+	esac
+done
+
+case $mode in
+list)
+	echo "動かせるセッション (ydk-start-session 名前):"
+	list
+	exit 0
+	;;
+'')
+	# 起動の台本。実行できればそのまま、できなければ sh で (startx も ~/.xinitrc を sh で読む)
+	for f in "$HOME/.config/ydk/xstartup" "$HOME/.xsession" "$HOME/.xinitrc"; do
+		[ -f "$f" ] || continue
+		if [ -x "$f" ]; then EXEC=$(quote "$f"); else EXEC="/bin/sh $(quote "$f")"; fi
+		break
+	done
+	if [ -z "$EXEC" ]; then
+		echo "ydk-start-session: 起動の台本 (~/.config/ydk/xstartup、~/.xsession、~/.xinitrc) がありません。" >&2
+		echo "  台本に exec startxfce4 のように書くか、セッションの名前を書いてください (ydk-start-session 名前)。" >&2
+		echo >&2
+		echo "動かせるセッション:" >&2
+		list >&2
+		exit 1
+	fi
+	[ -n "$TYPE" ] || TYPE=x11
+	;;
+name)
+	r=$(find_session "$NAME")
+	[ -n "$r" ] || die "セッション $NAME が見つかりません (ydk-start-session --list で一覧を出せます)"
+	f=${r#* }
+	[ -n "$TYPE" ] || TYPE=${r%% *}
+	NAME=$(basename "$f" .desktop)
+	DESKTOP=$(key "$f" DesktopNames | tr ';' ':' | sed 's/:$//')
+	EXEC=$(exec_of "$f")
+	[ -n "$EXEC" ] || die "$f に Exec がありません"
+	;;
+esac
+
+# GPU の環境変数 (ydk が付ける GALLIUM_DRIVER など) が消えていれば (su で入ったシェルなど)、ydkd が書いた値を読む。
+# 消えたままだと、Mesa の d3d12 は使っていない内蔵の GPU を選び、ドライバーがタイムアウトして Windows の画面ごと止まった
+if [ -z "${GALLIUM_DRIVER+x}" ] && [ -r /etc/profile.d/ydk-gpu.sh ]; then
+	. /etc/profile.d/ydk-gpu.sh
+	echo "ydk-start-session: GPU の環境変数が無いので /etc/profile.d/ydk-gpu.sh を読みました (${MESA_D3D12_DEFAULT_ADAPTER_NAME:-名前なし})" >&2
+fi
+kde_defaults
+case $TYPE in
+x11) run_x11 ;;
+*) run_wayland ;;
+esac

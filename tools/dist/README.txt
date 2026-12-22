@@ -72,6 +72,13 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
      いること)。X のアプリ (Xwayland) には効かない。Firefox は既定で GPU を使わない (ソフトウェアで描く) ので、
      about:config の gfx.webrender.all を true にしたときだけ効く。Mesa の d3d12 は threaded context で動かすと
      Firefox の絵の一部が崩れて落ちる (WSL2 でも同じ) ので、ydkd が GALLIUM_THREAD=0 を付ける
+  デスクトップのセッション           gui = win32-gpu-rail のとき、ディストリに入れたデスクトップ (Hyprland、sway、XFCE、i3 など)
+                                     をウィンドウ 1 枚の中で動かす (試作)。ディストリの中で ydk-start-session --list (一覧)、
+                                     ydk-start-session 名前 (例: hyprland)。名前を省くと ~/.config/ydk/xstartup、~/.xsession、
+                                     ~/.xinitrc を読む (VNC の xstartup と同じ)。ydk -u ユーザー Hyprland のように ydk で起動しても同じ
+                                     (やめるなら ydk.conf の節に gui-session = off)。Wayland のものは GPU で描き、Windows の
+                                     IME も使える。X のもの (XFCE、i3 など) はディストリに Xwayland と xauth が要る。
+                                     Alt+Enter (かウィンドウのメニュー) で全画面
 
 - Linux のプログラムが listen したポートは、そのまま Windows のポートになる
 - Windows のドライブは /mnt/c など
@@ -99,7 +106,9 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
    中に Waydroid と Android のイメージ (約 1GB) を入れる。数分かかる。
 
    - native_gpu = true は Android を GPU で描くためのもので、このディストリの Linux のプログラムが Windows の
-     d3d12.dll を直接呼べるようになり、サンドボックスが少し緩くなる。外すと (.ydk.conf から消す) ソフトウェアで描く
+     d3d12.dll を直接呼べるようになり、サンドボックスが少し緩くなる。外すと (.ydk.conf から消す) ソフトウェアで描く。
+     このディストリの Linux のアプリの OpenGL (EGL) も、ydkd が差し込む yadokari の Mesa で Windows の d3d12.dll を
+     直接使う形になる (WSL のパッケージが要らない。外すと次の起動で元に戻る)
    - gui = win32-gpu-rail で、このディストリの GUI のアプリのウィンドウも GPU で出す形になる
 
 2. 使う

@@ -3,9 +3,15 @@
  * internal/usage.md の「dmabuf と Hyprland」
  *
  *   ydk-nest [--no-mesa] [コマンド [引数...]]     (省くと Hyprland)
+ *   ydk-nest --x11 -- Xwayland :N ...            (rootful の Xwayland の窓に枠を付ける。ydk-start-session の X の形)
+ *
+ * - --x11: 子は Wayland のソケットを作らないので、子が Weston につなぐまで set_frame をやり直す。Mesa の環境変数と
+ *   日本語入力は付けない。枠、画素で描かせること、Windows キー、閉じたら終わるのは Wayland の子と同じ
  *
  * - GPU: /opt/ydk-mesa (ydk-nest と同じ所の Mesa) を使う環境変数を付けて、コマンドを子として起動する
- *   (d3d12 の共有テクスチャを dmabuf として渡す。patches/mesa-ydk/0004)。--no-mesa なら付けない
+ *   (d3d12 の共有テクスチャを dmabuf として渡す。patches/mesa-ydk/0004)。--no-mesa なら付けない。native_gpu の
+ *   ディストリで ydkd が yadokari の Mesa を差し込んであれば (mesa_native_injected)、環境変数は要らないので付けない。
+ *   GPU は Weston が絵を出すものにそろえる (setup_gpu の YDK_D3D12_ADAPTER_LUID)
  * - 日本語入力: 子のコンポジタは Weston の text-input-v3 を使わないので、Windows の IME が付かない。ydk-nest が
  *   子の中で input-method-v2 の IME になり、Weston の ydk_nest_v1 (yadokari だけのプロトコル) で受けた Windows の
  *   IME の変換中と確定の文字を、子の中のアプリの入力欄に渡す。Weston は ydk-nest の子のプロセスの窓だけに付ける
@@ -21,6 +27,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +39,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include "input-method-unstable-v2-client-protocol.h"
+#include "ydk-gpu-v1-client-protocol.h"
 #include "ydk-nest-v1-client-protocol.h"
 
 #define LOG(...) fprintf(stderr, "ydk-nest: " __VA_ARGS__)
@@ -74,12 +82,31 @@ static bool find_mesa(char *out, size_t n)
 	return false;
 }
 
-static void setup_mesa(const char *rt)
+/* native_gpu のディストリで、ydkd が yadokari の Mesa を glvnd と GBM の置き場に差し込んであるか (src/boot/boot.c の
+ * boot_mesa_native)。そのときは環境変数なしで GPU の dmabuf が使える */
+static bool mesa_native_injected(void)
+{
+	char b[512];
+	FILE *f = fopen("/etc/glvnd/egl_vendor.d/10_ydk_native.json", "r");
+	if (!f)
+		return false;
+	size_t n = fread(b, 1, sizeof b - 1, f);
+	fclose(f);
+	b[n] = 0;
+	return strstr(b, "/opt/ydk-mesa-native/") != NULL;
+}
+
+/* ydk-mesa を使う環境変数を付ける。付けたら true */
+static bool setup_mesa(const char *rt)
 {
 	char m[PATH_MAX], lib[PATH_MAX + 32], v[PATH_MAX * 2], json[PATH_MAX];
+	if (mesa_native_injected()) {
+		LOG("GPU の dmabuf には、ydkd が差し込んだ yadokari の Mesa (native_gpu) を使います\n");
+		return false;
+	}
 	if (!find_mesa(m, sizeof m)) {
 		LOG("ydk-mesa が見つかりません。GPU の dmabuf は使いません\n");
-		return;
+		return false;
 	}
 	snprintf(lib, sizeof lib, "%s/lib/x86_64-linux-gnu", m);
 	const char *old = getenv("LD_LIBRARY_PATH");
@@ -98,7 +125,11 @@ static void setup_mesa(const char *rt)
 		fclose(f);
 		setenv("__EGL_VENDOR_LIBRARY_FILENAMES", json, 1);
 	}
+	/* threaded context は使わない (ydkd が ydk のセッションに付ける値と同じ。GPU の WebRender の Firefox がデバイスを
+	 * 失った。src/ydkd/session.c)。su -l などで消えていても */
+	setenv("GALLIUM_THREAD", "0", 0);
 	LOG("GPU の dmabuf に %s を使います\n", m);
+	return true;
 }
 
 /* --- 子のコンポジタのソケットを探す ------------------------------------------------------------------------ */
@@ -198,6 +229,72 @@ static void global_remove(void *data, struct wl_registry *r, uint32_t name)
 }
 
 static const struct wl_registry_listener parent_reg = {parent_global, global_remove};
+
+/*
+ * Weston が絵を出す GPU (ydk_gpu_v1.adapter の LUID) を YDK_D3D12_ADAPTER_LUID にする。ydk-mesa はこれを
+ * MESA_D3D12_DEFAULT_ADAPTER_NAME より先に使う (patches/mesa-ydk/0005)。名前の環境変数は su -l などで消え、消えると
+ * Mesa は内蔵の GPU を選ぶ。子のコンポジタと Weston の GPU が違うと、共有のテクスチャを別の GPU で開き、両方の
+ * ドライバーがタイムアウトして Windows の画面ごと止まった。ydk_gpu_v1 は win32-gpu-rail の Weston だけが出す (win32-rail
+ * では、ydkd が /etc/profile.d/ydk-gpu.sh に書く名前で選ぶ)
+ */
+struct gpu_probe {
+	struct ydk_gpu_v1 *gpu;
+	bool got;
+	uint32_t hi, lo;
+};
+
+static void gpu_adapter(void *data, struct ydk_gpu_v1 *g, uint32_t hi, uint32_t lo)
+{
+	struct gpu_probe *p = data;
+	p->hi = hi, p->lo = lo, p->got = true;
+}
+
+static void gpu_failed(void *data, struct ydk_gpu_v1 *g, struct wl_buffer *b)
+{
+}
+
+static const struct ydk_gpu_v1_listener gpu_listener = {gpu_adapter, gpu_failed};
+
+static void gpu_global(void *data, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver)
+{
+	struct gpu_probe *p = data;
+	if (!strcmp(iface, ydk_gpu_v1_interface.name) && !p->gpu) {
+		p->gpu = wl_registry_bind(r, name, &ydk_gpu_v1_interface, 1);
+		ydk_gpu_v1_add_listener(p->gpu, &gpu_listener, p);
+	}
+}
+
+static const struct wl_registry_listener gpu_reg = {gpu_global, global_remove};
+
+static void setup_gpu(const char *pname)
+{
+	struct wl_display *d = wl_display_connect(pname);
+	if (!d)
+		return;
+	struct gpu_probe p = {0};
+	struct wl_registry *r = wl_display_get_registry(d);
+	wl_registry_add_listener(r, &gpu_reg, &p);
+	wl_display_roundtrip(d);
+	if (p.gpu)
+		wl_display_roundtrip(d);
+	if (p.got) {
+		char v[32];
+		snprintf(v, sizeof v, "%08x:%08x", p.hi, p.lo);
+		setenv("YDK_D3D12_ADAPTER_LUID", v, 1);
+		/* GBM と EGL は kms_swrast から GALLIUM_DRIVER=d3d12 で d3d12 に届く (patches/mesa-ydk/0004)。ydkd が付けた
+		 * 値が消えていると softpipe (CPU) になる。付いていれば変えない (llvmpipe などを選んだとき) */
+		setenv("GALLIUM_DRIVER", "d3d12", 0);
+		LOG("GPU は Weston が絵を出すもの (LUID %s) を使います\n", v);
+	} else {
+		const char *n = getenv("MESA_D3D12_DEFAULT_ADAPTER_NAME");
+		LOG("Weston に ydk_gpu_v1 がありません。GPU は %s%s%s\n", n ? "MESA_D3D12_DEFAULT_ADAPTER_NAME (" : "",
+		    n ? n : "Mesa の既定 (内蔵の GPU が先)", n ? ") で選びます" : " で選びます");
+	}
+	if (p.gpu)
+		ydk_gpu_v1_destroy(p.gpu);
+	wl_registry_destroy(r);
+	wl_display_disconnect(d);
+}
 static const struct wl_registry_listener child_reg = {child_global, global_remove};
 
 /* Weston (ydk_ime_input_v1) から --------------------------------------------------------------------------- */
@@ -304,12 +401,19 @@ static const struct zwp_input_method_v2_listener im_listener = {
 
 static pid_t child_pid;
 
+/* 子は自分のプロセスグループの長にする。セッションの Exec が見張り役 (Arch の start-hyprland) のとき、コンポジタは
+ * その子なので、グループごとに送る */
+static void signal_child(int sig)
+{
+	if (child_pid > 0 && kill(-child_pid, sig) < 0)
+		kill(child_pid, sig);
+}
+
 /* ユーザーが子の窓を閉じた (Windows の枠の閉じるボタン)。子のコンポジタは出力が無くなっても動き続けるので終わらせる */
 static void nest_closed(void *data, struct ydk_nest_v1 *nest)
 {
 	LOG("ウィンドウが閉じられたので、子のコンポジタを終わらせます\n");
-	if (child_pid > 0)
-		kill(child_pid, SIGTERM);
+	signal_child(SIGTERM);
 }
 
 static const struct ydk_nest_v1_listener nest_listener = {nest_closed};
@@ -321,11 +425,11 @@ static int child_status(int st)
 
 static void forward_signal(int sig)
 {
-	if (child_pid > 0)
-		kill(child_pid, sig);
+	signal_child(sig);
 }
 
-static bool connect_parent(const char *name)
+/* Weston につなぎ、子の窓に枠を付けてもらう (ime なら日本語入力も)。quiet なら失敗をログに出さない (--x11 のやり直し) */
+static bool connect_parent(const char *name, bool ime, bool quiet)
 {
 	P.d = wl_display_connect(name);
 	if (!P.d) {
@@ -341,13 +445,57 @@ static bool connect_parent(const char *name)
 	}
 	ydk_nest_v1_add_listener(P.nest, &nest_listener, NULL);
 	ydk_nest_v1_set_frame(P.nest);
-	P.input = ydk_nest_v1_get_input(P.nest, P.seat);
-	ydk_ime_input_v1_add_listener(P.input, &input_listener, NULL);
+	if (ime) {
+		P.input = ydk_nest_v1_get_input(P.nest, P.seat);
+		ydk_ime_input_v1_add_listener(P.input, &input_listener, NULL);
+	}
 	if (wl_display_roundtrip(P.d) < 0) {
-		LOG("Weston が子のコンポジタを見つけられません (ydk_nest_v1)\n");
+		if (!quiet)
+			LOG("Weston が子のコンポジタを見つけられません (ydk_nest_v1)\n");
 		return false;
 	}
 	return true;
+}
+
+/* libwayland のログ (プロトコルのエラーなど)。--x11 のやり直しの間は、子がまだつないでいないための set_frame のエラーを出さない */
+static bool wl_log_quiet;
+
+static void wl_log_handler(const char *fmt, va_list ap)
+{
+	if (!wl_log_quiet)
+		vfprintf(stderr, fmt, ap);
+}
+
+/* 子がまだ Weston につないでいない (set_frame がエラーになった) ときのために、つなぎ直せるようにする */
+static void disconnect_parent(void)
+{
+	if (P.d)
+		wl_display_disconnect(P.d);
+	memset(&P, 0, sizeof P);
+}
+
+/*
+ * 子 (かその子孫) が Weston につなぐまで set_frame をやり直す (30 秒まで。つなぐ前に頼むと Weston がエラーで切る)。
+ * rootful の Xwayland はソケットを作らず、Plasma は kwin_wayland_wrapper が先にソケットを作って KWin が後から
+ * Weston につなぐ。1 は付いた、0 は付かない、-1 は子が先に終わった (*st に終わり方)
+ */
+static int frame_parent(const char *pname, bool ime, int *st)
+{
+	for (int i = 0; i < 300; i++) {
+		if (waitpid(child_pid, st, WNOHANG) == child_pid)
+			return -1;
+		wl_log_quiet = true;
+		bool ok = connect_parent(pname, ime, true);
+		wl_log_quiet = false;
+		if (ok)
+			return 1;
+		bool no_nest = P.d && !P.nest;
+		disconnect_parent();
+		if (no_nest)
+			return 0; /* ydk_nest_v1 が無い Weston (ログは connect_parent が出した) */
+		usleep(100000);
+	}
+	return 0;
 }
 
 static bool connect_child(const char *name)
@@ -383,9 +531,15 @@ static bool dispatch(struct wl_display *d, short revents)
 int main(int argc, char **argv)
 {
 	int ai = 1;
-	bool mesa = true;
-	if (ai < argc && !strcmp(argv[ai], "--no-mesa"))
-		mesa = false, ai++;
+	bool mesa = true, x11 = false;
+	for (; ai < argc; ai++) {
+		if (!strcmp(argv[ai], "--no-mesa"))
+			mesa = false;
+		else if (!strcmp(argv[ai], "--x11"))
+			x11 = true, mesa = false;
+		else
+			break;
+	}
 	if (ai < argc && !strcmp(argv[ai], "--"))
 		ai++;
 	char *def[] = {"Hyprland", NULL};
@@ -398,8 +552,8 @@ int main(int argc, char **argv)
 	const char *parent_name = getenv("WAYLAND_DISPLAY");
 	char pname[64];
 	snprintf(pname, sizeof pname, "%s", parent_name ? parent_name : "wayland-0");
-	if (mesa)
-		setup_mesa(rt);
+	if (mesa && setup_mesa(rt))
+		setup_gpu(pname);
 	list_sockets(rt, before, &nbefore);
 
 	child_pid = fork();
@@ -408,28 +562,49 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (child_pid == 0) {
+		setpgid(0, 0);
 		execvp(cmd[0], cmd);
 		LOG("%s を起動できません (%s)\n", cmd[0], strerror(errno));
 		_exit(127);
 	}
+	setpgid(child_pid, child_pid); /* 子と同じ (どちらが先に動いても、送る前にグループができている) */
 	signal(SIGINT, forward_signal);
 	signal(SIGTERM, forward_signal);
 	signal(SIGHUP, forward_signal);
 
-	/* 子のソケットが現れるまで (30 秒まで) */
-	char cname[64] = "";
-	for (int i = 0; i < 300 && !cname[0]; i++) {
-		int st;
-		if (waitpid(child_pid, &st, WNOHANG) == child_pid)
-			return child_status(st);
-		if (!new_socket(rt, cname, sizeof cname))
-			usleep(100000);
+	bool bridge = false, framed = false;
+	wl_log_set_handler_client(wl_log_handler);
+	int cst = 0;
+	if (x11) {
+		/* --x11: 子は rootful の Xwayland (ydk-start-session)。日本語入力はつながない (X のアプリには届かない) */
+		int r = frame_parent(pname, false, &cst);
+		if (r < 0)
+			return child_status(cst);
+		framed = r > 0;
+		LOG("%s (pid %d) の窓に Windows の枠を%s\n", cmd[0], (int)child_pid, framed ? "付けました" : "付けられません");
+	} else {
+		/* 子のソケットが現れるまで (30 秒まで) */
+		char cname[64] = "";
+		for (int i = 0; i < 300 && !cname[0]; i++) {
+			if (waitpid(child_pid, &cst, WNOHANG) == child_pid)
+				return child_status(cst);
+			if (!new_socket(rt, cname, sizeof cname))
+				usleep(100000);
+		}
+		if (cname[0]) {
+			int r = frame_parent(pname, true, &cst);
+			if (r < 0)
+				return child_status(cst);
+			framed = r > 0;
+			if (!framed)
+				LOG("Weston が子のコンポジタを見つけられません (ydk_nest_v1)\n");
+		}
+		bridge = framed && connect_child(cname);
+		if (cname[0])
+			LOG("%s (pid %d) の %s に%sつなぎました\n", cmd[0], (int)child_pid, cname, bridge && C.im ? "日本語入力を " : "");
+		else
+			LOG("%s の Wayland のソケットが見つかりません。日本語入力はつなぎません\n", cmd[0]);
 	}
-	bool bridge = cname[0] && connect_parent(pname) && connect_child(cname);
-	if (cname[0])
-		LOG("%s (pid %d) の %s に%sつなぎました\n", cmd[0], (int)child_pid, cname, bridge && C.im ? "日本語入力を " : "");
-	else
-		LOG("%s の Wayland のソケットが見つかりません。日本語入力はつなぎません\n", cmd[0]);
 
 	for (;;) {
 		int st;
@@ -437,18 +612,20 @@ int main(int argc, char **argv)
 			return child_status(st);
 		struct pollfd fds[2];
 		int n = 0;
-		if (bridge) {
+		if (framed) {
 			wl_display_flush(P.d);
-			wl_display_flush(C.d);
 			fds[n++] = (struct pollfd){.fd = wl_display_get_fd(P.d), .events = POLLIN};
+		}
+		if (bridge) {
+			wl_display_flush(C.d);
 			fds[n++] = (struct pollfd){.fd = wl_display_get_fd(C.d), .events = POLLIN};
 		}
 		int r = poll(fds, (nfds_t)n, 500);
 		if (r < 0 && errno != EINTR)
 			break;
-		if (bridge && r > 0 && (!dispatch(P.d, fds[0].revents) || !dispatch(C.d, fds[1].revents))) {
+		if (r > 0 && ((framed && !dispatch(P.d, fds[0].revents)) || (bridge && !dispatch(C.d, fds[1].revents)))) {
 			/* どちらかが切れた (子のコンポジタが終わるところ)。子を待つだけにする */
-			bridge = false;
+			bridge = framed = false;
 		}
 	}
 	int st;

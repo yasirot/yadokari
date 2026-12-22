@@ -1,0 +1,39 @@
+d3d12: round the vertex buffer view up to whole vertices
+
+The AMD driver (RX 9070 XT) fetches SizeInBytes / StrideInBytes vertices
+from a vertex buffer view. The state tracker gives each interleaved
+attribute a view that starts at the attribute's offset, so for 6 vertices
+of 20 bytes and an attribute at 12 the view has 108 bytes: 5 vertices.
+The last one read as 0 although the buffer holds it. Qt composes its
+QML widgets with exactly such a buffer (KDE's System Settings: the upper
+right half of the window was transposed). tests/gpu/vbuftail.c.
+
+Round the size up to a whole vertex, within the 64KB page in which the
+buffer ends (the heap of a buffer is a multiple of 64KB). A buffer that
+ends exactly at a page keeps the old size.
+--- a/src/gallium/drivers/d3d12/d3d12_draw.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_draw.cpp
+@@ -1127,8 +1127,22 @@
+    if (ctx->cmdlist_dirty & (D3D12_DIRTY_VERTEX_BUFFERS | D3D12_DIRTY_VERTEX_ELEMENTS)) {
+       uint16_t *strides = ctx->gfx_pipeline_state.ves ? ctx->gfx_pipeline_state.ves->strides : NULL;
+       if (strides) {
+-         for (unsigned i = 0; i < ctx->num_vbs; i++)
++         for (unsigned i = 0; i < ctx->num_vbs; i++) {
+             ctx->vbvs[i].StrideInBytes = strides[i];
++            /* yadokari: the AMD driver fetches only SizeInBytes / StrideInBytes vertices. An interleaved attribute
++             * gets a view of its own that starts at the attribute, so the division loses the last vertex and it
++             * reads as 0 (Qt's window composition: the upper right half of the picture was transposed). Count the
++             * last, partial vertex too. Stay in the 64KB page of the buffer's end: the heap goes that far. */
++            const struct pipe_vertex_buffer *vb = &ctx->vbs[i];
++            if (vb->buffer.resource && vb->buffer_offset < vb->buffer.resource->width0) {
++               uint64_t size = vb->buffer.resource->width0 - vb->buffer_offset;
++               uint64_t end = ctx->vbvs[i].BufferLocation + size;
++               unsigned rest = strides[i] ? size % strides[i] : 0;
++               if (rest)
++                  size += MIN2((uint64_t)(strides[i] - rest), align64(end, 64 * 1024) - end);
++               ctx->vbvs[i].SizeInBytes = size;
++            }
++         }
+       } else {
+          for (unsigned i = 0; i < ctx->num_vbs; i++)
+             ctx->vbvs[i].StrideInBytes = 0;

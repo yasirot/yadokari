@@ -176,6 +176,16 @@ void w32_frac_set(struct w32_frac *fs, struct weston_surface *s, uint32_t scale1
 	}
 }
 
+bool w32_frac_has(struct w32_frac *fs, struct weston_surface *s)
+{
+	struct frac_obj *o;
+	if (fs)
+		wl_list_for_each(o, &fs->objs, link)
+			if (o->surface == s)
+				return true;
+	return false;
+}
+
 void w32_frac_destroy(struct w32_frac *fs)
 {
 	if (!fs)

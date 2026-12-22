@@ -425,7 +425,19 @@ static pid_t parent_pid(pid_t pid)
 	return (pid_t)pp;
 }
 
-/* caller のプロセスの親か子のプロセスの、同じ uid のクライアント (無ければ NULL) */
+/* pid の祖先 (8 代まで) に anc がいるか。セッションの Exec が見張り役 (Arch の start-hyprland) で、コンポジタが
+ * ydk-nest の孫になるため */
+static bool descends_from(pid_t pid, pid_t anc)
+{
+	for (int i = 0; i < 8 && pid > 1; i++) {
+		pid = parent_pid(pid);
+		if (pid == anc)
+			return true;
+	}
+	return false;
+}
+
+/* caller のプロセスの親か子孫のプロセスの、同じ uid のクライアント (無ければ NULL) */
 static struct wl_client *related_client(struct w32_ti *ti, struct wl_client *caller)
 {
 	pid_t cp;
@@ -441,7 +453,7 @@ static struct wl_client *related_client(struct w32_ti *ti, struct wl_client *cal
 		if (c == caller)
 			continue;
 		wl_client_get_credentials(c, &p, &u, &g);
-		if (u == cu && p > 0 && (p == cpp || parent_pid(p) == cp))
+		if (u == cu && p > 0 && (p == cpp || descends_from(p, cp)))
 			return c;
 	}
 	return NULL;

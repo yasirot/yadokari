@@ -92,6 +92,7 @@ long long boot_hi_fd(long long fd)
 
 static void boot_hostfs(void);
 static void boot_gpu(void);
+static void boot_mesa_native(void);
 static void boot_lxtools(void);
 static void boot_system(void);
 static void mkdir_p(const char *dir);
@@ -112,6 +113,7 @@ struct winenv {
 	char gpulib[2][MAX_PATH]; /* GPU の部品 (/usr/lib/wsl/lib に重ねる) */
 	int ngpulib;
 	char gpudrv[MAX_PATH]; /* DriverStore\FileRepository (無ければ空) */
+	int dxcore;            /* yadokari の libdxcore.so を置く (gpu_dirs) */
 	int gpugl;             /* d3d12 の OpenGL に使える GPU の数 (gpu_gl_probe。無ければ 0) */
 	char gpuname[256];     /* Mesa に選ばせる GPU の名前 (要らなければ空) */
 	char dns[3][64];       /* Windows の DNS サーバー */
@@ -161,19 +163,33 @@ static unsigned host_drives(void)
 	return r;
 }
 
-/* GPU の部品の場所 (boot_gpu)。libs に有るものを入れて数を返す。drv は無ければ空 */
-static int gpu_dirs(char libs[2][MAX_PATH], char *drv)
+/*
+ * GPU の部品の場所 (boot_gpu)。libs に有るものを入れて数を返す。drv は無ければ空。*dxcore が 1 なら yadokari の
+ * libdxcore.so (src/lx/dxcore.c) を上の層に置く。Windows の環境変数 YDK_DXCORE で選ぶ:
+ * - auto (既定): WSL のパッケージ (%ProgramFiles%\WSL\lib。libdxcore.so、libd3d12.so) があればそれ、無ければ yadokari のもの
+ * - ydk: WSL のパッケージを使わず、yadokari のもの (WSL の無い PC と同じ形を試す。d3d12 の OpenGL は使えない)
+ * - wsl: WSL のパッケージだけ (前の形)
+ */
+static int gpu_dirs(char libs[2][MAX_PATH], char *drv, int *dxcore)
 {
-	char wsl[MAX_PATH], sys[MAX_PATH], lxss[MAX_PATH + 16];
+	char wsl[MAX_PATH], sys[MAX_PATH], lxss[MAX_PATH + 16], mode[16];
 	int n = 0;
 	drv[0] = 0;
+	*dxcore = 0;
 	if (!ExpandEnvironmentStringsA("%ProgramFiles%\\WSL\\lib", wsl, sizeof wsl) || !GetSystemDirectoryA(sys, sizeof sys))
 		return 0;
+	DWORD ml = GetEnvironmentVariableA("YDK_DXCORE", mode, sizeof mode);
+	if (!ml || ml >= sizeof mode)
+		strcpy(mode, "auto");
 	snprintf(lxss, sizeof lxss, "%s\\lxss\\lib", sys);
-	if (win_dir_exists(wsl))
+	if (strcmp(mode, "ydk") && win_dir_exists(wsl)) {
 		snprintf(libs[n++], MAX_PATH, "%s", wsl);
-	else
+	} else if (strcmp(mode, "wsl")) {
+		*dxcore = 1;
+		lkr_log("yadokari の libdxcore.so を使います (%s)", !strcmp(mode, "ydk") ? "YDK_DXCORE=ydk" : "WSL のパッケージが無い");
+	} else {
 		lkr_log("%s が無いので GPU は使えません (WSL を入れると置かれます)", wsl);
+	}
 	if (win_dir_exists(lxss))
 		snprintf(libs[n++], MAX_PATH, "%s", lxss);
 	char d[MAX_PATH + 32];
@@ -217,10 +233,11 @@ static int umd_linux_beside(const WCHAR *dll)
  * GPU は DXGI で今あるもの (ソフトウェアのものを除く) を数え、表示アダプターのクラスのキーを DriverDesc で引いて、
  * /dev/dxg が Linux の UMD を返せるか (src/runtime/dxg.c の umd_name と同じ決まり: YDK_DXG_WSL_UMD=0 でなければ
  * UserModeDriverNameWsl、ほかは Windows の UMD の隣の lib*.so / *.so) を見る。
- * GPU が 2 つ以上あるときは、Mesa の選ぶものが決まらない (前は Intel のときと、Linux の UMD の無い NVIDIA のときが
- * あった) ので、使えるもののうち AMD、無ければ Intel、無ければ NVIDIA でないもの、無ければ NVIDIA の名前を name に
- * 入れる (MESA_D3D12_DEFAULT_ADAPTER_NAME。ユーザーの決めごとで AMD と Intel が主。NVIDIA は Escape を失敗させたまま
- * 動かしている)
+ * GPU が 2 つ以上あるときは、名前を付けないと Mesa は内蔵の GPU を先に選ぶ (デスクトップの PC の使っていない Intel の
+ * iGPU でも) ので、使えるもののうち、Windows が絵を出す GPU (DXGI の既定のアダプター = 主のモニターの GPU。
+ * win32-gpu-rail の Weston と同じ。src/ydkproc/present.cpp の pick_adapter) の名前を name に入れる
+ * (MESA_D3D12_DEFAULT_ADAPTER_NAME)。その GPU が使えなければ (Linux の UMD が無いなど)、AMD、Intel、NVIDIA でない
+ * もの、NVIDIA の順 (NVIDIA は Escape を失敗させたまま動かしている)
  */
 static int gpu_gl_probe(char *name, size_t nn)
 {
@@ -240,10 +257,13 @@ static int gpu_gl_probe(char *name, size_t nn)
 			  0, KEY_READ, &cls))
 		goto out;
 	IDXGIAdapter1 *ad;
+	DXGI_ADAPTER_DESC1 d0 = {0}; /* 既定のアダプター (0 番)。リモートデスクトップの代わりのものなら、同じ GPU の別の番号を */
 	for (UINT i = 0; IDXGIFactory1_EnumAdapters1(f, i, &ad) == S_OK; i++) {
 		DXGI_ADAPTER_DESC1 d;
 		HRESULT hr = IDXGIAdapter1_GetDesc1(ad, &d);
 		IDXGIAdapter1_Release(ad);
+		if (SUCCEEDED(hr) && i == 0 && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+			d0 = d;
 		if (FAILED(hr) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
 			continue;
 		present++;
@@ -273,7 +293,8 @@ static int gpu_gl_probe(char *name, size_t nn)
 		if (!ok)
 			continue;
 		usable++;
-		int rank = d.VendorId == 0x1002 ? 3 : d.VendorId == 0x8086 ? 2 : d.VendorId != 0x10de ? 1 : 0;
+		int shows = d0.VendorId && d.VendorId == d0.VendorId && d.DeviceId == d0.DeviceId && d.SubSysId == d0.SubSysId;
+		int rank = shows ? 4 : d.VendorId == 0x1002 ? 3 : d.VendorId == 0x8086 ? 2 : d.VendorId != 0x10de ? 1 : 0;
 		if (rank > best_rank) {
 			best_rank = rank, best = (int)i;
 			wcsncpy(best_desc, d.Description, 127);
@@ -345,12 +366,15 @@ unsigned boot_winenv_collect(char *buf, unsigned size)
 	} while (0)
 	ADD("drives=%u\n", host_drives());
 	char libs[2][MAX_PATH], drv[MAX_PATH];
-	int n = gpu_dirs(libs, drv);
+	int dxcore;
+	int n = gpu_dirs(libs, drv, &dxcore);
 	for (int i = 0; i < n; i++)
 		ADD("gpulib=%s\n", libs[i]);
 	if (drv[0])
 		ADD("gpudrv=%s\n", drv);
-	if (n) {
+	if (dxcore)
+		ADD("dxcore=1\n");
+	if (n || dxcore) {
 		char gname[256];
 		int ngl = gpu_gl_probe(gname, sizeof gname);
 		ADD("gpugl=%d\n", ngl);
@@ -397,6 +421,8 @@ static void winenv_fetch(void)
 			snprintf(wenv.gpulib[wenv.ngpulib++], MAX_PATH, "%s", v);
 		else if (!strcmp(line, "gpudrv"))
 			snprintf(wenv.gpudrv, sizeof wenv.gpudrv, "%s", v);
+		else if (!strcmp(line, "dxcore"))
+			wenv.dxcore = atoi(v);
 		else if (!strcmp(line, "gpugl"))
 			wenv.gpugl = atoi(v);
 		else if (!strcmp(line, "gpuname"))
@@ -1150,7 +1176,8 @@ static int hostfs_policy_all(const char *imgpath)
 	/* GPU の部品は読むだけで、root の 0555 に見せる (どのユーザーも使える。umask を当てない) */
 	if (gpu_enabled && !root_ro) {
 		char libs[2][MAX_PATH], drv[MAX_PATH];
-		int n = gpu_dirs(libs, drv);
+		int dxcore;
+		int n = gpu_dirs(libs, drv, &dxcore);
 		for (int i = 0; i < n; i++)
 			hostfs_rule(libs[i], HOSTFS_RO, HOSTFS_OWNER_ROOT, 0);
 		if (n && drv[0])
@@ -1448,6 +1475,7 @@ int boot_kernel(const char *imgpath, int verbose)
 	boot_gpu();
 	boot_lxtools();
 	boot_system();
+	boot_mesa_native();
 	/* マウントの伝播を共有にする (systemd が PID 1 のホストと同じ。systemd の mount_setup の mount --make-rshared /)。
 	 * Docker の rslave の bind (distrobox の /dev:/dev:rslave など) は、元が shared か slave でないと
 	 * 「not a shared or slave mount」でコンテナが起動しない。上の bind (システムディストリの /dev と、/mnt/ydkg を
@@ -1554,6 +1582,19 @@ static void boot_system(void)
 	if (read_file("/etc/resolv.conf", buf, sizeof buf) > 0)
 		write_file(YDKG "/distro/run/resolv.conf", buf);
 	system_mounted = 1;
+	/* system.img の道具 (ydk-start-session。tools/image/system-setup.sh) をログインシェルの PATH の最後にも足す。ydk は
+	 * コマンドの PATH に足す (session.c の SESSION_PATH) が、Debian の /etc/profile は PATH を固定の値で作り直すので、
+	 * シェルに入ると消えていた (boot_gpu の ydk-wsl-lib.sh と同じ)。ディレクトリが無い起動 (system.img 無し) では何もしない */
+	static const char prof[] =
+		"# yadokari: system.img の道具 (ydk-start-session など) を PATH の最後に足す (ydkd が書く)\n"
+		"case \":$PATH:\" in\n"
+		"*:" YDKG_ROOT "/opt/ydk/bin:*) ;;\n"
+		"*) [ -d " YDKG_ROOT "/opt/ydk/bin ] && PATH=\"$PATH:" YDKG_ROOT "/opt/ydk/bin\" ;;\n"
+		"esac\n";
+	static char pcur[sizeof prof + 16];
+	if (L(__lkl__NR_faccessat, LKL_AT_FDCWD, "/etc/profile.d", 0, 0) == 0 &&
+	    (read_file("/etc/profile.d/ydk-tools.sh", pcur, sizeof pcur) < 0 || strcmp(pcur, prof)))
+		write_file("/etc/profile.d/ydk-tools.sh", prof);
 }
 
 /*
@@ -1648,12 +1689,12 @@ static void make_kvm_node(void)
 #define LX_DIR "/usr/lib/ydk"
 /* tools/build/build-progs.sh が ELF を埋め込んだもの (lxbin.S) */
 extern const unsigned char lxbin_ydkpath[], lxbin_ydkpath_end[], lxbin_interop[], lxbin_interop_end[], lxbin_ydkopen[],
-	lxbin_ydkopen_end[];
+	lxbin_ydkopen_end[], lxbin_libdxcore[], lxbin_libdxcore_end[];
 static const struct {
 	const char *name;
 	const unsigned char *b, *e;
 	int link;          /* /usr/bin からリンクする (interop の中継は ydkd が execve で使うだけ) */
-	const char *alias; /* /usr/bin のこの名前からもリンクする (ydkopen は xdg-open。xdg-utils が無いとき) */
+	const char *alias; /* /usr/local/bin のこの名前からもリンクする (ydkopen は xdg-open。xdg-utils が無いとき。lxtool_alias) */
 } lxtools[] = {
 	{"ydkpath", lxbin_ydkpath, lxbin_ydkpath_end, 1, NULL},
 	{"interop", lxbin_interop, lxbin_interop_end, 0, NULL},
@@ -1672,6 +1713,48 @@ static void lxtool_link(const char *name, const char *path)
 	else if (cl > 0 && !strncmp(cur, LX_DIR "/", strlen(LX_DIR) + 1) && strcmp(cur, path)) {
 		L(__lkl__NR_unlinkat, LKL_AT_FDCWD, link, 0, 0);
 		L(__lkl__NR_symlinkat, path, LKL_AT_FDCWD, link, 0);
+	}
+}
+
+/* link が /usr/lib/ydk/ を指すリンク (前に ydkd が置いたもの) か */
+static int is_ours(const char *link)
+{
+	char cur[128];
+	long long cl = L(__lkl__NR_readlinkat, LKL_AT_FDCWD, link, cur, sizeof cur - 1);
+	return cl > 0 && cl < (long long)sizeof cur && !strncmp(cur, LX_DIR "/", strlen(LX_DIR) + 1);
+}
+
+/*
+ * 別名 (xdg-open) は、ディストリに同じ名前のものが無いときだけ /usr/local/bin に置く。/usr/bin に置くと、後でそれを
+ * 持つパッケージ (xdg-utils) を入れるときに pacman がファイルのぶつかりで止まる (Arch で KDE を入れようとして起きた。
+ * apt は黙って上書きする)。前の版が /usr/bin に置いたリンクは外す。ディストリのものが入ったら、/usr/local/bin の
+ * 自分のリンクも外す (/usr/local/bin が PATH の前なので、残すとディストリのものを隠す)
+ */
+static void lxtool_alias(const char *name, const char *path)
+{
+	char usr[128], local[128];
+	snprintf(usr, sizeof usr, "/usr/bin/%s", name);
+	snprintf(local, sizeof local, "/usr/local/bin/%s", name);
+	if (is_ours(usr))
+		L(__lkl__NR_unlinkat, LKL_AT_FDCWD, usr, 0, 0);
+	struct lkl_stat st;
+	int distro = L(__lkl__NR_newfstatat, LKL_AT_FDCWD, usr, &st, 0) == 0;
+	if (distro) {
+		if (is_ours(local))
+			L(__lkl__NR_unlinkat, LKL_AT_FDCWD, local, 0, 0);
+		return;
+	}
+	char cur[128];
+	long long cl = L(__lkl__NR_readlinkat, LKL_AT_FDCWD, local, cur, sizeof cur - 1);
+	if (cl == -2 /* ENOENT */) {
+		mkdir_p("/usr/local/bin");
+		L(__lkl__NR_symlinkat, path, LKL_AT_FDCWD, local, 0);
+	} else if (is_ours(local)) {
+		cur[cl] = 0;
+		if (strcmp(cur, path)) {
+			L(__lkl__NR_unlinkat, LKL_AT_FDCWD, local, 0, 0);
+			L(__lkl__NR_symlinkat, path, LKL_AT_FDCWD, local, 0);
+		}
 	}
 }
 
@@ -1714,7 +1797,7 @@ static void boot_lxtools(void)
 			continue;
 		lxtool_link(lxtools[i].name, path);
 		if (lxtools[i].alias)
-			lxtool_link(lxtools[i].alias, path);
+			lxtool_alias(lxtools[i].alias, path);
 	}
 }
 
@@ -1767,7 +1850,8 @@ static long long bind_ro(const char *src, const char *dst)
 /*
  * Windows の GPU の部品を WSL2 と同じ場所に読み取り専用で見せる (src/runtime/dxg.c の /dev/dxg が使う)。
  * - /usr/lib/wsl/lib: WSL の libdxcore.so など (%ProgramFiles%\WSL\lib) と、GPU のドライバが置くもの
- *   (System32\lxss\lib。NVIDIA の libcuda.so、nvidia-smi など) を overlayfs で 1 つに重ねる
+ *   (System32\lxss\lib。NVIDIA の libcuda.so、nvidia-smi など) を overlayfs で 1 つに重ねる。WSL のパッケージが無いか
+ *   YDK_DXCORE=ydk なら、yadokari の libdxcore.so (src/lx/dxcore.c) を一番上の層に置く (gpu_dirs)
  * - /usr/lib/wsl/drivers: DriverStore\FileRepository (各社の Linux 用の UMD。dxg.c がこの下のパスを返す)
  * /usr/lib/wsl には ramfs をかぶせるので、イメージには何も書かない (前に gpu-setup.sh で作ったリンクも隠れる)
  */
@@ -1779,17 +1863,18 @@ static void boot_gpu(void)
 	/* 読むだけで root の 0555 に見せる規則は hostfs_policy_all (分けたときは broker) */
 	static char dirs[2][MAX_PATH], drv[MAX_PATH];
 	const char *libs[2];
-	int nlib;
+	int nlib, dxcore;
 	if (remote()) {
 		nlib = wenv.ngpulib;
 		memcpy(dirs, wenv.gpulib, sizeof dirs);
 		snprintf(drv, sizeof drv, "%s", wenv.gpudrv);
+		dxcore = wenv.dxcore;
 	} else {
-		nlib = gpu_dirs(dirs, drv);
+		nlib = gpu_dirs(dirs, drv, &dxcore);
 	}
 	for (int i = 0; i < nlib; i++)
 		libs[i] = dirs[i];
-	if (!nlib)
+	if (!nlib && !dxcore)
 		return;
 	mkdir_p("/usr/lib/wsl");
 	if (L(__lkl__NR_mount, "tmpfs", "/usr/lib/wsl", "tmpfs", 0) < 0) {
@@ -1799,19 +1884,50 @@ static void boot_gpu(void)
 	L(__lkl__NR_fchmodat, LKL_AT_FDCWD, "/usr/lib/wsl", 0755, 0);
 	L(__lkl__NR_mkdirat, LKL_AT_FDCWD, "/usr/lib/wsl/lib", 0755, 0);
 	L(__lkl__NR_mkdirat, LKL_AT_FDCWD, "/usr/lib/wsl/drivers", 0755, 0);
-	long long r;
-	char p0[MAX_PATH + 64], p1[MAX_PATH + 64];
-	if (nlib == 1) {
-		/* overlayfs は upperdir なしだと下の層が 2 つ要る */
-		if (lkl_path_of(libs[0], p0, sizeof p0, 0) < 0)
+	/* yadokari の libdxcore.so: tmpfs の /usr/lib/wsl/.ydk に書き出し、/usr/lib/wsl/lib の一番上の層にする (WSL の
+	 * libdxcore.so と同じ名前なので、上の層が勝つ) */
+	static const char own_dir[] = "/usr/lib/wsl/.ydk";
+	if (dxcore) {
+		L(__lkl__NR_mkdirat, LKL_AT_FDCWD, own_dir, 0755, 0);
+		long long fd = L(__lkl__NR_openat, LKL_AT_FDCWD, "/usr/lib/wsl/.ydk/libdxcore.so", LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC,
+				 0755);
+		const unsigned char *p = lxbin_libdxcore;
+		while (fd >= 0 && p < lxbin_libdxcore_end) {
+			long long w = L(__lkl__NR_write, fd, p, lxbin_libdxcore_end - p, 0);
+			if (w <= 0)
+				break;
+			p += w;
+		}
+		if (fd >= 0)
+			L(__lkl__NR_close, fd, 0, 0, 0);
+		if (fd < 0 || p != lxbin_libdxcore_end) {
+			lkr_log("%s/libdxcore.so を書けません", own_dir);
+			dxcore = 0;
+			if (!nlib)
+				return;
+		}
+	}
+	/* 下の層 (上から): yadokari の libdxcore、WSL のパッケージ、GPU のドライバが置くもの */
+	const char *layers[3];
+	int nl = 0, overlay = dxcore + nlib > 1; /* overlay の lowerdir に書く形 (lkl_path_of の最後の引数) */
+	static char lp[2][MAX_PATH + 64];
+	if (dxcore)
+		layers[nl++] = own_dir;
+	for (int i = 0; i < nlib; i++) {
+		if (lkl_path_of(libs[i], lp[i], sizeof lp[i], overlay) < 0)
 			return;
-		r = bind_ro(p0, "/usr/lib/wsl/lib");
+		layers[nl++] = lp[i];
+	}
+	long long r;
+	if (nl == 1) {
+		/* overlayfs は upperdir なしだと下の層が 2 つ要る */
+		r = bind_ro(layers[0], "/usr/lib/wsl/lib");
 	} else {
 		/* mount の data は 1 ページの領域に置く (boot_hostfs と同じ) */
 		static char data[4096];
-		if (lkl_path_of(libs[0], p0, sizeof p0, 1) < 0 || lkl_path_of(libs[1], p1, sizeof p1, 1) < 0)
-			return;
-		snprintf(data, sizeof data, "lowerdir=%s:%s", p0, p1);
+		int k = snprintf(data, sizeof data, "lowerdir=%s", layers[0]);
+		for (int i = 1; i < nl && k > 0 && k < (int)sizeof data; i++)
+			k += snprintf(data + k, sizeof data - k, ":%s", layers[i]);
 		long long mp[6] = {(long long)"overlay", (long long)"/usr/lib/wsl/lib", (long long)"overlay", 1 /* MS_RDONLY */,
 				   (long long)data, 0};
 		r = lkl_syscall(__lkl__NR_mount, mp);
@@ -1822,6 +1938,7 @@ static void boot_gpu(void)
 	}
 	gpu_mounted = 1;
 	int drv_ok = 0;
+	char p0[MAX_PATH + 64];
 	if (drv[0] && lkl_path_of(drv, p0, sizeof p0, 0) == 0) {
 		if ((r = bind_ro(p0, "/usr/lib/wsl/drivers")) < 0)
 			lkr_log("/usr/lib/wsl/drivers をマウントできません (%lld)", r);
@@ -1863,6 +1980,105 @@ static void boot_gpu(void)
 const char *boot_gpu_gl(void)
 {
 	return gpu_gl ? gpu_gl_name : NULL;
+}
+
+/*
+ * native_gpu のディストリに yadokari の Mesa (Windows の d3d12.dll を直接呼ぶもの。system.img の /opt/ydk-mesa-native。
+ * tools/build/mesa-ydk-native.sh、internal/ideas/mesa-native.md) を差し込む。環境変数でなく、ディストリの部品が自分で
+ * 探す置き場に、どのパッケージも持たない名前で置く (ケーパビリティ付きのプログラムや、環境変数を受け継がない起動でも効く):
+ * - EGL: /etc/glvnd/egl_vendor.d/10_ydk_native.json。glvnd は /etc を /usr/share より先に、名前の順に読む (ディストリの
+ *   Mesa の 50_mesa.json より先に試す)
+ * - GBM: ディストリの libgbm の隣の gbm/vgem_gbm.so (ドライバの名前の vgem で、dri_gbm.so より先に探す) から、yadokari の
+ *   Mesa のバックエンドへのリンク
+ * native_gpu でないとき、system.img が無いとき、その Mesa が無いときは、前に置いたもの (yadokari の Mesa を指すもの) を
+ * 外す。置いたままにすると、native の使えない ydkproc で softpipe が既定になる
+ */
+static int native_gpu_on; /* boot_set_native_gpu */
+
+void boot_set_native_gpu(int on)
+{
+	native_gpu_on = on;
+}
+
+#define MESA_NATIVE YDKG_DIR "/distro/opt/ydk-mesa-native"
+#define MESA_NATIVE_LIB MESA_NATIVE "/lib/x86_64-linux-gnu"
+static const char egl_native_json[] = "/etc/glvnd/egl_vendor.d/10_ydk_native.json";
+static const char *const gbm_libdirs[] = {"/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"};
+
+/* path が yadokari の Mesa を指すリンクか */
+static int points_to_mesa_native(const char *path)
+{
+	char cur[256];
+	long long cl = L(__lkl__NR_readlinkat, LKL_AT_FDCWD, path, cur, sizeof cur - 1);
+	return cl > 0 && cl < (long long)sizeof cur && !strncmp(cur, MESA_NATIVE "/", strlen(MESA_NATIVE) + 1);
+}
+
+/* gbm_libdirs[i] の gbm/vgem_gbm.so のパス。フォルダそのものがリンク (Arch の /usr/lib64 → lib) なら -1 (リンク先の側で
+ * 扱う。2 度見ると、置いたものを外す) */
+static int gbm_link_path(size_t i, char *link, size_t n)
+{
+	char tmp[64];
+	if (L(__lkl__NR_readlinkat, LKL_AT_FDCWD, gbm_libdirs[i], tmp, sizeof tmp - 1) > 0)
+		return -1;
+	snprintf(link, n, "%s/gbm/vgem_gbm.so", gbm_libdirs[i]);
+	return 0;
+}
+
+static void boot_mesa_native(void)
+{
+	if (root_ro)
+		return;
+	static const char json[] = "{\n"
+				   "    \"file_format_version\" : \"1.0.0\",\n"
+				   "    \"ICD\" : {\n"
+				   "        \"library_path\" : \"" MESA_NATIVE_LIB "/libEGL_ydk.so.0\"\n"
+				   "    }\n"
+				   "}\n";
+	char cur[sizeof json + 64], link[128];
+	long long n = read_file(egl_native_json, cur, sizeof cur);
+	int json_ours = n > 0 && strstr(cur, MESA_NATIVE "/");
+	/* GBM を置くフォルダ: libgbm.so.1 のあるもの (Debian 系は /usr/lib/x86_64-linux-gnu、Fedora は /usr/lib64、Arch は
+	 * /usr/lib)。そこにほかの vgem_gbm.so があれば置かない */
+	int gbm_at = -1, gbm_free = 0;
+	for (size_t i = 0; i < sizeof gbm_libdirs / sizeof gbm_libdirs[0] && gbm_at < 0; i++) {
+		char lib[96];
+		snprintf(lib, sizeof lib, "%s/libgbm.so.1", gbm_libdirs[i]);
+		if (gbm_link_path(i, link, sizeof link) == 0 && L(__lkl__NR_faccessat, LKL_AT_FDCWD, lib, 0, 0) == 0) {
+			gbm_at = (int)i;
+			char t[8];
+			gbm_free = points_to_mesa_native(link) ||
+				   L(__lkl__NR_readlinkat, LKL_AT_FDCWD, link, t, sizeof t) == -2 /* ENOENT */;
+		}
+	}
+	/* EGL と GBM はそろえて置く (片方だけだと、yadokari の EGL にディストリの GBM のデバイスが渡り、またはその逆になり、
+	 * 中の構造体を読み違える)。EGL はディストリが glvnd を使うときだけ (Mesa の 50_mesa.json の置き場がある) */
+	int on = native_gpu_on && gpu_enabled && system_mounted &&
+		 L(__lkl__NR_faccessat, LKL_AT_FDCWD, MESA_NATIVE_LIB "/libEGL_ydk.so.0", 0, 0) == 0 &&
+		 L(__lkl__NR_faccessat, LKL_AT_FDCWD, "/usr/share/glvnd/egl_vendor.d", 0, 0) == 0 && (n < 0 || json_ours) &&
+		 gbm_at >= 0 && gbm_free;
+	if (on) {
+		if (n < 0 || strcmp(cur, json)) {
+			mkdir_p("/etc/glvnd/egl_vendor.d");
+			write_file(egl_native_json, json);
+		}
+		gbm_link_path((size_t)gbm_at, link, sizeof link);
+		if (!points_to_mesa_native(link)) {
+			char dir[96];
+			snprintf(dir, sizeof dir, "%s/gbm", gbm_libdirs[gbm_at]);
+			mkdir_p(dir);
+			L(__lkl__NR_symlinkat, MESA_NATIVE_LIB "/gbm/dri_gbm.so", LKL_AT_FDCWD, link, 0);
+		}
+	} else if (json_ours) {
+		L(__lkl__NR_unlinkat, LKL_AT_FDCWD, egl_native_json, 0, 0);
+	}
+	/* 置いたもののほかの、前に置いた自分のリンクを外す */
+	for (size_t i = 0; i < sizeof gbm_libdirs / sizeof gbm_libdirs[0]; i++)
+		if ((!on || (int)i != gbm_at) && gbm_link_path(i, link, sizeof link) == 0 && points_to_mesa_native(link))
+			L(__lkl__NR_unlinkat, LKL_AT_FDCWD, link, 0, 0);
+	if (on)
+		lkr_log("native_gpu: EGL と GBM に yadokari の Mesa (%s) を差し込みました", MESA_NATIVE);
+	else if (native_gpu_on && gpu_enabled)
+		lkr_log("native_gpu: yadokari の Mesa は差し込みません (system.img にその Mesa、ディストリに glvnd と libgbm が要ります)");
 }
 
 int boot_gpu_needs_ldconfig(void)

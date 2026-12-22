@@ -40,6 +40,21 @@ fs1_code = custom_target(
 	command: [ prog_scanner, 'private-code', '@INPUT@', '@OUTPUT@' ],
 )
 
+# 1 色の 1x1 の wl_buffer (入れ子の KWin 6.8 に要る。singlepix.c)
+spb1_xml = join_paths(dir_wp_base, 'staging', 'single-pixel-buffer', 'single-pixel-buffer-v1.xml')
+spb1_server_h = custom_target(
+	'single-pixel-buffer-v1-server-protocol.h',
+	input: spb1_xml,
+	output: 'single-pixel-buffer-v1-server-protocol.h',
+	command: [ prog_scanner, 'server-header', '@INPUT@', '@OUTPUT@' ],
+)
+spb1_code = custom_target(
+	'single-pixel-buffer-v1-protocol.c',
+	input: spb1_xml,
+	output: 'single-pixel-buffer-v1-protocol.c',
+	command: [ prog_scanner, 'private-code', '@INPUT@', '@OUTPUT@' ],
+)
+
 # アプリの D3D12 のテクスチャを読み戻さずに受ける ydk_gpu_v1 (yadokari だけのプロトコル。gpubuf.c)
 ydkgpu_xml = files('ydk-gpu-v1.xml')
 ydkgpu_server_h = custom_target(
@@ -110,8 +125,8 @@ w32xdg_code = custom_target(
 
 plugin_win32 = shared_library(
 	'win32-backend',
-	[ 'win32.c', 'w32api.c', 'clip.c', 'textinput.c', 'gpubuf.c', 'fracscale.c', 'monitors.c', 'frame.c', ti3_server_h,
-	  ti3_code, fs1_server_h, fs1_code, ydkgpu_server_h, ydkgpu_code, ldmabuf_server_h, ldmabuf_code,
+	[ 'win32.c', 'w32api.c', 'clip.c', 'textinput.c', 'gpubuf.c', 'fracscale.c', 'singlepix.c', 'monitors.c', 'frame.c',
+	  ti3_server_h, ti3_code, fs1_server_h, fs1_code, spb1_server_h, spb1_code, ydkgpu_server_h, ydkgpu_code, ldmabuf_server_h, ldmabuf_code,
 	  ydknest_server_h, ydknest_code, xdeco_server_h, xdeco_code, w32xdg_code, presentation_time_server_protocol_h ],
 	include_directories: common_inc,
 	dependencies: [

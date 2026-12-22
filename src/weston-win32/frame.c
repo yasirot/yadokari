@@ -9,7 +9,10 @@
  *   hwcomposer は xdg-decoration を使わず、枠を描かない
  * - ssd: zxdg_decoration_manager_v1 を出し、サーバー側の枠を求めたアプリ (mpv、foot、Qt など) の窓に付ける。出すと
  *   foot や Qt も自分の枠を描かなくなるので、既定では出さない
- * - none: どれにも付けない
+ * - +app_id: その app_id の窓を入れ子のコンポジタの窓とみる (末尾の * は前方一致)。Hyprland (Aquamarine) なら
+ *   +aquamarine。枠を付けるほか、ydk_nest_v1.set_frame の窓と同じく画素で描かせ、Windows キーを渡す (win32.c)。
+ *   app_id はアプリが自分で名乗るものなので、書いたときだけ効く (既定には入れない)
+ * - none: どれにも付けない (+app_id も消す)
  *
  * xdg-decoration の飾りの物はアプリ (wl_client) ごとに数える (xdg_toplevel からサーフェスを引くには libweston-desktop の
  * 中を見る必要があるため)。サーバー側を求めた飾りの物があるアプリの、トップレベルの窓すべてに枠を付ける
@@ -43,6 +46,8 @@ struct deco {
 struct w32_frame {
 	char rules[MAX_RULES][64];
 	int nrules;
+	char nest[MAX_RULES][64]; /* +app_id (入れ子のコンポジタ) */
+	int nnest;
 	struct wl_global *global; /* ssd のときだけ */
 	struct wl_list decos;
 	struct wl_list managers;
@@ -176,7 +181,13 @@ struct w32_frame *w32_frame_create(struct weston_compositor *c, const char *spec
 			ssd = true;
 		else if (n == 4 && !strncmp(w, "none", 4))
 			none = true;
-		else if (n && n < sizeof f->rules[0] && f->nrules < MAX_RULES) {
+		else if (w[0] == '+') {
+			if (n > 1 && n - 1 < sizeof f->nest[0] && f->nnest < MAX_RULES) {
+				memcpy(f->nest[f->nnest], w + 1, n - 1);
+				f->nest[f->nnest][n - 1] = '\0';
+				f->nnest++;
+			}
+		} else if (n && n < sizeof f->rules[0] && f->nrules < MAX_RULES) {
 			memcpy(f->rules[f->nrules], w, n);
 			f->rules[f->nrules][n] = '\0';
 			f->nrules++;
@@ -184,6 +195,7 @@ struct w32_frame *w32_frame_create(struct weston_compositor *c, const char *spec
 	}
 	if (none) {
 		f->nrules = 0;
+		f->nnest = 0;
 		ssd = false;
 	}
 	if (ssd && !(f->global = wl_global_create(c->wl_display, &zxdg_decoration_manager_v1_interface, 1, f, mgr_bind)))
@@ -193,7 +205,13 @@ struct w32_frame *w32_frame_create(struct weston_compositor *c, const char *spec
 		strcat(list, i ? "、" : "");
 		strcat(list, f->rules[i]);
 	}
-	weston_log("win32: Windows の枠を付けるウィンドウ: app_id [%s]%s\n", list, f->global ? "、サーバー側の枠を求めたアプリ (xdg-decoration)" : "");
+	char nlist[MAX_RULES * 66] = "";
+	for (int i = 0; i < f->nnest; i++) {
+		strcat(nlist, i ? "、" : "");
+		strcat(nlist, f->nest[i]);
+	}
+	weston_log("win32: Windows の枠を付けるウィンドウ: app_id [%s]%s、入れ子のコンポジタとみる app_id [%s]\n", list,
+		   f->global ? "、サーバー側の枠を求めたアプリ (xdg-decoration)" : "", nlist);
 	return f;
 }
 
@@ -218,6 +236,16 @@ bool w32_frame_wanted(struct w32_frame *f, struct wl_client *client, const char 
 		wl_list_for_each(d, &f->decos, link)
 			if (d->client == client && d->ssd)
 				return true;
+	return false;
+}
+
+bool w32_frame_nest(struct w32_frame *f, const char *app_id)
+{
+	if (!f || !app_id || !app_id[0])
+		return false;
+	for (int i = 0; i < f->nnest; i++)
+		if (match(f->nest[i], app_id))
+			return true;
 	return false;
 }
 

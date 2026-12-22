@@ -60,6 +60,9 @@ ydk.exe は LKL を含まない）。`lkl.dll` を別のビルドのものに入
   専用のインスタンスなら 38 秒ほどになる。lkl.dll と ydkd などは MSYS2 でビルドする
 - system.img に入れる Weston（`tools/build/ydkg-rail.sh`。`gui = rail` と `gui = win32-rail` に要る）と、読み戻さない
   Mesa（`tools/build/mesa-ydk.sh`）。ディストリにコピーして使う Vulkan の Mesa（`tools/build/mesa-dzn.sh`）
+- system.img に入れる、native_gpu のディストリに ydkd が差し込む Mesa（`tools/build/mesa-ydk-native.sh`。Windows の
+  d3d12.dll を直接呼ぶもの）。Ubuntu 22.04 の chroot（`/root/jammy`。無ければ作る）で作るので、glibc はそれ以上の
+  ディストリで読める。出力は `build\ydk-mesa-native.tar`。`tools/image/system-setup.sh` が `/opt/ydk-mesa-native` に入れる
 - Waydroid の Android に入れる Mesa（`tools/build/mesa-android.sh`。native_gpu で Windows の d3d12.dll を呼ぶもの）。
   mesa-ydk.sh が作る chroot と Android の NDK（`NDK_ZIP`）を使うので、先に mesa-ydk.sh を 1 度動かす。出力は
   `build\android-mesa`。32 ビットのアプリの Vulkan の HAL は `tools/vk32/build-android.sh`（`build\vk32\android`）。どちらも
@@ -198,6 +201,7 @@ LKL のソースはこのリポジトリに含めず、ビルドのときに [LK
 | `src/boot/` | LKL の起動、rootfs のマウント（VHDX も）、標準入出力の中継、ソケットの Winsock への中継（hostsock.c）。ydkd と ydkrun で共有 |
 | `src/weston-win32/` | win32-rail の Weston のバックエンド（Linux のウィンドウを Windows のウィンドウにする） |
 | `src/ydk-nest/` | 入れ子のコンポジタ（Hyprland など）を win32-rail のウィンドウ 1 枚で動かす ydk-nest |
+| `src/ydk-start-session/` | ディストリのデスクトップのセッションをウィンドウ 1 枚で動かす ydk-start-session（sh。system.img の `/opt/ydk/bin`） |
 | `src/android/` | Android（bionic）の libd3d12.so と libdxcore.so の代わり。Windows の d3d12.dll を呼ぶ |
 | `src/ydkrdp/` | Weston の RDP につなぐウィンドウ ydkrdp.exe（RDP の ActiveX） |
 | `src/ydkrun/` | 単一プロセス版（LKL を直接呼ぶ） |

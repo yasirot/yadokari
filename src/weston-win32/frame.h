@@ -20,4 +20,7 @@ void w32_frame_destroy(struct w32_frame *f);
 /* トップレベルの窓 (client のもの、app_id は無ければ NULL) に枠を付けるか */
 bool w32_frame_wanted(struct w32_frame *f, struct wl_client *client, const char *app_id);
 
+/* app_id のトップレベルの窓を入れ子のコンポジタの窓とみるか (gui-frame の +app_id) */
+bool w32_frame_nest(struct w32_frame *f, const char *app_id);
+
 #endif

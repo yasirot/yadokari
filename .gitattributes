@@ -7,6 +7,7 @@ tools/build/lkl-mcc text eol=lf
 tools/build/mingw-as text eol=lf
 # システムディストリに入れる台本 (拡張子なし)
 tools/image/system/* text eol=lf
+src/ydk-start-session/ydk-start-session text eol=lf
 *.c text eol=lf
 *.h text eol=lf
 *.md text eol=lf

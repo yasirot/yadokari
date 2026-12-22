@@ -1,0 +1,135 @@
+d3d12: share fences as fds, name the shim, and pick the compositor's GPU (YDK_MSABI)
+
+With YDK_MSABI, the d3d12 driver calls Windows' d3d12.dll (yadokari's
+native_gpu), so CreateSharedHandle returns an NT handle. These changes
+make that build work on glibc next to WSL's parts and the distribution's
+Mesa:
+
+- fence_get_win32_handle converts the fence's shared NT handle into an
+  fd (YDK_DXG_IOC_SHARE), as resource_get_handle does for textures. The
+  compositor gets the fences of ydk_gpu_surface_v1 this way.
+- On glibc, the shim that forwards to Windows' d3d12.dll and dxcore.dll
+  is libydk_d3d12.so for both. libd3d12.so and libdxcore.so are WSL's
+  names, and yadokari's own libdxcore.so (for CUDA and ROCm) uses the
+  same soname with the normal calling convention. Android keeps the old
+  names.
+- Without MESA_D3D12_DEFAULT_ADAPTER_NAME, the adapter is the one the
+  compositor (yadokari's Weston) presents on, by its LUID from /dev/dxg
+  (YDK_DXG_IOC_ADAPTER). Shared textures and dma-bufs cannot be opened on
+  another GPU, and a process that does not inherit the environment has
+  no name to go by.
+--- a/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp
+@@ -28,6 +28,7 @@
+ #include "util/os_misc.h"
+ #include "util/u_memory.h"
+ #include "util/u_dl.h"
++#include "d3d12_ydk_native.h"
+ 
+ #include <directx/dxcore.h>
+ #include <dxguids/dxguids.h>
+@@ -38,7 +39,12 @@
+    typedef HRESULT(WINAPI *PFN_CREATE_DXCORE_ADAPTER_FACTORY)(REFIID riid, void **ppFactory);
+    PFN_CREATE_DXCORE_ADAPTER_FACTORY DXCoreCreateAdapterFactory;
+ 
++#if defined(YDK_MSABI) && !defined(__ANDROID__)
++   /* yadokari: Windows の dxcore.dll に取り次ぐ部品 (libdxcore.so は WSL のものと CUDA 用の yadokari のものが使う名前) */
++   util_dl_library *dxcore_mod = util_dl_open(UTIL_DL_PREFIX "ydk_d3d12" UTIL_DL_EXT);
++#else
+    util_dl_library *dxcore_mod = util_dl_open(UTIL_DL_PREFIX "dxcore" UTIL_DL_EXT);
++#endif
+    if (!dxcore_mod) {
+       debug_printf("D3D12: failed to load DXCore.DLL\n");
+       return NULL;
+@@ -110,6 +116,20 @@
+          }
+          debug_printf("D3D12: Couldn't find an adapter containing the substring (%s)\n", adapter_name);
+       }
++#ifdef YDK_MSABI
++      /* yadokari: 名前の指定が無ければ、yadokari の Weston (win32-gpu-rail) が絵を出す GPU にする。共有のテクスチャは
++       * ほかの GPU では開けない (/dev/dxg の YDK_DXG_IOC_ADAPTER) */
++      else {
++         uint32_t lo, hi;
++         if (ydk_compositor_luid(&lo, &hi)) {
++            LUID luid;
++            luid.LowPart = lo;
++            luid.HighPart = (LONG)hi;
++            if (SUCCEEDED(factory->GetAdapterByLuid(luid, &adapter)))
++               return adapter;
++         }
++      }
++#endif
+ #endif
+ 
+       // Adapter not specified or not found, so pick an integrated adapter if possible
+--- a/src/gallium/drivers/d3d12/d3d12_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_screen.cpp
+@@ -1212,6 +1212,14 @@
+                                    GENERIC_ALL,
+                                    NULL,
+                                    &shared_handle);
++#ifdef YDK_MSABI
++   /* yadokari: Windows の d3d12.dll が返すのは NT ハンドル。ほかのプロセス (Weston) に渡せる fd にする (ハンドルは ydkproc が
++    * 引き取る) */
++   if (shared_handle) {
++      int fd = ydk_handle_to_fd(shared_handle, 0);
++      shared_handle = fd < 0 ? nullptr : (HANDLE)(intptr_t)fd;
++   }
++#endif
+    if(shared_handle)
+       *fence_value = fence->value;
+ 
+@@ -1307,6 +1315,9 @@
+       "d3d12_xs"
+ #elif defined(_GAMING_XBOX)
+       "d3d12_x"
++#elif defined(YDK_MSABI) && !defined(__ANDROID__)
++      /* yadokari: Windows の d3d12.dll に取り次ぐ部品 (WSL の libd3d12.so とは別の名前) */
++      "ydk_d3d12"
+ #else
+       "d3d12"
+ #endif
+--- a/src/gallium/drivers/d3d12/d3d12_ydk_native.h
++++ b/src/gallium/drivers/d3d12/d3d12_ydk_native.h
+@@ -9,12 +9,14 @@
+  *
+  *   - NT ハンドル → fd: YDK_DXG_IOC_SHARE (ydkd に預けて fd にする。NT ハンドルは ydkproc が持つ)
+  *   - fd → NT ハンドル: YDK_DXG_IOC_NTHANDLE (呼んだプロセスのハンドルの複製。閉じるのは呼んだ側)
++ *   - yadokari の Weston が絵を出す GPU: YDK_DXG_IOC_ADAPTER (LUID)
+  */
+ #ifndef D3D12_YDK_NATIVE_H
+ #define D3D12_YDK_NATIVE_H
+ 
+ #ifdef YDK_MSABI
+ #include <fcntl.h>
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
+@@ -24,6 +26,7 @@
+ #define YDK_DXG_IOC_NATIVE 0xc0404771u   /* _IOWR('G', 0x71, 64 バイト) */
+ #define YDK_DXG_IOC_SHARE 0xc0104772u    /* _IOWR('G', 0x72, 16 バイト: NT ハンドル、大きさ) */
+ #define YDK_DXG_IOC_NTHANDLE 0x80084770u /* _IOR('G', 0x70, u64) */
++#define YDK_DXG_IOC_ADAPTER 0x80084773u  /* _IOR('G', 0x73, u64) */
+ 
+ static inline int
+ ydk_dxg_fd(void)
+@@ -103,6 +106,18 @@
+    return (void *)(uintptr_t)v;
+ }
+ 
++/* yadokari の Weston (win32-gpu-rail) が絵を出す GPU の LUID。分からなければ false */
++static inline bool
++ydk_compositor_luid(uint32_t *low, uint32_t *high)
++{
++   uint64_t v = 0;
++   if (ydk_dxg_fd() < 0 || ioctl(ydk_dxg_fd(), YDK_DXG_IOC_ADAPTER, &v) < 0 || !v)
++      return false;
++   *low = (uint32_t)v;
++   *high = (uint32_t)(v >> 32);
++   return true;
++}
++
+ /*
+  * DXIL のコンテナのハッシュ (DXIL の「署名」)。Windows の D3D12 は、ハッシュの合わない DXIL を (開発者モードで実験的な
+  * 機能を有効にしないかぎり) 断る。Windows の Mesa は DXIL の検証器 (dxil.dll) に入れさせるが、ハッシュは鍵の無い

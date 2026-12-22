@@ -84,6 +84,13 @@ struct w32_compositionform {
 	struct w32_rect area;
 };
 
+struct w32_monitorinfo {
+	uint32_t size;
+	struct w32_rect mon, work;
+	uint32_t flags; /* 1 は主モニター (MONITORINFOF_PRIMARY) */
+};
+
+_Static_assert(sizeof(struct w32_monitorinfo) == 40, "MONITORINFO");
 _Static_assert(sizeof(struct w32_trackmouseevent) == 24, "TRACKMOUSEEVENT");
 _Static_assert(sizeof(struct w32_candidateform) == 32, "CANDIDATEFORM");
 _Static_assert(sizeof(struct w32_compositionform) == 28, "COMPOSITIONFORM");
@@ -154,6 +161,14 @@ struct w32_api {
 	w32_handle (W32 *SetWindowsHookExW)(int32_t, void *, w32_handle, uint32_t);
 	int32_t (W32 *UnhookWindowsHookEx)(w32_handle);
 	int64_t (W32 *CallNextHookEx)(w32_handle, int32_t, uint64_t, int64_t);
+	/* 移動のループの中でも Weston を回す (WM_TIMER)。入れ子のコンポジタの窓の全画面 (モニターの四角、システムメニュー) */
+	uint64_t (W32 *SetTimer)(w32_handle, uint64_t, uint32_t, void *);
+	int32_t (W32 *KillTimer)(w32_handle, uint64_t);
+	w32_handle (W32 *MonitorFromWindow)(w32_handle, uint32_t);
+	int32_t (W32 *GetMonitorInfoW)(w32_handle, struct w32_monitorinfo *);
+	int32_t (W32 *GetWindowRect)(w32_handle, struct w32_rect *);
+	w32_handle (W32 *GetSystemMenu)(w32_handle, int32_t);
+	int32_t (W32 *AppendMenuW)(w32_handle, uint32_t, uint64_t, const w32_wchar *);
 
 	w32_handle (W32 *CreateDIBSection)(w32_handle, const void *, uint32_t, void **, w32_handle, uint32_t);
 	w32_handle (W32 *CreateCompatibleDC)(w32_handle);
@@ -245,6 +260,13 @@ enum {
 	W32_WM_DPICHANGED = 0x02e0,
 	W32_WM_ENTERSIZEMOVE = 0x0231,
 	W32_WM_EXITSIZEMOVE = 0x0232,
+	W32_WM_TIMER = 0x0113,
+	W32_VK_RETURN = 0x0d,
+	W32_MONITOR_DEFAULTTONEAREST = 2,
+	W32_MF_STRING = 0x0000,
+	W32_MF_SEPARATOR = 0x0800,
+	W32_MF_CHECKED = 0x0008,
+	W32_MF_BYCOMMAND = 0x0000,
 	W32_SRCCOPY = 0x00cc0020,
 	W32_TME_LEAVE = 0x2,
 	W32_WM_CLIPBOARDUPDATE = 0x031d,

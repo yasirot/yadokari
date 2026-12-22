@@ -977,6 +977,10 @@ int main(int argc, char **argv)
 			 * Qt の倍率を足さない (足すと 2 重に大きくなる) */
 			if (desktop_win32rail_ensure(name, gui) != 0)
 				fprintf(stderr, "ydk: gui = %s の Weston を用意できません。GUI のアプリはウィンドウに出ません\n", gui);
+			else {
+				envc = desktop_scale_env(name, env, envc, 256);
+				desktop_session_wrap(name, &cmdv, &cmdc);
+			}
 		}
 	}
 

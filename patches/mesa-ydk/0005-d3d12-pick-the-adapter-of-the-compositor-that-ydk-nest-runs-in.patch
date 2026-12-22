@@ -1,0 +1,40 @@
+d3d12: pick the adapter of the compositor that ydk-nest runs in (YDK_D3D12_ADAPTER_LUID)
+
+ydk-nest runs a nested compositor (KWin, Hyprland, ...) in one window of
+yadokari's Weston and makes it and its clients use this Mesa. It reads
+the LUID of the GPU that Weston presents with (ydk_gpu_v1.adapter) and
+passes it as YDK_D3D12_ADAPTER_LUID. Without it the adapter came from
+MESA_D3D12_DEFAULT_ADAPTER_NAME, which is lost when a shell is started
+with su -l, and then Mesa picked the integrated GPU (an unused Intel
+iGPU on a desktop with an AMD card): the nested compositor rendered on
+one GPU and Weston opened its textures on another, and both drivers
+timed out (TDR), freezing the whole Windows desktop.
+
+--- a/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp
+@@ -69,6 +69,25 @@
+       debug_printf("D3D12: requested adapter missing, falling back to auto-detection...\n");
+    }
+ 
++#ifndef _WIN32
++   /* yadokari: the GPU of the compositor that ydk-nest runs in (YDK_D3D12_ADAPTER_LUID, "HighPart:LowPart"
++    * in hex, from ydk_gpu_v1.adapter). It comes before MESA_D3D12_DEFAULT_ADAPTER_NAME: textures shared with
++    * the compositor open only on the same GPU */
++   const char *ydk_luid = getenv("YDK_D3D12_ADAPTER_LUID");
++   if (ydk_luid) {
++      char *end;
++      unsigned long hi = strtoul(ydk_luid, &end, 16);
++      if (*end == ':') {
++         LUID luid;
++         luid.HighPart = (LONG)hi;
++         luid.LowPart = (DWORD)strtoul(end + 1, &end, 16);
++         if (!*end && SUCCEEDED(factory->GetAdapterByLuid(luid, &adapter)))
++            return adapter;
++      }
++      debug_printf("D3D12: no adapter with the LUID %s\n", ydk_luid);
++   }
++#endif
++
+    IDXCoreAdapterList *list = nullptr;
+    if (SUCCEEDED(factory->CreateAdapterList(1, &DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS, &list))) {
+ 

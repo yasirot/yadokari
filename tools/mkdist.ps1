@@ -73,6 +73,13 @@ if (-not $NoSystem -and (Test-Path $ml)) {
 	"system.img の /opt/ydk-mesa: Mesa 25.2.8 (https://gitlab.freedesktop.org/mesa/mesa) に yadokari の patches/mesa-ydk を当てたもの" |
 		Set-Content (Join-Path $stage 'licenses\ydk-mesa-SOURCE.txt')
 }
+# system.img の /opt/ydk-mesa-native (native_gpu のディストリに ydkd が差し込む Mesa。tools/build/mesa-ydk-native.sh)
+$mn = Join-Path $root 'build\ydk-mesa-native-license.rst'
+if (-not $NoSystem -and (Test-Path $mn)) {
+	Copy-Item $mn (Join-Path $stage 'licenses\ydk-mesa-native-license.rst')
+	"system.img の /opt/ydk-mesa-native: Mesa 25.2.8 (https://gitlab.freedesktop.org/mesa/mesa) に yadokari の patches/mesa-ydk と patches/mesa-android を当て、Windows の d3d12.dll を直接呼ぶ形 (YDK_MSABI) でビルドしたもの" |
+		Set-Content (Join-Path $stage 'licenses\ydk-mesa-native-SOURCE.txt')
+}
 
 # Waydroid の GPU の道の部品 (ydkd.exe と同じフォルダの waydroid。tools/build/build-progs.sh と mesa-win.sh が置く):
 #   waydroid\vendor  ydkd が Waydroid の overlay に置く Android の Mesa と 32 ビットの Vulkan のブリッジの HAL (src/ydkd/waydroid.c)

@@ -500,6 +500,7 @@ static int apply(const struct opts *o)
 	boot_set_gpu(!o->nogpu);
 	sandbox_set(!o->nosandbox, !o->nogpu);
 	sandbox_set_native_gpu(o->native_gpu);
+	boot_set_native_gpu(o->native_gpu);
 	/* WHP を確かめるのは ydkd (分けたときは broker。カーネル側は閉じ込めてあり、能力が無いので確かめられない。broker は
 	 * 使えたときだけ --kvm を渡す) */
 	kvm_ok = o->kvm;
@@ -743,6 +744,7 @@ static int serve(const struct opts *o)
 		else if (!o->noaudio && audio_start() < 0)
 			lkr_log("音: スレッドを始められません");
 	}
+	session_gpu_profile();
 	/* Waydroid の GPU の部品 (起動時のコマンドの systemd がコンテナを起動する前に) */
 	{
 		/* GPU の名前は、Linux のプロセスと同じく ydk.conf の env の指定を先に使う (session.c の e_gpuname) */

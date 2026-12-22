@@ -1,0 +1,103 @@
+From: yasirot <54184397+yasirot@users.noreply.github.com>
+Subject: [PATCH] libweston: draw single-pixel buffers and allow a forced configure
+
+KWin 6.8's wayland backend does not start on a host compositor without
+wp_single_pixel_buffer_manager_v1: it attaches an opaque black one to
+its window, stretches it with a viewport, and shows its screen on a
+subsurface above it. The win32 backend offers the global.
+
+- The pixman renderer dropped every buffer that is not shm. Ask the
+  backend (weston_compositor.ydk_solid_buffer) for the color, and keep a
+  1x1 image of it.
+- That KWin takes the preferred fractional scale into use at the next
+  configure only, but a configure of the size the surface already has is
+  not sent. weston_surface.ydk_force_configure sends one.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/include/libweston/libweston.h b/include/libweston/libweston.h
+index ed881d3..a90a5d2 100644
+--- a/include/libweston/libweston.h
++++ b/include/libweston/libweston.h
+@@ -1018,6 +1018,11 @@ struct weston_compositor {
+ 	struct weston_desktop_xwayland *xwayland;
+ 	const struct weston_desktop_xwayland_interface *xwayland_interface;
+ 
++	/* yadokari: set by a backend that offers single-pixel buffers. Returns
++	 * true and the premultiplied ARGB color when the wl_buffer is one; the
++	 * pixman renderer then draws it as a 1x1 image. */
++	bool (*ydk_solid_buffer)(struct wl_resource *buffer, uint32_t *argb);
++
+ 	/* surface signals */
+ 	struct wl_signal create_surface_signal;
+ 	struct wl_signal activate_signal;
+@@ -1445,6 +1450,9 @@ struct weston_surface {
+ 	/* Sends a configure of this window geometry size even when it equals
+ 	 * the surface size (set by libweston-desktop for xdg toplevels). */
+ 	void (*ydk_set_size)(struct weston_surface *surface, int32_t width, int32_t height);
++	/* The next configure is sent even when nothing in it changed, with the
++	 * surface size when no size was asked yet (cleared when it is sent). */
++	bool ydk_force_configure;
+ 
+ 	struct wl_list views;
+ 
+diff --git a/libweston-desktop/xdg-shell.c b/libweston-desktop/xdg-shell.c
+index 377ad9e..8177c4b 100644
+--- a/libweston-desktop/xdg-shell.c
++++ b/libweston-desktop/xdg-shell.c
+@@ -645,6 +645,12 @@ weston_desktop_xdg_toplevel_send_configure(struct weston_desktop_xdg_toplevel *t
+ 		*s = XDG_TOPLEVEL_STATE_ACTIVATED;
+ 	}
+ 
++	if (toplevel->base.surface->ydk_force_configure &&
++	    configure->size.width == 0 && configure->size.height == 0) {
++		configure->size.width = toplevel->base.surface->width;
++		configure->size.height = toplevel->base.surface->height;
++	}
++	toplevel->base.surface->ydk_force_configure = false;
+ 	toplevel->ydk_px_sent = weston_surface_ydk_px_scale(toplevel->base.surface);
+ 	if (configure->size.width > 0 && configure->size.height > 0) {
+ 		toplevel->base.surface->ydk_cfg_width = configure->size.width;
+@@ -1061,6 +1067,8 @@ weston_desktop_xdg_toplevel_state_compare(struct weston_desktop_xdg_toplevel *to
+ 	if (!toplevel->base.configured)
+ 		return false;
+ 
++	if (toplevel->base.surface->ydk_force_configure)
++		return false;
+ 	if (toplevel->ydk_px_sent != weston_surface_ydk_px_scale(toplevel->base.surface))
+ 		return false;
+ 	if (ydk_px_needs_fit(toplevel) && wl_list_empty(&toplevel->base.configure_list))
+diff --git a/libweston/pixman-renderer.c b/libweston/pixman-renderer.c
+index a400874..f9a45a7 100644
+--- a/libweston/pixman-renderer.c
++++ b/libweston/pixman-renderer.c
+@@ -626,6 +626,7 @@ pixman_renderer_attach(struct weston_surface *es, struct weston_buffer *buffer)
+ 	struct pixman_surface_state *ps = get_surface_state(es);
+ 	struct wl_shm_buffer *shm_buffer;
+ 	pixman_format_code_t pixman_format;
++	uint32_t argb;
+ 
+ 	weston_buffer_reference(&ps->buffer_ref, buffer);
+ 	weston_buffer_release_reference(&ps->buffer_release_ref,
+@@ -646,6 +647,21 @@ pixman_renderer_attach(struct weston_surface *es, struct weston_buffer *buffer)
+ 
+ 	shm_buffer = wl_shm_buffer_get(buffer->resource);
+ 
++	if (!shm_buffer && es->compositor->ydk_solid_buffer &&
++	    es->compositor->ydk_solid_buffer(buffer->resource, &argb)) {
++		/* The image holds the color itself: the buffer is not read again */
++		weston_buffer_reference(&ps->buffer_ref, NULL);
++		weston_buffer_release_reference(&ps->buffer_release_ref, NULL);
++		buffer->width = 1;
++		buffer->height = 1;
++		buffer->y_inverted = 1;
++		es->is_opaque = (argb >> 24) == 0xff;
++		ps->image = pixman_image_create_bits(PIXMAN_a8r8g8b8, 1, 1, NULL, 0);
++		if (ps->image)
++			*pixman_image_get_data(ps->image) = argb;
++		return;
++	}
++
+ 	if (! shm_buffer) {
+ 		weston_log("Pixman renderer supports only SHM buffers\n");
+ 		weston_buffer_reference(&ps->buffer_ref, NULL);

@@ -163,20 +163,24 @@ diff --git a/src/gallium/drivers/d3d12/d3d12_resource.cpp b/src/gallium/drivers/
  #endif
  
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed_footprint = {};
-@@ -856,6 +866,20 @@
+@@ -856,6 +866,24 @@
        
  #ifdef _WIN32
        handle->handle = d3d_handle;
 +#elif defined(YDK_MSABI)
 +      {
 +         /* yadokari: 共有の NT ハンドル → dmabuf として配る fd (ハンドルは ydkproc が引き取る)。大きさは最初の
-+          * サブリソースの写しの大きさ (行の幅 × 高さ。stride として配るものと同じ)。fd の lseek が返す */
++          * サブリソースの写しの大きさ (行の幅 × 高さ。stride として配るものと同じ)。fd の lseek が返す。
++          * GetCopyableFootprints の合計は最後の行だけ 256 バイトの境界まで埋めないので、切り上げて stride × 高さに
++          * そろえる (KWin 6 は fd の大きさが stride × 高さより小さいと、幅が 64 画素の倍数でない窓のアプリを切る) */
 +         D3D12_RESOURCE_DESC desc = GetDesc(d3d12_resource_resource(res));
 +         UINT64 total = 0;
 +         if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
 +            total = desc.Width;
-+         else
++         else {
 +            screen->dev->GetCopyableFootprints(&desc, 0, 1, 0, nullptr, nullptr, nullptr, &total);
++            total = align64(total, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
++         }
 +         handle->handle = ydk_handle_to_fd(d3d_handle, total);
 +         if ((int)handle->handle < 0)
 +            return false;

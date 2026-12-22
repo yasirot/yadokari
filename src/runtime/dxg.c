@@ -22,6 +22,8 @@
  * 構造体の定義は WSL2 のカーネル (microsoft/WSL2-Linux-Kernel の include/uapi/misc/d3dkmthk.h) による。
  */
 #include <windows.h>
+#define COBJMACROS
+#include <dxgi.h>
 #include <stdio.h>
 #include <string.h>
 #include <lkl.h>
@@ -988,11 +990,102 @@ static i64 share_nt(i64 arg, int sized)
 	return uc_copy((void *)arg, v, 8) < 0 ? -14 : 0;
 }
 
+/*
+ * YDK_DXG_IOC_ADAPTER (native_gpu): win32-gpu-rail の Weston が絵を出す GPU の LUID。Mesa の d3d12 (YDK_MSABI) は
+ * MESA_D3D12_DEFAULT_ADAPTER_NAME の無いときにこれを選ぶ (共有のテクスチャはほかの GPU では開けない。ydk_gpu_v1 も dmabuf も)。
+ * 決まりは src/ydkproc/present.cpp の pick_adapter と同じ: DXGI の既定のアダプター。DXCore がそれを知らなければ (リモート
+ * デスクトップのセッションの代わりのもの)、同じ GPU で DXCore が知っているもの。出力は u64 (下位 32 ビットが LowPart、
+ * 上位が HighPart)。DXGI は Windows のスレッド (自分のスタック) で 1 度だけ調べる
+ */
+#define YDK_DXG_IOC_ADAPTER 0x80084773u /* _IOR('G', 0x73, __u64) */
+static u64 adapter_luid;
+
+static int dxcore_knows(LUID l)
+{
+	static const GUID iid_factory = {0x78ee5945, 0xc36e, 0x4b13, {0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06}};
+	static const GUID iid_adapter = {0xf0db4c7f, 0xfe5a, 0x42a2, {0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e}};
+	typedef HRESULT(WINAPI * create_t)(REFIID, void **);
+	typedef HRESULT(STDMETHODCALLTYPE * byluid_t)(void *, const LUID *, REFIID, void **);
+	typedef ULONG(STDMETHODCALLTYPE * release_t)(void *);
+	HMODULE m = LoadLibraryExA("dxcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	create_t create = m ? (create_t)(void *)GetProcAddress(m, "DXCoreCreateAdapterFactory") : NULL;
+	void *f = NULL, *a = NULL;
+	if (!create || FAILED(create(&iid_factory, &f)) || !f)
+		return 0;
+	int ok = SUCCEEDED(((byluid_t)(*(void ***)f)[4])(f, &l, &iid_adapter, &a)); /* GetAdapterByLuid */
+	if (a)
+		((release_t)(*(void ***)a)[2])(a);
+	((release_t)(*(void ***)f)[2])(f);
+	return ok;
+}
+
+static DWORD WINAPI adapter_probe(void *unused)
+{
+	(void)unused;
+	static const GUID iid_factory1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+	typedef HRESULT(WINAPI * create_t)(REFIID, void **);
+	HMODULE m = LoadLibraryExA("dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	create_t create = m ? (create_t)(void *)GetProcAddress(m, "CreateDXGIFactory1") : NULL;
+	IDXGIFactory1 *f = NULL;
+	if (!create || FAILED(create(&iid_factory1, (void **)&f)))
+		return 0;
+	IDXGIAdapter1 *a;
+	DXGI_ADAPTER_DESC1 d0;
+	LUID pick = {0, 0};
+	if (IDXGIFactory1_EnumAdapters1(f, 0, &a) == S_OK) {
+		HRESULT hr = IDXGIAdapter1_GetDesc1(a, &d0);
+		IDXGIAdapter1_Release(a);
+		if (SUCCEEDED(hr)) {
+			pick = d0.AdapterLuid;
+			if (!dxcore_knows(d0.AdapterLuid)) {
+				for (UINT i = 1; IDXGIFactory1_EnumAdapters1(f, i, &a) == S_OK; i++) {
+					DXGI_ADAPTER_DESC1 d;
+					hr = IDXGIAdapter1_GetDesc1(a, &d);
+					IDXGIAdapter1_Release(a);
+					if (SUCCEEDED(hr) && d.VendorId == d0.VendorId && d.DeviceId == d0.DeviceId &&
+					    d.SubSysId == d0.SubSysId && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+					    dxcore_knows(d.AdapterLuid)) {
+						pick = d.AdapterLuid;
+						break;
+					}
+				}
+			}
+		}
+	}
+	IDXGIFactory1_Release(f);
+	adapter_luid = (u64)(u32)pick.HighPart << 32 | pick.LowPart;
+	return 0;
+}
+
+static i64 compositor_adapter(i64 arg)
+{
+	if (!native_env())
+		return -1; /* EPERM */
+	static volatile int done;
+	if (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+		HANDLE t = CreateThread(NULL, 0, adapter_probe, NULL, 0, NULL);
+		if (t) {
+			WaitForSingleObject(t, INFINITE);
+			CloseHandle(t);
+		}
+		__atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+		if (lkr_verbose)
+			lkr_log("/dev/dxg: Weston が絵を出す GPU の LUID は %08x:%08x", (unsigned)(adapter_luid >> 32),
+				(unsigned)adapter_luid);
+	}
+	if (!adapter_luid)
+		return -19; /* ENODEV */
+	u64 v = adapter_luid;
+	return uc_copy((void *)arg, &v, 8) < 0 ? -14 : 0;
+}
+
 i64 dxg_ioctl(i64 fd, u64 cmd, i64 arg)
 {
 	(void)fd;
 	if ((u32)cmd == YDK_DXG_IOC_NATIVE)
 		return native_proc(arg);
+	if ((u32)cmd == YDK_DXG_IOC_ADAPTER)
+		return compositor_adapter(arg);
 	if ((u32)cmd == YDK_DXG_IOC_SHARE || (u32)cmd == YDK_DXG_IOC_SHARE_SZ)
 		return share_nt(arg, (u32)cmd == YDK_DXG_IOC_SHARE_SZ);
 	if (((cmd >> 8) & 0xff) != 0x47)

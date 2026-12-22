@@ -1,0 +1,57 @@
+d3d12: on glibc, prefer the compositor's GPU and no threaded context by default (YDK_MSABI)
+
+yadokari injects this build into a distribution through the standard
+places (glvnd's vendor directory and a GBM backend), so it also runs in
+processes that do not inherit yadokari's environment:
+
+- The compositor's adapter (YDK_DXG_IOC_ADAPTER) is tried before
+  MESA_D3D12_DEFAULT_ADAPTER_NAME. yadokari sets that name for the
+  distribution's own Mesa (WSL's libd3d12.so, used by X clients), picked
+  among GPUs with a Linux driver, which may not be the GPU the compositor
+  presents on.
+- The threaded context is used only with GALLIUM_THREAD=1. With it,
+  Firefox's GPU WebRender read freed GPU memory and the device was lost
+  (also with WSLg and Mesa 25.2.8); yadokari sets GALLIUM_THREAD=0 only
+  in the environment it starts.
+
+Android keeps the old behaviour.
+--- a/src/gallium/drivers/d3d12/d3d12_context_common.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_context_common.cpp
+@@ -516,6 +516,13 @@
+       ctx->batches[i].ctx_index = i;
+    }
+ 
++#if defined(YDK_MSABI) && !defined(__ANDROID__)
++   /* yadokari: threaded context は GALLIUM_THREAD=1 のときだけ。GPU の WebRender の Firefox が解放した GPU のメモリを読み、
++    * 絵が崩れてデバイスを失う (WSLg の Mesa 25.2.8 でも同じ)。WSL の形では ydkd が GALLIUM_THREAD=0 を付けているが、この
++    * Mesa は環境変数を受け継がないプロセスにも差し込まれる */
++   if (!debug_get_bool_option("GALLIUM_THREAD", false))
++      flags &= ~PIPE_CONTEXT_PREFER_THREADED;
++#endif
+    if (flags & PIPE_CONTEXT_PREFER_THREADED) {
+       struct pipe_context *ret = threaded_context_create(&ctx->base,
+          &screen->transfer_pool,
+--- a/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_dxcore_screen.cpp
+@@ -79,6 +79,21 @@
+    IDXCoreAdapterList *list = nullptr;
+    if (SUCCEEDED(factory->CreateAdapterList(1, &DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS, &list))) {
+ 
++#if defined(YDK_MSABI) && !defined(__ANDROID__)
++      /* yadokari (glibc): yadokari の Weston (win32-gpu-rail) が絵を出す GPU を、名前より先に選ぶ。ydkd が付ける
++       * MESA_D3D12_DEFAULT_ADAPTER_NAME は、同じディストリのディストリの Mesa (WSL の libd3d12.so。X のアプリ) のために
++       * Linux の UMD のある GPU から選んだもので、Weston の GPU と違うことがある (共有のテクスチャを開けない) */
++      {
++         uint32_t lo, hi;
++         if (ydk_compositor_luid(&lo, &hi)) {
++            LUID luid;
++            luid.LowPart = lo;
++            luid.HighPart = (LONG)hi;
++            if (SUCCEEDED(factory->GetAdapterByLuid(luid, &adapter)))
++               return adapter;
++         }
++      }
++#endif
+ #ifndef _WIN32
+       // Pick the user selected adapter if any. os_get_option also reads the Android property
+       // mesa.d3d12.default.adapter.name (an Android process does not inherit the environment)
