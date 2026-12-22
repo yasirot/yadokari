@@ -5,6 +5,8 @@
  *   同じ所への MAP_FIXED の置き直し、写像だけの munmap、予約全体の munmap
  * - ファイルの MAP_SHARED を mremap で大きくする (Python の mmap.resize の形: ftruncate で延ばしてから mremap。
  *   同じファイルのもう 1 つの写像を残したまま)。写像に書いただけの memfd を延ばしても、穴のページを作らない
+ * - ファイルよりずっと大きい MAP_SHARED (LMDB の形: 8KB のファイルを 1GB と 256GB で写し、pwrite で延ばす)。延ばした所が
+ *   見える、ほかのプロセスの書き込みが見える、書ける写像の書き戻し、何度も写して外せる
  * - 共有の写像の上に私有の写像を MAP_FIXED で置く (共有の memfd の中身は変わらない)
  * - rt_sigaction が Linux の知らない sa_flags のビット (SA_UNSUPPORTED) を落として覚え、返す
  *   gcc -O2 -o shmfixtest tests/linux/shmfixtest.c
@@ -266,6 +268,134 @@ static void memfd_grow(void)
 	close(fd);
 }
 
+/* ファイルよりずっと大きい MAP_SHARED。LMDB (KDE の Baloo など) は 8KB のファイルを、これから大きくなる分を見込んで写す */
+static void beyond_file(const char *dir, size_t len)
+{
+	char path[256], msg[320], buf[PG];
+	int gb = (int)(len >> 30);
+#define CK(c, what) (snprintf(msg, sizeof msg, "%s を %dGB で写す: %s", dir, gb, what), check(c, msg))
+	snprintf(path, sizeof path, "%s/shmfix-XXXXXX", dir);
+	int fd = mkstemp(path);
+	memset(buf, 'a', sizeof buf);
+	pwrite(fd, buf, PG, 0);
+	memset(buf, 'b', sizeof buf);
+	pwrite(fd, buf, PG, PG);
+	char *m = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+	CK(m != MAP_FAILED, "読むだけの写像 (O_RDWR の fd)");
+	if (m == MAP_FAILED)
+		goto out;
+	CK(m[0] == 'a' && m[PG] == 'b' && m[2 * PG - 1] == 'b', "中身が見える");
+	memset(buf, 'c', sizeof buf);
+	pwrite(fd, buf, PG, 2 * PG);
+	CK(m[2 * PG] == 'c', "pwrite で延ばした所が見える");
+	pwrite(fd, buf, PG, 300 << 20);
+	CK(m[300 << 20] == 'c' && m[200 << 20] == 0, "300MB 先に書いた所と、間の穴 (0) が見える");
+	pid_t c = fork();
+	if (!c) {
+		int f2 = open(path, O_RDWR);
+		char *n = mmap(NULL, len, PROT_READ, MAP_SHARED, f2, 0);
+		if (n == MAP_FAILED || n[300 << 20] != 'c' || m[PG] != 'b')
+			_exit(1);
+		_exit(pwrite(f2, "child", 5, PG) == 5 && !memcmp(n + PG, "child", 5) && !memcmp(m + PG, "child", 5) ? 0 : 2);
+	}
+	int st = -1;
+	waitpid(c, &st, 0);
+	CK(st == 0, "子が写し直して書く");
+	CK(!memcmp(m + PG, "child", 5), "子の書き込みが親の写像に見える");
+	CK(write(open("/dev/null", O_WRONLY), m + (300 << 20), PG) == PG, "写像の中から write する");
+	/* 書ける写像 (LMDB の MDB_WRITEMAP)。前の写像を残したまま */
+	char *w = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CK(w != MAP_FAILED, "書ける写像");
+	if (w != MAP_FAILED) {
+		strcpy(w + (100 << 20), "wmap");
+		CK(!strcmp(m + (100 << 20), "wmap"), "書ける写像の書き込みが、もう 1 つの写像に見える");
+		msync(w + (100 << 20), PG, MS_SYNC);
+		memset(buf, 0, sizeof buf);
+		pread(fd, buf, 5, 100 << 20);
+		CK(!strcmp(buf, "wmap"), "msync の後にファイルから読める");
+		strcpy(w + (150 << 20), "last");
+		CK(munmap(w, len) == 0, "書ける写像を外す");
+		pread(fd, buf, 5, 150 << 20);
+		CK(!strcmp(buf, "last"), "外した後にファイルから読める");
+	}
+	struct stat s;
+	fstat(fd, &s);
+	CK(s.st_size == (300 << 20) + PG, "ファイルの大きさは写像の大きさにならない");
+	CK(munmap(m, len) == 0 && faults(m) && faults(m + len - PG), "全体を外すと触れない");
+	int bad = 0;
+	/* 256GB を 1000 回で 250TB: 外した範囲を返していなければ、アドレス (128TB) が足りなくなる */
+	for (int i = 0; i < 1000; i++) {
+		char *n = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+		bad += n == MAP_FAILED || n[0] != 'a' || munmap(n, len) != 0;
+	}
+	CK(!bad, "1000 回写して外す");
+	char *keep[16];
+	for (int i = 0; i < 16; i++) {
+		keep[i] = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+		bad += keep[i] == MAP_FAILED || keep[i][300 << 20] != 'c';
+	}
+	for (int i = 0; i < 16; i++)
+		if (keep[i] != MAP_FAILED)
+			munmap(keep[i], len);
+	CK(!bad, "16 個を同時に写す");
+	/* 読むだけの fd で先に写し (Baloo の読む側)、読み書きの fd が後から写して延ばす */
+	int rfd = open(path, O_RDONLY);
+	char *q = mmap(NULL, len, PROT_READ, MAP_SHARED, rfd, 0);
+	CK(q != MAP_FAILED && q[0] == 'a' && q[300 << 20] == 'c', "O_RDONLY の fd で写す");
+	m = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+	pwrite(fd, "late", 5, 400 << 20);
+	CK(q != MAP_FAILED && m != MAP_FAILED && !strcmp(q + (400 << 20), "late") && !strcmp(m + (400 << 20), "late"),
+	   "後から O_RDWR の fd で写して延ばすと、両方に見える");
+	CK(q != MAP_FAILED && mprotect(q, PG, PROT_READ | PROT_WRITE) != 0, "O_RDONLY の写像は書けるようにできない");
+	if (q != MAP_FAILED)
+		munmap(q, len);
+	if (m != MAP_FAILED)
+		munmap(m, len);
+	close(rfd);
+out:
+	close(fd);
+	unlink(path);
+#undef CK
+}
+
+/* 少しずつ大きくなるファイルを、前の写像を残したまま大きく写し直す (bbolt の形。128MB まで。yadokari は区画を倍にして作り直す) */
+static void doubling(const char *dir)
+{
+	char path[256], msg[320];
+	snprintf(path, sizeof path, "%s/shmfix-XXXXXX", dir);
+	int fd = mkstemp(path), bad = 0;
+	char *m[8];
+	size_t n = 0;
+	for (size_t len = 1 << 20; len <= (size_t)128 << 20; len *= 2, n++) {
+		ftruncate(fd, len);
+		int v = (int)n + 1;
+		pwrite(fd, &v, sizeof v, len - PG);
+		m[n] = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (m[n] == MAP_FAILED) {
+			bad++;
+			break;
+		}
+		*(int *)(m[n] + len - 2 * PG) = 100 + v; /* 写像に書く */
+		size_t l2 = 1 << 20;
+		for (size_t i = 0; i <= n; i++, l2 *= 2) /* 前の大きさで書いた所が、新しい写像に残っている */
+			bad += *(int *)(m[n] + l2 - PG) != (int)i + 1 || *(int *)(m[n] + l2 - 2 * PG) != 101 + (int)i;
+	}
+	size_t l = 1 << 20;
+	for (size_t i = 0; i < n; i++, l *= 2)
+		munmap(m[i], l);
+	l = 1 << 20;
+	for (size_t i = 0; i < n; i++, l *= 2) {
+		int a = 0, b = 0;
+		pread(fd, &a, sizeof a, l - PG);
+		pread(fd, &b, sizeof b, l - 2 * PG);
+		bad += a != (int)i + 1 || b != 101 + (int)i;
+	}
+	snprintf(msg, sizeof msg, "%s: 1MB から 128MB まで倍々に延ばして写し直す", dir);
+	check(!bad && n == 8, msg);
+	close(fd);
+	unlink(path);
+}
+
 static void saflags(void)
 {
 	struct sigaction sa = {.sa_handler = SIG_IGN}, old;
@@ -290,10 +420,16 @@ int main(int argc, char **argv)
 	aligned_again();
 	fixed_file("/tmp");
 	grow("/tmp");
+	doubling("/tmp");
+	beyond_file("/tmp", 1ull << 30);
+	beyond_file("/tmp", 256ull << 30);
 	/* ext4 などほかのファイルシステムのフォルダ (引数) */
 	for (int i = 1; i < argc; i++) {
 		fixed_file(argv[i]);
 		grow(argv[i]);
+		doubling(argv[i]);
+		beyond_file(argv[i], 1ull << 30);
+		beyond_file(argv[i], 256ull << 30);
 	}
 	memfd_grow();
 	saflags();

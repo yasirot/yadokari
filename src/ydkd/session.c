@@ -300,9 +300,12 @@ char *session_linux_conf(void)
 	 * 既定のユーザーのユーザーの systemd (user@<uid>.service) も起動する。WSL は systemd のとき、シェルを開くとログインの
 	 * セッションを作り、ユーザーの systemd とセッションの D-Bus (/run/user/<uid>/bus) ができる。Waydroid のセッションは
 	 * そのバスを使う。ydk のセッションは logind のセッションを作らないので、ここで起動しておき、セッションには
-	 * DBUS_SESSION_BUS_ADDRESS を渡す (session_start)。名前はシェルに渡すので、英数字と ._- のものだけ
+	 * DBUS_SESSION_BUS_ADDRESS を渡す (session_start)。名前はシェルに渡すので、英数字と ._- のものだけ。
+	 * systemd のプロセスが見えた直後に 1 度だけ頼んでいたときは、Arch の systemd 262 で user@ が起動しないまま残り、
+	 * journal にも頼まれた跡が無かった (まだ systemctl の頼みを受けられないうちに頼んだと見ている。手で頼み直すと
+	 * 起動した)。受け付けられるまで 0.2 秒ごとに 60 秒やり直す (--no-block: 受け付けたら戻るので、失敗はつなげなかったとき)
 	 */
-	char user_start[400] = "";
+	char user_start[600] = "";
 	int name_ok = conf_default_user[0] != 0;
 	for (const char *p = conf_default_user; *p; p++)
 		if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-' && *p != '.')
@@ -310,7 +313,8 @@ char *session_linux_conf(void)
 	if (name_ok)
 		snprintf(user_start, sizeof user_start,
 			 "u=$(id -u '%s' 2>/dev/null) && [ \"$u\" != 0 ] && [ -s " SYSTEMD_PID_FILE " ] && "
-			 "nsenter -t \"$(cat " SYSTEMD_PID_FILE ")\" -m -u -i -p systemctl start \"user@$u.service\" "
+			 "(i=0; until nsenter -t \"$(cat " SYSTEMD_PID_FILE ")\" -m -u -i -p systemctl --no-block start "
+			 "\"user@$u.service\"; do i=$((i+1)); [ $i -ge 300 ] && break; sleep 0.2; done) "
 			 "</dev/null >/dev/null 2>&1 &\n",
 			 conf_default_user);
 	size_t n = sizeof systemd_start + strlen(user_start) + strlen(boot) + 1;

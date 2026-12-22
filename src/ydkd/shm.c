@@ -57,8 +57,13 @@ static u64 round_gran(u64 n)
  * lazy なら予約だけにする (SEC_RESERVE)。memfd (LKL では ramfs) と共有の匿名メモリの区画で、写したプロセスが触った
  * ページだけをコミットする (ydkproc は runtime/shm.c、ydkd のビューは view_commit)。ART はプロセスごとに 64MB の memfd を
  * JIT の置き場にし、ほとんど触らない。不変条件: lazy の区画のコミットしていないページは、ファイルのそこが 0 (穴か 0 の
- * データ) で、写像からも write などからも書かれていない (書くものは先にコミットする)
+ * データ) で、写像からも write などからも書かれていない (書くものは先にコミットする)。
+ * ファイルよりずっと大きい MAP_SHARED の区画 (SPARSE_MIN) も lazy にする: LMDB は 8KB のファイルでも、これから大きくなる分を
+ * 見込んで決まった大きさ (KDE の Baloo は 256GB) で写す。ファイルの終わりまでは先に読んでコミットし、その先は write や
+ * 写像への書き込みのときにコミットする。予約だけでも Windows は区画とビューの表に大きさの 1/512 ずつを取るので、
+ * 16GB を超えるものは ydkproc が先頭だけを写す (runtime/sys.c の mmap_sparse)
  */
+#define SPARSE_MIN (64ull << 20)
 static HANDLE new_section(u64 size, const char *name, int lazy)
 {
 	if (!lazy && commit_low(size, "共有メモリのセクションを作りません (ENOMEM)"))
@@ -165,6 +170,7 @@ struct fsec {
 	u32 fstype; /* ファイルシステムの f_type (shm_stat_log が memfd などの tmpfs と分けて数える) */
 	int lazy;   /* 予約だけで作った区画 (new_section の注釈)。ビューに書く前に view_commit、読むのは view_run でたどる */
 	u64 committed_end; /* lazy == 1 で作成時に先頭からコミット済みの範囲 (0..committed_end) */
+	int sparse; /* ファイルよりずっと大きいので lazy にした (SPARSE_MIN)。size はほとんどが予約だけ */
 	int demand; /* 1: 非 hostfs のオンデマンド読み込み区画 (4 KiB チャンクごとに LK_SHM_FAULT で読む) */
 	u8 *loaded; /* 4 KiB チャンクごとの読み込み済みビットマップ (demand == 1 のとき) */
 	u64 nchunks;
@@ -578,6 +584,12 @@ static int fsec_newer(const struct fsec *f)
 #define KEPT_CHECK_MS 5000
 static u64 kept_bytes, kept_seq;
 
+/* 残した区画の合計に数える大きさ (作った後に変わらない値だけを使う。足すときと引くときで同じになるように) */
+static u64 kept_size(const struct fsec *f)
+{
+	return f->sparse ? round_gran(f->fsz) : f->size;
+}
+
 static void shm_gc_start(void);
 
 /*
@@ -658,7 +670,7 @@ static void fsec_free(struct fsec **p)
 	f->loaded = NULL;
 	fsec_uncache(f);
 	if (f->kept)
-		kept_bytes -= f->size;
+		kept_bytes -= kept_size(f);
 	if (f->ref) {
 		/* 同じファイルの参照の無い世代 (mremap で書けるようになったもの) があれば渡す */
 		struct fsec *g = fsec_head(&f->k);
@@ -695,7 +707,7 @@ static void fsec_free(struct fsec **p)
 static void fsec_unkeep(struct fsec *f)
 {
 	if (f->kept) {
-		kept_bytes -= f->size;
+		kept_bytes -= kept_size(f);
 		f->kept = 0;
 	}
 }
@@ -806,7 +818,7 @@ again:
 			f->checked = now;
 			if (fsec_writeback(f, 0, f->size) != 1 && !f->kept) {
 				f->kept = ++kept_seq;
-				kept_bytes += f->size;
+				kept_bytes += kept_size(f);
 			}
 			goto again;
 		}
@@ -1631,6 +1643,7 @@ static struct fsec *fsec_grow(struct fsec *cur, u64 need, ACCESS_MASK acc)
 	f->fsz = fsize;
 	f->racy = cur->racy;
 	f->lazy = cur->lazy;
+	f->sparse = cur->sparse;
 	f->h = new_section(want, NULL, f->lazy);
 	f->view = f->h ? MapViewOfFile(f->h, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
 	if (!f->view) {
@@ -1983,8 +1996,12 @@ static long long file_section(long long fd, u64 need, int w, int ro, int direct,
 				 !is_ramfs && fsize > 0 && fsize < DEMAND_MIN;
 		/* memfd (LKL では MMU が無いので tmpfs でなく ramfs) は予約だけの区画にする (new_section の注釈)。ハッシュを取るものと
 		 * file-cache に置くものは除く (どちらも全体を読む) */
-		int lazy = demand || small_lazy || (is_ramfs && !hash && !usefc);
+		/* ファイルよりずっと大きい MAP_SHARED (new_section の注釈)。前は全体をコミットし、LMDB の 256GB の写像が ENOMEM に
+		 * なった */
+		int sparse = !ro && !demand && !small_lazy && !is_ramfs && want > fsize && want - fsize >= SPARSE_MIN;
+		int lazy = demand || small_lazy || sparse || (is_ramfs && !hash && !usefc);
 		f->lazy = lazy;
+		f->sparse = sparse;
 		if (demand) {
 			f->nchunks = (want + DEMAND_CHUNK - 1) >> DEMAND_SHIFT;
 			f->loaded = calloc((size_t)((f->nchunks + 7) >> 3), 1);

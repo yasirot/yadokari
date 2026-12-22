@@ -2074,6 +2074,40 @@ static i64 do_mmap(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 	return r;
 }
 
+/*
+ * ファイルよりずっと大きい MAP_SHARED (LMDB。KDE の Baloo は 8KB の索引を 256GB で写す): 全体を PROT_NONE で予約し、先頭だけを
+ * 区画のビューにする。ydkd は区画を予約だけで作る (ydkd/shm.c の SPARSE_MIN) が、それでも Windows は区画とビューごとに
+ * 大きさの 1/512 (256GB なら 512MB ずつ) のコミットを表に取るため。先頭は SPARSE_HEAD か今のファイルの 4 倍の大きいほうで、
+ * その後に write などで延びた分も見える。写したまま先頭を超えるまで延びた所に触ると SIGSEGV になる (Linux なら読める。
+ * Linux でもファイルの終わりより先は SIGBUS)。この形にしないものは -ENOSYS (呼んだ側が今まで通りに写す)
+ */
+#define SPARSE_HEAD (16ull << 30)
+static i64 mmap_sparse(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
+{
+	int anon = 0, regular = 0, nowrite = 0, binder = 0;
+	u64 fsize = 0;
+	i64 r = mmap_check_fd(prot, flags, fd, &anon, &fsize, &regular, &nowrite, &binder);
+	if (r < 0)
+		return r;
+	if (!regular || !split_on() || (u64)off >= fsize)
+		return E(ENOSYS);
+	u64 head = PAGE_UP(fsize) - (u64)off;
+	if (head >= len / 4)
+		return E(ENOSYS);
+	head = head * 4 > SPARSE_HEAD ? head * 4 : SPARSE_HEAD;
+	if (head >= len)
+		return E(ENOSYS);
+	i64 p = do_mmap_(addr, len, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p < 0)
+		return p;
+	r = do_mmap_((u64)p, head, prot, flags | MAP_FIXED, fd, off);
+	if (r < 0) {
+		do_munmap((u64)p, len);
+		return r;
+	}
+	return p;
+}
+
 static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 {
 	if (!len || (off & (PAGE_SZ - 1)) || ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && (addr & (PAGE_SZ - 1))) ||
@@ -2141,6 +2175,11 @@ static i64 do_mmap_(u64 addr, u64 len, i64 prot, i64 flags, i64 fd, i64 off)
 			fd = vfd;
 			off = 0;
 		}
+	}
+	if (len > SPARSE_HEAD && !(flags & (MAP_ANONYMOUS | MAP_FIXED)) && (flags & 3) != MAP_PRIVATE) {
+		i64 r = mmap_sparse(addr, len, prot, flags, fd, off);
+		if (r != E(ENOSYS))
+			return r;
 	}
 	/* 読むだけの通常ファイルの MAP_SHARED (MAP_FIXED 無し): ydkd の file_section が fcntl/statx/seals を調べるので
 	 * 事前の mmap_check_fd (fcntl + newfstatat の 2 往復) を省く。デバイス等 (ENODEV) や末尾越え (ENOMEM) だけ通常経路へ */

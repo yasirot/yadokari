@@ -199,8 +199,11 @@ i64 lkr_fast_syscall(u64 nr, i64 *args, const u8 *xsave)
 	lk_ptrace_publish(NULL, 0);
 	if (built) {
 		lkr_cur->ctx = NULL;
-		/* 新しいスタックを指定した fork の子: do_clone が ctx.Rsp を newsp にした */
-		if (r == 0 && !(args[0] & 0x10000 /* CLONE_THREAD */))
+		/* 新しいスタックを指定した fork の子: do_clone が ctx.Rsp を newsp にした。clone3 の args[0] は flags でなく
+		 * struct clone_args の番地 (clone3 の CLONE_THREAD は ENOSYS)。前は番地の bit 16 を CLONE_THREAD と読み、
+		 * そこが 1 だと fork で代用した posix_spawn の子 (cgroup を指定した vfork など) が親のスタックで続いて、glibc の
+		 * __spawni_child が 16 バイトに揃わないスタックの movaps で落ちた (Arch の systemd 262 がユニットを起動するとき) */
+		if (r == 0 && (nr == 435 /* clone3 */ || !(args[0] & 0x10000 /* CLONE_THREAD */)))
 			args[11] = (i64)ctx.Rsp;
 	}
 	if (lkr_verbose >= 2)

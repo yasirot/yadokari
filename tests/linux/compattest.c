@@ -264,6 +264,55 @@ static void clone3_fork(void)
 	check(syscall(SYS_clone3, &bad, sizeof bad) == -1 && errno == EINVAL, "clone3: CLONE_CLEAR_SIGHAND と SIGHAND は EINVAL");
 }
 
+/* clone3 で ca->stack を渡して fork し、子はそのスタックの上端 (stack + stack_size) で始まっているかを終了コードで返す
+ * (0 ならそこで始まった)。子はスタックの上の C のコードには戻らずに終わる */
+static long clone3_on_stack(struct clone_args *ca)
+{
+	long ret;
+	register long top __asm__("r12") = (long)(ca->stack + ca->stack_size);
+	__asm__ volatile("syscall\n\t"
+			 "test %%rax, %%rax\n\t"
+			 "jnz 1f\n\t"
+			 "xor %%edi, %%edi\n\t"
+			 "cmp %%r12, %%rsp\n\t"
+			 "setne %%dil\n\t"
+			 "mov $231, %%eax\n\t" /* exit_group */
+			 "syscall\n\t"
+			 "1:"
+			 : "=a"(ret)
+			 : "0"((long)SYS_clone3), "D"(ca), "S"(sizeof *ca), "r"(top)
+			 : "rcx", "r11", "memory");
+	return ret;
+}
+
+/* clone3 の新しいスタック。ydkproc の速い経路は clone3 の args[0] (struct clone_args の番地) の bit 16 を CLONE_THREAD と
+ * 読み、そこが 1 だと fork の子が親のスタックで続いていた (glibc の posix_spawn の子が 16 バイトに揃わないスタックの
+ * movaps で落ち、Arch の systemd 262 がユニットを 1 つも起動できなかった)。struct を bit 16 が 0 と 1 の番地に置いて試す */
+static void clone3_stack(void)
+{
+	char *m = mmap(NULL, 0x40000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	char *stk = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+	if (m == MAP_FAILED || stk == MAP_FAILED) {
+		check(0, "clone3 (新しいスタック): mmap");
+		return;
+	}
+	char *base = (char *)(((unsigned long)m + 0x1ffff) & ~0x1ffffUL); /* bit 16 が 0。base + 0x10000 は 1 */
+	for (int bit = 0; bit < 2; bit++) {
+		struct clone_args *ca = (struct clone_args *)(base + bit * 0x10000);
+		memset(ca, 0, sizeof *ca);
+		ca->exit_signal = SIGCHLD;
+		ca->stack = (unsigned long)stk;
+		ca->stack_size = 0x10000;
+		long pid = clone3_on_stack(ca);
+		int st = -1;
+		check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+		      bit ? "clone3 (新しいスタック、struct の番地の bit 16 が 1): 子はそのスタックの上端で始まる"
+			  : "clone3 (新しいスタック): 子はそのスタックの上端で始まる");
+	}
+	munmap(m, 0x40000);
+	munmap(stk, 0x10000);
+}
+
 /* PI futex (glibc の PTHREAD_PRIO_INHERIT) と robust ミューテックスの持ち主の死 */
 static pthread_mutex_t pim, rbm;
 static void *pi_worker(void *a)
@@ -1200,6 +1249,7 @@ int main(int argc, char **argv)
 	old_getdents();
 	altstack();
 	clone3_fork();
+	clone3_stack();
 	futexes();
 	far_timeout();
 	holes();
