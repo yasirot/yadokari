@@ -23,7 +23,7 @@ Docker や GPU まで使えるようにするのがねらい。
 | Linux のプログラム | Windows のプロセス | VM の中のプロセス | Windows のプロセス（ydkproc.exe） |
 | Linux のカーネル | 無い | 本物（Microsoft が配る） | LKL 6.12（ビルドし直して上げる） |
 | Docker | 動かない | 動く | 動く |
-| GPU | 使えない | `/dev/dxg` | `/dev/dxg`（WSL2 と同じ口。WSL の部品を使う） |
+| GPU | 使えない | `/dev/dxg` | `/dev/dxg`（WSL2 と同じ口） |
 | Windows のファイル | 直接読む（DrvFs） | VM の外と 9P でやり取りする | 直接読む（hostfs）。速さはまだ比べていない |
 | 入れるとき | Windows の機能を有効にする（管理者の権限と再起動が要る） | 同じ（仮想マシン プラットフォームも） | zip を展開するだけ（管理者の権限も再起動も要らない） |
 
@@ -58,8 +58,12 @@ Docker や GPU まで使えるようにするのがねらい。
   GeForce RTX 3090。Windows 10 と Arm の Windows は未テストです。
 - CPU は、FSGSBASE の命令（`rdfsbase` / `wrfsbase`）がある x86-64 のもの。Linux のプログラムの TLS（`%fs`）を、
   この命令でユーザーモードから設定する
-- 管理者の権限、Hyper-V、仮想マシン プラットフォーム、カーネルドライバは要らない。GPU を使うときだけ、WSL の部品
-  （`C:\Program Files\WSL\lib` の libd3d12.so など）を使うので WSL が入っていること（WSL の VM は動かさなくてよい）
+- 管理者の権限、Hyper-V、仮想マシン プラットフォーム、カーネルドライバは要らない。例外は `/dev/kvm`（`kvm = true`）で、
+  Windows の機能「Windows ハイパーバイザー プラットフォーム」を有効にしておく
+- GPU で OpenGL を使うときは、WSL の部品（`C:\Program Files\WSL\lib` の libd3d12.so など）を使うので、WSL が入っている
+  こと（WSL の VM は動かさなくてよい）。CUDA、nvidia-smi、ROCm は、WSL の部品が無ければ yadokari の代わりの部品で動く
+  （nvidia-smi と小さな試験で確かめた。PyTorch などの大きなものは未確認）。試験的な `native_gpu = true` では、
+  Wayland のアプリの OpenGL（EGL）も WSL なしで動く
 - ディスクは、配布物を展開すると約 2GB（ほとんどは `system.img`）。ディストリはそれとは別に使う
 
 ## 配布物ですぐ使う
@@ -79,9 +83,11 @@ Expand-Archive DIST.zip $env:LOCALAPPDATA                      # %LOCALAPPDATA%\
 ## できること
 
 - Ubuntu 24.04 の rootfs で、bash、apt、vim、strace、gcc などが動く。fork、スレッド、シグナル、端末とジョブ制御も動く。
-  Alpine（musl）のディストリも動く
+  Alpine（musl）のディストリも動く。gdb で止めて、レジスタとメモリを見て、ステップできる
+- 32 ビット（i386）のプログラムも動く
 - Linux のプログラムが listen したポートは、Windows のポートになる（nginx、redis、PostgreSQL）。Windows のドライブは
   `/mnt/c` などに見える
+- Linux のシェルから Windows の .exe を動かせる（WSL の interop に当たる。`.ydk.conf` の `interop = true`。既定は無効）
 - Docker Engine（dockerd、containerd、runc）が動く。Windows の `docker.exe` と `docker compose` から使え、bridge
   ネットワークと `-p` も使える
 - 名前空間、cgroup v2、overlayfs、loop デバイス（`mount -o loop`、`losetup`）が使える。flatpak で Flathub のアプリが
@@ -91,7 +97,9 @@ Expand-Archive DIST.zip $env:LOCALAPPDATA                      # %LOCALAPPDATA%\
   （`gui = rail`）と、Weston が Windows のウィンドウを直接作る形（`gui = win32-rail`）がある。win32-rail では、Windows の枠、
   クリップボードの文字、Windows の IME の日本語入力も使える。ほかに、Windows の X サーバー（VcXsrv）に XFCE やアプリごとの
   ウィンドウを出す形と、Weston のデスクトップもある。Firefox 160 も動く
-- Hyprland のような入れ子のコンポジタを、win32-rail のウィンドウ 1 枚の中で GPU で動かせる
+- ディストリに入れたデスクトップのセッション（Hyprland、sway、KDE Plasma、XFCE、i3 など）を、ウィンドウ 1 枚の中で
+  動かせる（`ydk-start-session`）。Wayland のものは `gui = win32-gpu-rail`（win32-rail のウィンドウの絵を GPU で出す形）で
+  使い、GPU で描く。KDE Plasma は Arch の 6.8 で試した。Plasma の中では Windows の IME は使えない
 - systemd を PID 1 にできる（`/etc/ydk.conf` の `systemd = true`）。`service docker start` も使える
 - rootfs は、ext4 のイメージ（生のイメージか VHDX）か、Windows のディレクトリ（hostfs）に置ける。生のイメージは
   スパースファイルで、消した分は縮む。ydk が作る VHDX も、使った分の大きさに保つ。WSL2 のディストリの `ext4.vhdx` も、
@@ -100,12 +108,15 @@ Expand-Archive DIST.zip $env:LOCALAPPDATA                      # %LOCALAPPDATA%\
   AMD の Radeon では WSL 向けの ROCm（HIP）が、NVIDIA の GeForce では CUDA と nvidia-smi が動く。GPU の部品は、WSL2 と
   同じく ydkd が起動のたびに `/usr/lib/wsl` に見せるので、素の ubuntu.img でも `ydk nvidia-smi` が動く。DRM の render
   node（`/dev/dri/renderD128`）も真似ていて、GPU の絵を dmabuf として読み戻さずに渡せる
+- `/dev/kvm` が使える（`.ydk.conf` の `kvm = true`。試験的）。KVM の ioctl に Windows ハイパーバイザー プラットフォームで
+  答える形で、QEMU と libvirt の VM が動く
 - WSL2 のように、ディストリを後から足せる。読み取り専用のシステムディストリ（`system.img`。WSLg の system.vhd に
   当たる）が、音（pulseaudio を WASAPI で鳴らす）と Weston を受け持つ。`ydk --install ubuntu` や
   `ydk --import 名前 置き場 docker://debian:stable-slim` でディストリを足す
 - Android の binder（binderfs）が使える。ディストリの中で Waydroid（Android 13）が動き、Android の画面が
-  `gui = win32-rail` のウィンドウに出る。描画は既定でソフトウェア（SwiftShader）で、Android 向けにビルドした Mesa が
-  Windows の d3d12.dll を直接呼ぶ GPU の形も試せる。まだ試験的な段階
+  `gui = win32-rail` のウィンドウに出る。32 ビットのアプリも動く。描画はソフトウェア（SwiftShader）か、Android 向けに
+  ビルドした Mesa が Windows の d3d12.dll を直接呼ぶ GPU の形（`native_gpu = true`。配布物の `waydroid_install.bat` は
+  こちらに設定する）。まだ試験的な段階
 
 ## 速度
 
@@ -169,6 +180,8 @@ build\host\ydk.exe --desktop win32-rail   # アプリ単位のウィンドウ (R
 build\host\ydk.exe --desktop rail         # アプリ単位のウィンドウ (RAIL)。gui = rail なら自動
 build\host\ydk.exe --desktop              # VcXsrv のウィンドウに XFCE (ydk.conf の desktop で既定を変えられる)
 build\host\ydk.exe --desktop weston       # システムディストリの Weston のデスクトップを ydkrdp.exe で
+build\host\ydk.exe -n arch -u user ydk-start-session --list      # 動かせるデスクトップのセッションの一覧
+build\host\ydk.exe -n arch -u user ydk-start-session hyprland    # ウィンドウ 1 枚の中で動かす (gui = win32-gpu-rail)
 build\host\ydk.exe nvidia-smi             # GPU の部品は ydkd が /usr/lib/wsl に見せる
 build\host\ydk.exe --install alpine       # %LOCALAPPDATA%\ydk\alpine。ydk.conf に [alpine] (system.img が要る)
 build\host\ydk.exe --import deb D:\distros\deb docker://debian:stable-slim
@@ -204,9 +217,12 @@ runs as its own Windows process (`ydkproc.exe`), much like WSL1.
 
 Because there is a real Linux kernel underneath, things WSL1 cannot do also work: Docker Engine, systemd, namespaces,
 cgroups, and loadable kernel modules. The GPU is reached through the same `/dev/dxg` interface as WSL2 (D3D12, OpenGL
-via Mesa's d3d12 driver, CUDA, ROCm). Linux GUI apps can appear as individual Windows windows, and Waydroid (Android 13)
-boots into one. No administrator rights or reboot are needed: unzip the distribution and run `ydk --install ubuntu`
-(GPU use needs the WSL package installed, but not the WSL VM).
+via Mesa's d3d12 driver, CUDA, ROCm). Linux GUI apps can appear as individual Windows windows, whole desktop sessions
+(Hyprland, sway, KDE Plasma, XFCE) can run inside a single window, and Waydroid (Android 13) boots into one. 32-bit
+(i386) programs run too. No administrator rights or reboot are needed: unzip the distribution and run
+`ydk --install ubuntu`. The exception is the experimental `/dev/kvm` support, which needs the Windows Hypervisor Platform
+feature. OpenGL normally needs the WSL package installed (but not the WSL VM); CUDA and ROCm can run without it, though
+only small tests have been tried that way.
 
 It is experimental. It is not a security boundary, it has only been tested on three Windows 11 PCs, and the kernel does
 not update itself. The author, who liked WSL1's process model, built it by vibe coding with AI after discovering LKL,

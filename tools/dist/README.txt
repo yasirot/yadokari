@@ -82,8 +82,9 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
 
 - Linux のプログラムが listen したポートは、そのまま Windows のポートになる
 - Windows のドライブは /mnt/c など
-- GPU: WSL の部品 (C:\Program Files\WSL\lib など) があれば /usr/lib/wsl に見える (nvidia-smi、CUDA、ROCm)。
-  OpenGL は、使える GPU があれば D3D12 で動く (ydkd が GALLIUM_DRIVER=d3d12 を付ける。CPU に戻すなら
+- GPU: nvidia-smi、CUDA、ROCm の部品が /usr/lib/wsl に見える。WSL の部品 (C:\Program Files\WSL\lib) が無ければ
+  yadokari の代わりの部品を使う (nvidia-smi と小さな試験で確かめた。PyTorch などの大きなものは未確認)。
+  OpenGL は、WSL の部品と使える GPU があれば D3D12 で動く (ydkd が GALLIUM_DRIVER=d3d12 を付ける。CPU に戻すなら
   ydk.conf の節に env = GALLIUM_DRIVER=llvmpipe)。NVIDIA をやめるなら Windows の環境変数に YDK_DXG_WSL_UMD=0
 - 音: PulseAudio のクライアント (paplay など) の音が Windows の既定の出力で鳴る
 - カーネルモジュール: ソフトだけで動くものは、ディストリの中でビルドして insmod、modprobe、DKMS で読める。
