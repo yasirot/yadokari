@@ -60,10 +60,14 @@ Docker や GPU まで使えるようにするのがねらい。
   この命令でユーザーモードから設定する
 - 管理者の権限、Hyper-V、仮想マシン プラットフォーム、カーネルドライバは要らない。例外は `/dev/kvm`（`kvm = true`）で、
   Windows の機能「Windows ハイパーバイザー プラットフォーム」を有効にしておく
-- GPU で OpenGL を使うときは、WSL の部品（`C:\Program Files\WSL\lib` の libd3d12.so など）を使うので、WSL が入っている
-  こと（WSL の VM は動かさなくてよい）。CUDA、nvidia-smi、ROCm は、WSL の部品が無ければ yadokari の代わりの部品で動く
-  （nvidia-smi と小さな試験で確かめた。PyTorch などの大きなものは未確認）。試験的な `native_gpu = true` では、
-  Wayland のアプリの OpenGL（EGL）も WSL なしで動く
+- GPU を使うときも、WSL2 の VM は要らない。WSL のパッケージ（`C:\Program Files\WSL\lib` の部品）が要るかは、使うもので違う
+  - CUDA、nvidia-smi、ROCm には要らない。無ければ yadokari の代わりの部品で動く（nvidia-smi と小さな試験で確かめた。
+    PyTorch などの大きなものは未確認）
+  - OpenGL（EGL）には、`.ydk.conf` に `native_gpu = true` と書いたディストリなら要らない。Windows の d3d12.dll を直接呼ぶ
+    試験的な形で、サンドボックスが少し緩む（[docs/security.md](docs/security.md)）ので、既定では無効
+  - Waydroid の GPU の描画にも要らない。64 ビットも 32 ビットも、Windows の d3d12.dll を直接呼ぶ（`native_gpu = true`）
+  - 既定の設定の OpenGL、GLX を使う X のアプリ、64 ビットの Linux のアプリの Vulkan には、今も要る（libd3d12.so を使う）。
+    無ければ、OpenGL は CPU で描く
 - ディスクは、配布物を展開すると約 2GB（ほとんどは `system.img`）。ディストリはそれとは別に使う
 
 ## 配布物ですぐ使う
@@ -99,15 +103,25 @@ Expand-Archive DIST.zip $env:LOCALAPPDATA                      # %LOCALAPPDATA%\
   ウィンドウを出す形と、Weston のデスクトップもある。Firefox 160 も動く
 - ディストリに入れたデスクトップのセッション（Hyprland、sway、KDE Plasma、XFCE、i3 など）を、ウィンドウ 1 枚の中で
   動かせる（`ydk-start-session`）。Wayland のものは `gui = win32-gpu-rail`（win32-rail のウィンドウの絵を GPU で出す形）で
-  使い、GPU で描く。KDE Plasma は Arch の 6.8 で試した。Plasma の中では Windows の IME は使えない
+  使い、GPU で描く。KDE Plasma は Arch の 6.8 で試した。Plasma と X のセッション（XFCE、i3 など）の中では、Windows の
+  IME は使えない
 - systemd を PID 1 にできる（`/etc/ydk.conf` の `systemd = true`）。`service docker start` も使える
 - rootfs は、ext4 のイメージ（生のイメージか VHDX）か、Windows のディレクトリ（hostfs）に置ける。生のイメージは
   スパースファイルで、消した分は縮む。ydk が作る VHDX も、使った分の大きさに保つ。WSL2 のディストリの `ext4.vhdx` も、
   管理者の権限なしで使える。hostfs は WSL1 の lxfs に当たる
-- GPU が使える。WSL2 と同じ `/dev/dxg` を Windows の D3DKMT で作り、D3D12 と Mesa の d3d12 の OpenGL が GPU で動く。
-  AMD の Radeon では WSL 向けの ROCm（HIP）が、NVIDIA の GeForce では CUDA と nvidia-smi が動く。GPU の部品は、WSL2 と
-  同じく ydkd が起動のたびに `/usr/lib/wsl` に見せるので、素の ubuntu.img でも `ydk nvidia-smi` が動く。DRM の render
-  node（`/dev/dri/renderD128`）も真似ていて、GPU の絵を dmabuf として読み戻さずに渡せる
+- GPU が使える（既定で有効。`.ydk.conf` の `gpu = false` で切る）。WSL2 と同じ `/dev/dxg` を Windows の D3DKMT で作り、
+  D3D12 と Mesa の d3d12 の OpenGL が GPU で動く。AMD の Radeon では、ディストリに入れた WSL 向けの ROCm（HIP）が、
+  NVIDIA の GeForce では CUDA と nvidia-smi が動く。GPU の部品は、WSL2 と同じく ydkd が起動のたびに `/usr/lib/wsl` に
+  見せるので、素の ubuntu.img でも `ydk nvidia-smi` が動く。Vulkan は、Mesa の dzn を WSL2 で
+  ビルドして（`tools/build/mesa-dzn.sh`）ディストリに入れれば動く
+- GPU が 2 つ以上ある PC では、OpenGL は主のモニターをつないだ GPU で動く（それが使えなければほかの GPU）。変えるには、
+  `.ydk.conf` に `env = MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA` のように GPU の名前の一部を書く。`gui = win32-gpu-rail` で
+  使う `ydk-start-session` の Wayland のデスクトップと、`native_gpu = true` の EGL は、ここに書いた名前より、ウィンドウを
+  出している GPU を先に選ぶ
+- `gui = win32-gpu-rail` では、Wayland のアプリが OpenGL（EGL）で描いた絵を、CPU に読み戻さずにウィンドウに出せる。
+  `system.img` に入っている yadokari の Mesa をアプリに使わせる（設定は [tools/dist/README.txt](tools/dist/README.txt)）。
+  DRM の render node（`/dev/dri/renderD128`）も真似ていて、ウィンドウの中で動かすデスクトップも絵を dmabuf で渡す。
+  X のアプリの絵は読み戻す
 - `/dev/kvm` が使える（`.ydk.conf` の `kvm = true`。試験的）。KVM の ioctl に Windows ハイパーバイザー プラットフォームで
   答える形で、QEMU と libvirt の VM が動く
 - WSL2 のように、ディストリを後から足せる。読み取り専用のシステムディストリ（`system.img`。WSLg の system.vhd に
@@ -115,14 +129,14 @@ Expand-Archive DIST.zip $env:LOCALAPPDATA                      # %LOCALAPPDATA%\
   `ydk --import 名前 置き場 docker://debian:stable-slim` でディストリを足す
 - Android の binder（binderfs）が使える。ディストリの中で Waydroid（Android 13）が動き、Android の画面が
   `gui = win32-rail` のウィンドウに出る。32 ビットのアプリも動く。描画はソフトウェア（SwiftShader）か、Android 向けに
-  ビルドした Mesa が Windows の d3d12.dll を直接呼ぶ GPU の形（`native_gpu = true`。配布物の `waydroid_install.bat` は
-  こちらに設定する）。まだ試験的な段階
+  ビルドした Mesa が Windows の d3d12.dll を直接呼ぶ GPU の形（`native_gpu = true` と `gui = win32-gpu-rail`。配布物の
+  `waydroid_install.bat` はこちらに設定する）。まだ試験的な段階
 
 ## 速度
 
 作りの近い WSL1 を目標にしている。コンパイルとファイルの読み書きは WSL1 と同じか速く、プログラムの起動は少し遅い
-（python3 で 1.2 倍）。fork とスレッドの作成はまだ遅い。LKL の CPU は既定で物理コアの数の半分（1〜4）で、複数のプロセスが
-同時に出す syscall はその数まで並ぶ。`.ydk.conf` の `cpus` で変えられる。
+（python3 で 1.2 倍）。スレッドの作成は WSL1 と同じくらいで、fork はまだ遅い。LKL の CPU は既定で物理コアの数の半分
+（1〜4）で、複数のプロセスが同時に出す syscall はその数まで並ぶ。`.ydk.conf` の `cpus` で変えられる。
 
 動きの正しさは、WSL2（本物の Linux）と比べて確かめている。使っているのは gVisor の syscall テスト、LTP、Python と
 Go の標準テスト。仕組みは [docs/architecture.md](docs/architecture.md)。
@@ -142,6 +156,13 @@ tools\mkdist.ps1                      # build\DIST.zip (配布用。説明は to
 WSL2 で作るもの、イメージの作り方、LKL へのパッチは [docs/build.md](docs/build.md) にある。
 
 ## 使う
+
+下の例の `build\lkl.img` は、上の `build\ubuntu.img` に Docker と XFCE、一般ユーザー `user` を足したイメージで、次の
+1 行で作る。
+
+```powershell
+tools\image\mkimage.ps1 -Out build\lkl.img -SizeGB 12 -Docker -Desktop
+```
 
 1 回だけ動かすときは、ydkd にイメージとコマンドを渡す。
 
@@ -163,7 +184,7 @@ image = C:\path\to\yadokari\build\lkl.img
 
 ydk.conf を使わずに、`build\host\ydkd.exe serve --name lkl --net --disk ... build\lkl.img` のようにコマンドラインで
 起動してもよい。両方あればコマンドラインが優先する。dockerd は、イメージの `/etc/ydk.conf` の
-`[boot] command = service docker start` で起動する（`-Docker` が書く）。
+`[boot] command = service docker start` で起動する（`mkimage.ps1` の `-Docker` が書く）。
 
 ```powershell
 build\host\ydk.exe                         # root のシェル (ydkd が動いていなければ ydk.conf の設定で起動する)
@@ -203,9 +224,9 @@ WSL1 のように、Linux のプログラムが Windows のプロセスとして
 など、いくつかのファイルは GPL-2.0（Linux カーネルと同じ）で、その一覧は [NOTICE.md](NOTICE.md) にある。
 
 ydkd.exe と ydkrun.exe は、LKL（Linux カーネル）を lkl.dll として読み込む。ソースは MIT だが、lkl.dll と一緒に配る
-ときは GPL-2.0 の条件にも従う。ydkproc.exe も、カーネルからコピーした `src/runtime/seccomp.c`（GPL-2.0）を含むので、
-GPL-2.0 の条件に従う。LKL の中で動かす Linux のプログラムには、ふつうの Linux で動くプログラムと同じく、カーネルの
-GPL は及ばない。
+ときは GPL-2.0 の条件にも従う。ydkproc.exe と、32 ビットのプログラムを動かす ydkproc32.exe も、カーネルからコピーした
+`src/runtime/seccomp.c`（GPL-2.0）を含むので、GPL-2.0 の条件に従う。LKL の中で動かす Linux のプログラムには、ふつうの Linux で
+動くプログラムと同じく、カーネルの GPL は及ばない。
 
 リポジトリに含めずにほかから使うものと、そのライセンスも [NOTICE.md](NOTICE.md) にある。
 
@@ -221,8 +242,9 @@ via Mesa's d3d12 driver, CUDA, ROCm). Linux GUI apps can appear as individual Wi
 (Hyprland, sway, KDE Plasma, XFCE) can run inside a single window, and Waydroid (Android 13) boots into one. 32-bit
 (i386) programs run too. No administrator rights or reboot are needed: unzip the distribution and run
 `ydk --install ubuntu`. The exception is the experimental `/dev/kvm` support, which needs the Windows Hypervisor Platform
-feature. OpenGL normally needs the WSL package installed (but not the WSL VM); CUDA and ROCm can run without it, though
-only small tests have been tried that way.
+feature. The GPU never needs the WSL2 VM. CUDA and ROCm do not need the WSL package either, though only small tests have
+been tried without it. OpenGL needs that package by default; with the experimental `native_gpu = true` setting, EGL apps
+run without it.
 
 It is experimental. It is not a security boundary, it has only been tested on three Windows 11 PCs, and the kernel does
 not update itself. The author, who liked WSL1's process model, built it by vibe coding with AI after discovering LKL,
