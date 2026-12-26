@@ -101,7 +101,7 @@ try {
 	if (-not $changed.Count) { '変わったものが無いので、コミットしない'; return }
 	if (-not $Message) { $Message = "yadokari $(Get-Date -Format 'yyyy-MM-dd')" }
 	# Claude Code と一緒に作っているので Co-Authored-By を付ける (Claude-Session の行は付けない)
-	git -C $Out -c "user.name=$AuthorName" -c "user.email=$AuthorEmail" commit -q -m $Message -m 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'
+	git -C $Out -c "user.name=$AuthorName" -c "user.email=$AuthorEmail" commit -q -m $Message -m 'Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>'
 	if ($LASTEXITCODE) { throw 'コミットに失敗' }
 	"コミットした: $((git -C $Out log --oneline -1).Trim())"
 	"push はしていない。初めての時は: git -C $Out remote add origin <公開のリポジトリ> の後に git -C $Out push -u origin main"
