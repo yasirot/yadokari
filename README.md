@@ -59,6 +59,9 @@ Expand-Archive DIST.zip $env:LOCALAPPDATA                      # %LOCALAPPDATA%\
 & $env:LOCALAPPDATA\yadokari\ydk.exe -n ubuntu                 # bash
 ```
 
+最初の `--install` は、先に音や GUI の部品（`system.img`）を組み立てるので、数分かかります。中身の大部分は Debian の
+パッケージで、Docker Hub と Debian のサーバーから取ってきます。
+
 設定は `%USERPROFILE%\.ydk.conf` に書きます。sampleは [tools/dist/ydk.conf](tools/dist/ydk.conf) です。
 
 ## 注意

@@ -2206,6 +2206,7 @@ static void boot_timezone(void);
 void boot_net_files(void)
 {
 	char buf[4096];
+	L(__lkl__NR_mkdirat, LKL_AT_FDCWD, "/etc", 0755, 0); /* 空の ramfs が / のとき (ydkd --ram-root) */
 	long long n = read_file("/etc/resolv.conf", buf, sizeof buf);
 	/* Ubuntu の /etc/resolv.conf は ../run/systemd/resolve/stub-resolv.conf へのシンボリックリンク。LKL では
 	 * systemd-resolved が動かず /run は起動のたびに空なので、リンク先が無い。そのときはリンク先のディレクトリを

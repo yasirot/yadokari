@@ -8,6 +8,7 @@ tools\build.ps1                       # LKL のカーネル → lkl.dll → ydkd
 tools\build.ps1 mkrootfs-ubuntu.sh    # build\ubuntu.img (2GB。LKL 自身で ext4 を作る)
 tools\build.ps1 mksystem.sh           # build\host\system.img (システムディストリ。音、Weston、ydk --import)
 tools\mkdist.ps1                      # build\DIST.zip (配布用。説明は tools\dist\README.txt。-Src でビルドのフォルダを選ぶ)
+tools\mksources.ps1                   # build\sources (DIST.zip を配るときに、同じ場所に置くソース)
 ```
 
 ## 必要なもの
@@ -52,6 +53,16 @@ tools\build.ps1
 ydk.exe は LKL を含まない）。`lkl.dll` を別のビルドのものに入れ替えれば、カーネルだけを替えられる。パッチで lkl.dll の
 取り決めを変えたときは exe も作り直す。デバッグ情報（`lkl.dll.debug`）と作業ディレクトリは [tools/README.md](../tools/README.md)。
 
+### 配布物
+
+`tools\mkdist.ps1` は `build\DIST.zip` を作る。system.img は入れず、使う人の PC で組み立てるもの（`tools/dist/mksystem.ps1`
+と、下の自前の Weston と Mesa）を `system\` に入れる。中身の大部分が Debian のパッケージで、配ると GPL などのソース（約
+1GB）も一緒に出すことになるためだ。使う人は `ydk --setup` で組み立てる（`ydk --install` なども、無ければ自動で行う）。
+Linux 側のスクリプトは `mksystem.sh` と同じものを使う。
+
+配るときは、`tools\mksources.ps1` が `build\sources` に集めるソース（LKL、LGPL の DLL、glibc など）も同じ場所に置く。何の
+どの版が要るかは、DIST.zip の `licenses\SOURCES.txt` から決める。
+
 ### WSL2 が要るもの
 
 次のものは Linux の道具を使うので、WSL2 で動かす。
@@ -65,7 +76,8 @@ ydk.exe は LKL を含まない）。`lkl.dll` を別のビルドのものに入
   ディストリで読める。出力は `build\ydk-mesa-native.tar`。`tools/image/system-setup.sh` が `/opt/ydk-mesa-native` に入れる
 - Waydroid の Android に入れる Mesa（`tools/build/mesa-android.sh`。native_gpu で Windows の d3d12.dll を呼ぶもの）。
   mesa-ydk.sh が作る chroot と Android の NDK（`NDK_ZIP`）を使うので、先に mesa-ydk.sh を 1 度動かす。出力は
-  `build\android-mesa`。32 ビットのアプリの Vulkan の HAL は `tools/vk32/build-android.sh`（`build\vk32\android`）。どちらも
+  `build\android-mesa`。32 ビットのアプリの Vulkan の HAL は `tools/vk32/build-android.sh`（`build\vk32\android`。先に要るものは
+  `tools/vk32/build32.sh` の先頭）。どちらも
   `build-progs.sh` が `build\host\waydroid\vendor` に置き、ydkd が Waydroid の overlay に入れる。dzn（32 ビットのアプリの
   GPU。`tools/build/mesa-win.sh`）は `build\host\waydroid\vk32`。`mkdist.ps1` は waydroid のフォルダーごと DIST に入れる
 - 外部モジュールをビルドする `linux-headers-<版>_amd64.deb`（`tools/build/lkl-extmod.sh`。`tools\wsl-build.ps1` が

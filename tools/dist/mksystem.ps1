@@ -4,8 +4,9 @@
 # system.img の中身の大部分は Debian のパッケージなので、yadokari からは配らず、使う人が Docker Hub と Debian の
 # サーバーから取ってくる形にする (配ると GPL などのソースも一緒に出すことになる)。yadokari が配るのは、自前でビルドした
 # Weston と Mesa (MIT、Apache-2.0 など) とスクリプトだけ。することは:
-#   1. Docker Hub から busybox:musl、ubuntu:24.04 (mke2fs を使うため)、debian:trixie-slim を取ってくる (sha256 で確かめる)
-#   2. ydkd --ram-root で ext4 のイメージを作り、Debian を展開する (tools/image/mkrootfs-lkl.sh)
+#   1. Docker Hub から busybox:musl と debian:trixie-slim を取ってくる (sha256 で確かめる)
+#   2. ydkd --ram-root で ext4 のイメージを作り、Debian を展開する (tools/image/mkrootfs-lkl.sh。mke2fs は、メモリの上に
+#      展開した Debian に apt-get で入れて使う)
 #   3. そのイメージの中で apt-get などを動かす (tools/image/system-setup.sh)
 # Linux 側のスクリプトは tools/image/mksystem.sh (MSYS2 で作るとき) と同じもの。リポジトリと同じ並びのフォルダ (-Tree) から読む
 #   -Tree   tools\image、build\*.tar、src\ydk-start-session のあるフォルダ。省くと、このスクリプトの隣の tree か、リポジトリ
@@ -56,9 +57,9 @@ foreach ($f in $need) { if (-not (Test-Path (Join-Path $Tree $f))) { throw "あ�
 
 # 同時に 2 つ動かさない (後のほうが、作っている途中の .part を消してしまう)。終わるとファイルも消える
 try {
-	$lock = New-Object IO.FileStream "$Out.lock", 'OpenOrCreate', 'ReadWrite', 'None', 1, 'DeleteOnClose'
+	$lock = [IO.FileStream]::new("$Out.lock", [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
 } catch {
-	throw "$Out を作れません (ほかで組み立てている途中か、書けないフォルダです): $($_.Exception.InnerException.Message)"
+	throw "$Out を作れません (ほかで組み立てている途中か、書けないフォルダです): $($_.Exception.GetBaseException().Message)"
 }
 # 使っている最中なら、数分かけて作った後でなく、ここで止める
 if (Test-Path $Out) {
@@ -120,7 +121,6 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
 	# 1. 取得する
 	$bbTar = Get-DockerLayer 'busybox' 'musl'
-	$ubuntu = Get-DockerLayer 'ubuntu' '24.04'
 	$debian = Get-DockerLayer 'debian' 'trixie-slim'
 
 	# busybox (静的リンク)。層の bin の中は 1 つのファイルへのハードリンクなので、bin を丸ごと展開してから使う
@@ -153,7 +153,7 @@ try {
 	try { $fs.SetLength($Size) } finally { $fs.Close() }
 	$lbb = Get-LinuxPath $bb
 	& $Ydkd --no-tty --no-gpu --ram-root --disk $part $lbb sh (Get-LinuxPath (Join-Path $img 'mkrootfs-lkl.sh')) `
-		$lbb (Get-LinuxPath $ubuntu) debian (Get-LinuxPath $debian)
+		$lbb (Get-LinuxPath $debian) debian (Get-LinuxPath $debian)
 	if ($LASTEXITCODE -ne 0) { throw "ext4 のイメージを作れませんでした (終了コード $LASTEXITCODE)" }
 
 	# 3. 中でパッケージを入れる

@@ -29,7 +29,8 @@ exec make ARCH=lkl CROSS_COMPILE=x86_64-w64-mingw32- CC="$WORK/bin/lkl-cc" CLANG
 EOF
 chmod +x "$STAGE/kmake"
 # install-extmod-build は CC と HOSTCC が違うと scripts/basic と modpost を CC で作り直す。それを使って静的にリンクし、
-# ビルドした機械 (Ubuntu 26.04) より古い glibc のディストリでも動くようにする
+# ビルドした機械 (Ubuntu 26.04) より古い glibc のディストリでも動くようにする。glibc (LGPL) が中に入るので、版を
+# Built-Using に書き、tools/mksources.ps1 が同じ版のソースを配布物に添えるものに入れる
 srctree=. SRCARCH=lkl CC="gcc -static" HOSTCC=gcc MAKE="$STAGE/kmake" \
 	sh scripts/package/install-extmod-build "$STAGE/pkg/$HDR"
 rm "$STAGE/kmake"
@@ -79,6 +80,7 @@ Architecture: amd64
 Maintainer: yasirot <54184397+yasirot@users.noreply.github.com>
 Depends: make, gcc, binutils
 Recommends: kmod
+Built-Using: $(dpkg-query -W -f '${source:Package} (= ${source:Version})' libc6-dev)
 Section: kernel
 Priority: optional
 Description: yadokari のカーネル $REL の外部モジュールをビルドするもの

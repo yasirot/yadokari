@@ -1,6 +1,7 @@
 # tools/image/rootfs-lib.sh が LKL の中 (ydkd --ram-root) で busybox の sh に実行させる部分。
 #   引数: busybox のパス ubuntu-base の tar.gz のパス 種類 (ubuntu | debian | busybox) 中身の tar.gz のパス
 #   (パスはどれも hostfs の /mnt/x/...。中身は ubuntu なら ubuntu-base、debian なら debian:trixie-slim の層)
+# 2 つ目は mke2fs を使うためのもので、tools/dist/mksystem.ps1 は中身と同じ debian を渡す (mke2fs は下で入れる)
 # / は空の ramfs、/dev/vdb が空のイメージ。Ubuntu の mke2fs で ext4 にするため、ubuntu-base をいったん ramfs に
 # 展開して chroot で使う (Windows には mke2fs が無い)。そのあと ext4 に中身を入れる
 set -eu
@@ -18,14 +19,25 @@ busybox) LABEL=busybox ;;
 *) echo "種類が違います: $KIND (ubuntu、debian か busybox)" >&2; exit 2 ;;
 esac
 
-echo "ubuntu-base を ramfs に展開します (mke2fs を使うため)"
+echo "$(basename "$TAR") を ramfs に展開します (mke2fs を使うため)"
 mkdir -p /u /new
 tar -xzf "$TAR" -C /u
 mkdir -p /u/dev /u/proc
 mount --bind /dev /u/dev
 mount -t proc proc /u/proc
-
-echo "/dev/vdb を ext4 にします (Ubuntu の mke2fs)"
+# Docker Hub の debian:trixie-slim には mke2fs が無い。ramfs の中だけで入れる (ext4 に入れる中身は変えない)
+if [ ! -x /u/usr/sbin/mke2fs ]; then
+	echo "mke2fs を入れます (e2fsprogs。ramfs の中だけ)"
+	sh "$(dirname "$0")/system/ydk-fixup" /u lkl >/dev/null
+	cat /etc/resolv.conf > /u/etc/resolv.conf
+	# ramfs は空き容量を 0 と答え、apt が断る。ダウンロード先だけ、イメージの tar と同じ Windows のフォルダにする
+	mkdir -p "$(dirname "$TAR")/apt" /u/var/cache/apt/archives
+	mount --bind "$(dirname "$TAR")/apt" /u/var/cache/apt/archives
+	chroot /u /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive sh -c \
+		'apt-get update -q && apt-get install -y -q --no-install-recommends -o APT::Sandbox::User=root e2fsprogs'
+	umount /u/var/cache/apt/archives
+fi
+echo "/dev/vdb を ext4 にします"
 chroot /u /usr/sbin/mke2fs -q -F -t ext4 -L "$LABEL" /dev/vdb
 mount -t ext4 /dev/vdb /new
 

@@ -31,12 +31,15 @@ Ivan Molodetskikh、Neal Gompa にあり、その表示はファイルの中に�
 | glib、libintl、libiconv（libslirp が使う） | LGPL-2.1 以降 | 同上（DLL のまま） |
 | PCRE2（glib が使う） | BSD-3-Clause | 同上 |
 | VcXsrv | GPL-3.0 など | デスクトップの表示（`scoop install vcxsrv`）。別のプログラムとして使う |
-| weston-mirror、FreeRDP-mirror、wslg（Microsoft） | MIT、Apache-2.0、MIT | gui = rail と win32-rail の Weston。`tools/build/ydkg-rail.sh` がビルドして system.img の `/opt/ydkg-rail` に入れる（ライセンスと出どころもコピーする） |
+| weston-mirror、FreeRDP-mirror、wslg（Microsoft） | MIT、Apache-2.0、MIT | gui = rail と win32-rail の Weston。`tools/build/ydkg-rail.sh` がビルドする。system.img の `/opt/ydkg-rail` に入る（ライセンスと出どころもコピーする） |
 | Mesa（DirectX-Headers を含む） | MIT など | `tools/build/` の `mesa-dzn.sh`、`mesa-ydk.sh`、`mesa-android.sh` がパッチを当ててビルドする。ydk-mesa は system.img に、Android のものは Waydroid の overlay（`tools/waydroid/gpu.sh`）に入れる |
 | Android NDK | Apache-2.0 など | Android の Mesa のビルドに使う。C++ の実行時ライブラリ（libc++）は静的にリンクする |
 | Waydroid と Android のイメージ（LineageOS） | GPL-3.0、Apache-2.0 など | 使う人がディストリの中に入れる（イメージは `waydroid init` が取ってくる）。`tools/waydroid/` は yadokari 向けの手当てを当てるだけ |
 | WSL の GPU の部品（`C:\Program Files\WSL\lib` の libdxcore.so、libd3d12.so）と DriverStore の GPU の Linux 用 UMD | Microsoft と GPU の各社のもの | `/dev/dxg` で使う。使う人の Windows にあるものを、コピーせずに使う。WSL の外で使うことの許諾は確かめていない |
 | Ubuntu のパッケージ（rootfs のイメージの中身） | 各パッケージのもの | イメージは `build\`（リポジトリに含めない）に作る |
+| Debian のパッケージ（system.img の中身） | 各パッケージのもの | 配らない。使う人の PC で `tools/dist/mksystem.ps1` が Docker Hub と Debian のサーバーから取ってくる |
+| libstdc++、libgcc、libwinpthread、SPIRV-Tools、libsystre、libtre | GPL-3.0 と GCC Runtime Library Exception（前の 2 つ）、MIT、Apache-2.0、BSD など | Windows 向けの Mesa（dzn）が使う DLL。`tools/build/mesa-win.sh` が MSYS2 の mingw64 からコピーする |
+| glibc | LGPL-2.1 以降 | linux-headers の .deb の中の道具（fixdep、modpost、kallsyms）に静的にリンクする |
 
 ## 配布物（DIST.zip）
 
@@ -49,10 +52,16 @@ DIST.zip の exe と DLL のライセンスは次のとおり。
 - ydkproc.exe は lkl.dll を読み込まないが、GPL-2.0 の `src/runtime/seccomp.c` を含むので、GPL-2.0 の条件にも従う。
   LKL のヘッダから使うのは、型と定数だけ
 - ydk.exe と ydkrdp.exe は、MIT のファイルだけからできている
-- linux-headers の .deb には、カーネルのヘッダ（GPL-2.0）と、外部モジュールのビルドに使う yadokari のファイル（MIT）が
-  入る
+- linux-headers の .deb には、カーネルのヘッダと道具（GPL-2.0）、道具に静的にリンクした glibc（LGPL）、外部モジュールの
+  ビルドに使う yadokari のファイル（MIT）が入る
+- system.img は入れない。中身の大部分は Debian のパッケージなので、使う人の PC で組み立てる。`system\` に入るのは、
+  組み立てるスクリプト（MIT）と、自前でビルドした Weston、FreeRDP、Mesa（MIT、Apache-2.0 など）
 
-`tools/mkdist.ps1` は、LICENSE、`LICENSES/GPL-2.0.txt`、この NOTICE.md を、同梱の DLL と system.img の中のものの
+DIST.zip を配る場所には、GPL と LGPL のもののソースも置く。集めるのは `tools/mksources.ps1` で、LKL、glib、gettext
+（libintl）、libiconv、GCC（libstdc++ と libgcc）、glibc の、DIST.zip に入れたものと同じ版のソースになる。版は DIST.zip の
+`licenses\SOURCES.txt` に書いてある。yadokari のソースとパッチは、このリポジトリの同じ版にある。
+
+`tools/mkdist.ps1` は、LICENSE、`LICENSES/GPL-2.0.txt`、この NOTICE.md を、同梱の DLL、Weston、Mesa の
 ライセンスと一緒に `licenses\` に入れる。
 
 ## コピーしたコードの確認

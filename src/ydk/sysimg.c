@@ -57,8 +57,8 @@ static int build(int force)
 	strcat(ps, "\\WindowsPowerShell\\v1.0\\powershell.exe");
 	snprintf(cmd, sizeof cmd, "\"%s\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%s\"%s", ps, script,
 		 force ? " -Force" : "");
-	fprintf(stderr, "ydk: システムディストリ (system.img) を組み立てます。最初の 1 回だけで、数分かかります "
-			"(Docker Hub と Debian のサーバーから取ってきます)\n");
+	fprintf(stderr, "ydk: システムディストリ (system.img) を組み立て%s。数分かかります (Docker Hub と Debian のサーバーから"
+			"取ってきます)\n", force ? "直します" : "ます (最初の 1 回だけ)");
 	/* PowerShell 7 から起動されると、その PSModulePath を引き継いだ Windows PowerShell が標準のコマンドを読めない */
 	char *old = NULL;
 	DWORD len = GetEnvironmentVariableA("PSModulePath", NULL, 0);

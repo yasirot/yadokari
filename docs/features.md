@@ -76,7 +76,8 @@ Go の標準テスト。仕組みは [docs/architecture.md](architecture.md)。
   - Waydroid の GPU の描画にも要らない。64 ビットも 32 ビットも、Windows の d3d12.dll を直接呼ぶ（`native_gpu = true`）
   - 既定の設定の OpenGL、GLX を使う X のアプリ、64 ビットの Linux のアプリの Vulkan には、今も要る（libd3d12.so を使う）。
     無ければ、OpenGL は CPU で描く
-- ディスクは、配布物を展開すると約 2GB（ほとんどは `system.img`）。ディストリはそれとは別に使う
+- ディスクは、配布物が約 130MB、最初に組み立てる `system.img` が約 600MB。ディストリはそれとは別に使う
+- 最初の 1 回（`ydk --setup` か `ydk --install`）は、Docker Hub と Debian のサーバーにつながるネットワーク
 
 ## メモリの上限
 
@@ -134,7 +135,7 @@ build\host\ydk.exe --desktop weston       # システムディストリの Westo
 build\host\ydk.exe -n arch -u user ydk-start-session --list      # 動かせるデスクトップのセッションの一覧
 build\host\ydk.exe -n arch -u user ydk-start-session hyprland    # ウィンドウ 1 枚の中で動かす (gui = win32-gpu-rail)
 build\host\ydk.exe nvidia-smi             # GPU の部品は ydkd が /usr/lib/wsl に見せる
-build\host\ydk.exe --install alpine       # %LOCALAPPDATA%\ydk\alpine。ydk.conf に [alpine] (system.img が要る)
+build\host\ydk.exe --install alpine       # %LOCALAPPDATA%\ydk\alpine。ydk.conf に [alpine] (system.img が要る。ビルドしたものなら mksystem.sh で作る)
 build\host\ydk.exe --import deb D:\distros\deb docker://debian:stable-slim
 tools\waydroid\waydroid.ps1 start         # Waydroid (Android)
 ```

@@ -28,6 +28,7 @@ if [ ! -d _build ]; then
 fi
 ninja -C _build src/microsoft/vulkan/vulkan_dzn.dll
 mkdir -p "$OUT"
+cp docs/license.rst "$BUILD/mesa-win-license.rst" # 配布物の licenses に入れる (tools/mkdist.ps1)
 cp _build/src/microsoft/vulkan/vulkan_dzn.dll "$OUT/"
 # 依存する DLL (MSYS2 の mingw64 のもの)。ydkproc32 は vk32 のフォルダから読む (LOAD_WITH_ALTERED_SEARCH_PATH)
 for d in libsystre-0.dll libtre-5.dll libintl-8.dll libiconv-2.dll libSPIRV-Tools.dll libstdc++-6.dll \
