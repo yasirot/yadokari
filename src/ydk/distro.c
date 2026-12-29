@@ -196,12 +196,8 @@ int distro_import(const char *name, const char *dir, const char *src, unsigned g
 		fprintf(stderr, "ydk: [%s] はもう ydk.conf にあります (ydk --unregister %s で削除できます)\n", name, name);
 		return 1;
 	}
-	if (beside_exe("ydkd.exe", ydkd, sizeof ydkd) < 0 || beside_exe("system.img", sys, sizeof sys) < 0)
+	if (beside_exe("ydkd.exe", ydkd, sizeof ydkd) < 0)
 		return 1;
-	if (GetFileAttributesA(sys) == INVALID_FILE_ATTRIBUTES) {
-		fprintf(stderr, "ydk: %s がありません (取り込みはシステムディストリの道具で行います。tools\\build.ps1 mksystem.sh で作れます)\n", sys);
-		return 1;
-	}
 	/* 元: docker:// と http(s):// はそのまま、ほかは Windows のファイル */
 	if (!strncmp(src, "docker://", 9) || !strncmp(src, "https://", 8) || !strncmp(src, "http://", 7)) {
 		snprintf(lsrc, sizeof lsrc, "%s", src);
@@ -232,6 +228,9 @@ int distro_import(const char *name, const char *dir, const char *src, unsigned g
 		*slash = 0; /* full は入れるフォルダ */
 	}
 	if (as_dir && check_dir_target(full) < 0)
+		return 1;
+	/* 取り込みはシステムディストリの道具で行う。引数を確かめてから、無ければ組み立てる (数分かかる) */
+	if (sysimg_ensure(sys, sizeof sys) < 0)
 		return 1;
 	/* 途中のフォルダも作る。失敗したときに消すのは最後のフォルダだけ */
 	int r = SHCreateDirectoryExA(NULL, full, NULL), made_dir = r == ERROR_SUCCESS;
@@ -357,12 +356,9 @@ int distro_new_disk(const char *path, unsigned gb)
 	char ydkd[MAX_PATH], sys[MAX_PATH], full[MAX_PATH];
 	if (!GetFullPathNameA(path, sizeof full, full, NULL))
 		return 1;
-	if (beside_exe("ydkd.exe", ydkd, sizeof ydkd) < 0 || beside_exe("system.img", sys, sizeof sys) < 0)
+	/* ext4 にするのに、システムディストリの mke2fs を使う */
+	if (beside_exe("ydkd.exe", ydkd, sizeof ydkd) < 0 || sysimg_ensure(sys, sizeof sys) < 0)
 		return 1;
-	if (GetFileAttributesA(sys) == INVALID_FILE_ATTRIBUTES) {
-		fprintf(stderr, "ydk: %s がありません (ext4 にするのにシステムディストリの mke2fs を使います)\n", sys);
-		return 1;
-	}
 	size_t fl = strlen(full);
 	int vhdx = fl > 5 && !_stricmp(full + fl - 5, ".vhdx");
 	if (strchr(full + 2, ':') || (vhdx ? vhdx_create(full, (uint64_t)gb << 30) : make_sparse_file(full, gb)) < 0) {

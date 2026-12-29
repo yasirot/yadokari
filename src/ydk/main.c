@@ -10,6 +10,7 @@
  *         ydk [-n 名前] --system [コマンド [引数...]]   (システムディストリで root として。wsl --system と同じ)
  *         ydk --import 名前 置き場 元 | --install ディストリ | --unregister 名前   (distro.c。wsl と同じ)
  *         ydk --new-disk ファイル [--size GB]   (ext4 の空のディスク。distro.c)
+ *         ydk --setup [--force]   (システムディストリ system.img を組み立てる。sysimg.c)
  *
  * コマンドが無ければユーザーのシェルをログインシェルとして動かす。標準入出力がどちらもコンソールなら
  * LKL の pty を端末にし (行編集、ジョブ制御、全画面のプログラム)、そうでなければパイプで中継する。
@@ -251,6 +252,7 @@ static int start_server(const char *name)
 	if (!n || !slash)
 		return -1;
 	snprintf(server_log, sizeof server_log, "%s", start_log);
+	sysimg_hint(name);
 	strcpy(slash + 1, "ydkd.exe");
 	/* ydk.conf の残り (net、disk、pipe、boot) は ydkd が読む */
 	int len = snprintf(cmd, sizeof cmd, "\"%s\" serve --name %s --log \"%s\"", exe, name, start_log);
@@ -399,6 +401,7 @@ static void usage(void)
 			"                  名前.img に作ります。省くと %%LOCALAPPDATA%%\\ydk\\distros。.vhdx は使った分の大きさになります。\n"
 			"                  --vhdx: フォルダのときに 名前.vhdx に。--dir: 置き場\\rootfs のフォルダに展開します)\n"
 			"       ydk --new-disk ファイル [--size GB]   (ext4 の空のディスク。.vhdx なら使った分の大きさ。ydk.conf の disk = に)\n"
+			"       ydk --setup [--force]   (システムディストリ system.img を組み立てます。--install などは、無ければ自動で行います)\n"
 			"       ydk --unregister 名前 [--yes]   (止めて、イメージと ydk.conf の節を削除します)\n"
 			"設定: %s\n", acp_to_utf8(ydkconf_file()));
 	exit(2);
@@ -828,6 +831,11 @@ int main(int argc, char **argv)
 	char **ansi = argv, **u8 = utf8_argv(argc);
 	if (u8)
 		argv = u8;
+	if (argc > 1 && !strcmp(argv[1], "--setup")) {
+		if (argc > 3 || (argc == 3 && strcmp(argv[2], "--force")))
+			usage();
+		return sysimg_setup(argc == 3);
+	}
 	if (argc > 1 && (!strcmp(argv[1], "--import") || !strcmp(argv[1], "--install") || !strcmp(argv[1], "--unregister") ||
 			 !strcmp(argv[1], "--new-disk")))
 		return distro_command(argc, argv, ansi);

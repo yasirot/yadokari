@@ -13,7 +13,8 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
                 gui = win32-rail では使わない)
   lkl.dll       Linux のカーネル (LKL)
   libslirp-0.dll ほか 4 つ   ydk.conf の net = true (Docker のコンテナが外に出る道) で使う
-  system.img    システムディストリ (音、Weston、ydk --install の道具。読み取り専用)
+  system\       システムディストリ system.img (音、Weston、ydk --install の道具。読み取り専用) を組み立てるもの。
+                system.img は、最初の ydk --install か ydk --setup がこのフォルダに作る
   waydroid\     Waydroid の GPU の道の部品 (ydk.conf の native_gpu = true のとき)。vendor は ydkd が Waydroid に置く
                 Android の Mesa と 32 ビットの Vulkan の部品、vk32 は 32 ビットのアプリの GPU に使う dzn (Mesa)
                 ydk-waydroid.tar.gz は Waydroid を入れる一式、*.ps1 は下の 2 つの bat の中身 (下の「Waydroid」)
@@ -21,19 +22,21 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
   linux-headers-<版>_amd64.deb   外部のカーネルモジュールをビルドするもの (要る人だけディストリに入れる。下)
   ydk.conf.sample   ydk.conf の見本
   licenses\     LICENSE (MIT。yadokari)、GPL-2.0.txt (LKL。lkl.dll、ydkd.exe、ydkproc.exe、ydkproc32.exe が従う)、
-                NOTICE.md (どのファイルがどのライセンスか)、同梱の DLL のライセンス、system.img の中の
-                アプリ単位のウィンドウの Weston (ydkg-rail-*。weston-mirror、FreeRDP-mirror、wslg)
+                NOTICE.md (どのファイルがどのライセンスか)、SOURCES.txt (ソースの版と場所)、同梱の DLL、
+                アプリ単位のウィンドウの Weston (ydkg-rail-*。weston-mirror、FreeRDP-mirror、wslg)、Mesa のライセンス
 
-すべて同じフォルダに置いたまま使う (ydk.exe は隣の ydkd.exe と system.img を使う)。
+すべて同じフォルダに置いたまま使う (ydk.exe は隣の ydkd.exe、system.img、system\ を使う)。
 
 ■ 始め方
 
-1. このフォルダを好きな場所に置き、PATH に足す (例: %LOCALAPPDATA%\yadokari)
+1. このフォルダを自分が書ける場所に置き、PATH に足す (例: %LOCALAPPDATA%\yadokari)
 2. ディストリを入れる (Docker Hub から取ってくる。%LOCALAPPDATA%\ydk\ubuntu に置き、%USERPROFILE%\.ydk.conf に書く)
 
      ydk --install --list
      ydk --install ubuntu
 
+   最初の 1 回は、先に system.img を組み立てる (数分)。中身の大部分は Debian のパッケージで、Docker Hub と Debian の
+   サーバーから取ってくる。先に済ませておくなら ydk --setup
 3. 動かす
 
      ydk -n ubuntu                 (シェル)
@@ -49,6 +52,7 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
                                      (--dir を付けると、イメージでなく 置き場\rootfs のフォルダに展開する)
   ydk --unregister 名前              消す (イメージと ydk.conf の節)
   ydk --system コマンド              システムディストリで root として動かす
+  ydk --setup                        system.img を組み立てる (もうあれば何もしない。作り直すなら --force)
   ydk --desktop weston               Weston のデスクトップをウィンドウに出す (ydkrdp.exe)
                                      (最初の証明書の警告は「今後確認しない」に印を付けて「はい」)
   ydk.conf の節に gui = rail         Linux の GUI のアプリのウィンドウを 1 枚ずつ Windows のウィンドウに出す (WSLg と同じ形。試作)
@@ -126,8 +130,12 @@ Linux のカーネル (LKL) は ydkd.exe の中で動き、Linux のプログラ
 
    手で入れるときは waydroid\ydk-waydroid.tar.gz を一時フォルダにコピーし (ydk.exe のフォルダは Linux から見えない)、
    ディストリの中で root で tar xzf して install.sh を動かす。
+
 ■ 気をつけること
 
-- system.img は 2GB (中身は 600MB ほど)。zip から出すと 2GB を使う
-- 新しい版にするときは、exe と system.img を全部入れ替える (ydk.exe と system.img の版が違うと動かないことがある)
+- system.img の大きさは 1GB と表示されるが、ディスクを使うのは中身の分だけ (600MB ほど)
+- 新しい版にするときは、動いているディストリを ydk -n 名前 --shutdown で止めてから、フォルダの中身を全部入れ替え、
+  ydk --setup を動かす (system.img が前の版のものなら組み立て直す)
+- system.img の Debian のパッケージは、組み立てたときの版のまま。新しくするなら ydk --setup --force。入れたものと
+  ソースの版は system.packages.txt にある
 - まだ試作。ydk.conf のキーは ydk.conf.sample に説明がある。仕組みとセキュリティは、ソースの README.md と docs\ の文書

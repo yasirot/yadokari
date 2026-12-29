@@ -845,7 +845,7 @@ static int start_process(struct session *s, const struct lkc_start *st, uint32_t
 	}
 	if (st->flags & LKC_F_SYSTEM) {
 		if (!boot_system_mounted()) {
-			send_error(s, "システムディストリがありません (ydkd.exe と同じフォルダに system.img を置いてください。tools/image/mksystem.sh で作れます)");
+			send_error(s, "システムディストリがありません (ydk --setup で system.img を組み立て、ydk --shutdown で止めてから起動し直してください)");
 			return -1;
 		}
 		s->system = 1;
@@ -1552,7 +1552,7 @@ static int win32rail_start(struct session *client, int mode)
 		return -1;
 	}
 	if (!boot_system_mounted()) {
-		send_error(client, "システムディストリがありません (ydkd.exe と同じフォルダに system.img を置いてください)");
+		send_error(client, "システムディストリがありません (ydk --setup で system.img を組み立て、ydk --shutdown で止めてから起動し直してください)");
 		return -1;
 	}
 	if (L(__lkl__NR_faccessat, LKL_AT_FDCWD, YDKG_ROOT WIN32RAIL_WESTON, 1 /* X_OK */, 0) < 0) {

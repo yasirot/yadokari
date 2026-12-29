@@ -15,6 +15,9 @@ $ydk = Join-Path (Split-Path -Parent $here) 'ydk.exe'
 $pkg = Join-Path $here 'ydk-waydroid.tar.gz'
 if (-not (Test-Path $ydk)) { throw "ydk.exe がありません: $ydk (DIST のフォルダの中の waydroid_install.bat を使ってください)" }
 if (-not (Test-Path $pkg)) { throw "Waydroid の一式がありません: $pkg" }
+# 画面を出す Weston は system.img の中にある (無ければ組み立てる)
+& $ydk --setup
+if ($LASTEXITCODE -ne 0) { throw 'system.img を用意できませんでした' }
 $conf = if ($env:YDK_CONFIG) { $env:YDK_CONFIG } else { Join-Path $env:USERPROFILE '.ydk.conf' }
 
 function Get-Distros {

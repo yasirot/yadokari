@@ -14,6 +14,11 @@ int distro_install(const char *distro, const char *name, const char *dir, unsign
 int distro_new_disk(const char *path, unsigned gb);
 void distro_list_online(void);
 unsigned distro_default_gb(void);
+/* system.img (sysimg.c)。ensure: 無ければ組み立て、パスを sys に入れて 0。setup: ydk --setup。終了コード。
+ * hint: ydkd (名前) を起動するとき、無いか古ければ知らせる */
+int sysimg_ensure(char *sys, size_t n);
+int sysimg_setup(int force);
+void sysimg_hint(const char *name);
 /* ydk.exe と同じフォルダのファイルのパス (ydkd.exe、system.img、ydkrdp.exe) */
 int beside_exe(const char *file, char *out, size_t n);
 
