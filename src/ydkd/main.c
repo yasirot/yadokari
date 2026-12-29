@@ -159,6 +159,28 @@ static LONG CALLBACK slot_veh(EXCEPTION_POINTERS *ep)
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/*
+ * Linux に渡す引数 (argv[from] から後ろ) を UTF-8 にする。main の argv は ANSI のコードページ (CP932 など) なので、日本語の
+ * 引数やパスが化けていた (src/ydk/main.c の utf8_argv と同じ)。前のオプション (--disk など) は Win32 の A の関数に渡すので
+ * ANSI のまま残す。数が合わないか、変換できなければ ANSI のものをそのまま使う
+ */
+static void linux_args_utf8(int argc, char **argv, int from)
+{
+	int n = 0;
+	wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+	if (!w)
+		return;
+	for (int i = from; n == argc && i < argc; i++) {
+		int len = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, NULL, 0, NULL, NULL);
+		char *u = len > 0 ? malloc((size_t)len) : NULL;
+		if (u && WideCharToMultiByte(CP_UTF8, 0, w[i], -1, u, len, NULL, NULL) > 0)
+			argv[i] = u; /* 終わるまで使うので解放しない */
+		else
+			free(u);
+	}
+	LocalFree(w);
+}
+
 int main(int argc, char **argv)
 {
 	AddVectoredExceptionHandler(1, slot_veh);
@@ -251,6 +273,7 @@ int main(int argc, char **argv)
 		}
 		img = argv[ai++];
 	}
+	linux_args_utf8(argc, argv, ai);
 	if (kvm && !sandbox_whp_present()) {
 		lkr_log("--kvm ですが、Windows ハイパーバイザー プラットフォームを使えません。/dev/kvm は作りません");
 		kvm = 0;
