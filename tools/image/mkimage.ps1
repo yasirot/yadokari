@@ -9,7 +9,7 @@
 # - -Rocm: AMD の WSL 向けの ROCm と hipcc を入れる (tools/image/rocm-setup.sh)。-RocmRuntimeOnly なら hipcc は入れない
 # Windows の GPU の部品 (/usr/lib/wsl) は ydkd が起動のたびに見せるので、イメージには入れない。
 # -Cuda か -Rocm で -SizeGB を書かなければ 40GB にする (Toolkit がそれぞれ数 GB ある)
-# 起動のしかたは README.md
+# 起動のしかたは docs/features.md
 param(
 	[string]$Out = "$PSScriptRoot\..\..\build\lkl.img",
 	[int]$SizeGB = 12,
